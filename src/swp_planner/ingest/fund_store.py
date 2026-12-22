@@ -189,6 +189,30 @@ def upsert_fund(conn, fund_id, label, amfi_name=None, seo_web_url=None,
     conn.commit()
 
 
+def known_schemes(conn):
+    """{amfi_scheme_code: what was stored for it}, with the newest month held.
+
+    THE CODE OUTLIVES THE NAME. AMFI renames schemes and leaves plan and option
+    blank on some rows, but a code confirmed as Direct Growth once stays so.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT f.amfi_scheme_code, f.fund_id, f.label, f.amfi_name,
+                   f.seo_web_url, f.match_score, MAX(h.as_on)
+              FROM india.fund f
+              LEFT JOIN india.fund_holding h USING (fund_id)
+             WHERE f.amfi_scheme_code IS NOT NULL
+             GROUP BY f.fund_id
+             ORDER BY MAX(h.as_on) NULLS FIRST, f.fund_id
+        """)
+        # Ordered so that where two ids share a code, the current one wins.
+        return {code: dict(fund_id=fid, label=label, amfi_name=name or label,
+                           seo_web_url=seo, latest=latest,
+                           match_score=None if score is None else float(score))
+                for code, fid, label, name, seo, score, latest
+                in cur.fetchall()}
+
+
 def assign_line_numbers(rows):
     """An ordinal per (company, instrument) within a month.
 

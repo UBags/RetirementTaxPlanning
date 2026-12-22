@@ -41,6 +41,7 @@ _ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
+from swp_planner.fund_filters.maturity import has_matured  # noqa: E402
 from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
@@ -70,7 +71,8 @@ def rows_from_db(conn, require_holdings=True, require_code=True):
              ORDER BY 1, 2
         """)
         rows = [dict(zip(COLUMNS, (canonical_category(cat), name, "", code)))
-                for cat, name, code in cur.fetchall()]
+                for cat, name, code in cur.fetchall()
+                if not has_matured(name)]
     return sorted(rows, key=lambda r: (r["Fund Type"], r["Fund Name"]))
 
 

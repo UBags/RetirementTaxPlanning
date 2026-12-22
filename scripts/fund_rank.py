@@ -43,6 +43,7 @@ if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
 from swp_planner.fund_filters import fund_score as FS  # noqa: E402
+from swp_planner.fund_filters.maturity import has_matured  # noqa: E402
 from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.ingest import fund_store as F  # noqa: E402
 from swp_planner.lookup.api import normalise as _normalise  # noqa: E402
@@ -246,6 +247,12 @@ def main(argv=None):
     print(f"metrics   {len(rows):,} funds from {a.metrics}")
     funds = stored_funds(conn)
     print(f"stored    {len(funds):,} funds with holdings")
+
+    live = [f for f in funds
+            if not has_matured(f["amfi_name"] or f["label"])]
+    if len(live) < len(funds):
+        print(f"          {len(funds) - len(live):,} already matured, left out")
+    funds = live
 
     joined, unjoined = join(funds, by_code, by_name)
     how = {}

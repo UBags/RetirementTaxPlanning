@@ -349,9 +349,59 @@ def excluded_by_word(rows):
     return {w: sorted(set(v)) for w, v in out.items()}
 
 
+def recover_known(rows, funds, known, scheme_types=INVESTABLE_SCHEME_TYPES):
+    """Funds the name rule missed but whose AMFI code we already hold.
+
+    SOME ROWS HAVE NO PLAN AND NO OPTION since AMFI gave them columns: all four
+    of Motilal Oswal Midcap's are blank, so nothing in the file says which is
+    Direct Growth. The code does, if it was confirmed before. The STORED name
+    is used, because that is the one ETMoney was matched on.
+    """
+    have = {c for f in funds for c in f["scheme_codes"]}
+    names = {f["name"] for f in funds}
+    out = []
+    for r in rows:
+        k = known.get(r["scheme_code"])
+        if (k is None or r["scheme_code"] in have or k["amfi_name"] in names
+                or (scheme_types and r.get("scheme_type") not in scheme_types)):
+            continue
+        names.add(k["amfi_name"])
+        have.add(r["scheme_code"])
+        out.append(dict(
+            name=k["amfi_name"], category=r.get("category"),
+            scheme_type=r.get("scheme_type"), amc=r.get("amc"),
+            scheme_codes=[r["scheme_code"]],
+            isins=[r["isin"]] if r.get("isin") else [],
+            categories=[r["category"]] if r.get("category") else [],
+            recovered=True))
+    return out
+
+
+_ETF = re.compile(r"\bETFs?\b|exchange traded|bees\b", re.I)
+
+
+def without_plan(rows, funds, scheme_types=INVESTABLE_SCHEME_TYPES):
+    """Names listed with no plan at all and not otherwise accounted for.
+
+    These may be real funds nobody can pick a Direct row for. ETFs have no
+    plans by nature and are left out.
+    """
+    names = {f["name"].lower() for f in funds}
+    return sorted({
+        base_name(r["name"]) for r in rows
+        if (not scheme_types or r.get("scheme_type") in scheme_types)
+        and not _split(r["name"])[1] and not excluded_word(r["name"])
+        and not _ETF.search(r["name"])
+        and base_name(r["name"]).lower() not in names})
+
+
 def load(url=NAV_URL, opener=None, timeout=TIMEOUT,
-         scheme_types=INVESTABLE_SCHEME_TYPES, min_funds=MIN_UNIVERSE):
+         scheme_types=INVESTABLE_SCHEME_TYPES, min_funds=MIN_UNIVERSE,
+         known=None, unplanned=None):
     """Download and reduce, in one call.
+
+    `known` adds back funds recognised by code; `unplanned`, if a list, is
+    filled with names that could not be placed either way.
 
     RAISES ON AN IMPLAUSIBLY SMALL RESULT. When AMFI added two columns this
     returned an empty list, the batch attempted nothing, and refresh.sh said
@@ -368,4 +418,8 @@ def load(url=NAV_URL, opener=None, timeout=TIMEOUT,
             f"only {len(funds)} funds from {len(rows):,} scheme rows in "
             f"{len(text):,} characters; expected at least {min_funds}. "
             f"AMFI has probably changed the file. First line: {header[:160]}")
+    if known:
+        funds += recover_known(rows, funds, known, scheme_types=scheme_types)
+    if unplanned is not None:
+        unplanned.extend(without_plan(rows, funds, scheme_types=scheme_types))
     return funds

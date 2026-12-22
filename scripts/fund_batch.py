@@ -44,6 +44,7 @@ _ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
+from swp_planner.fund_filters.maturity import has_matured  # noqa: E402
 from swp_planner.ingest import amfi_schemes as A  # noqa: E402
 from swp_planner.ingest import etmoney as E  # noqa: E402
 from swp_planner.ingest import etmoney_portfolio as P  # noqa: E402
@@ -71,8 +72,21 @@ def fetch_html(url, timeout=45):
         return raw.decode("utf-8", errors="replace")
 
 
+def stored_match(stored, exclude_ids=()):
+    """The match already in the database for this AMFI code, or None."""
+    if (not stored or stored["fund_id"] in exclude_ids
+            or not E.portfolio_url(stored.get("seo_web_url"))):
+        return None
+    return dict(found=True, fund_id=stored["fund_id"], label=stored["label"],
+                score=stored.get("match_score") or 0.0,
+                seo_web_url=stored["seo_web_url"],
+                portfolio_url=E.portfolio_url(stored["seo_web_url"]),
+                reason="stored match, by AMFI code")
+
+
 def do_one(conn, name, lookup, load_fund, latest_only=False, today=None,
-           fetch=fetch_html, resolve=None, scheme=None, exclude_ids=()):
+           fetch=fetch_html, resolve=None, scheme=None, exclude_ids=(),
+           stored=None):
     """One fund, from AMFI name to stored months. Never raises.
 
     Returns the log row it wrote, so a caller can print it without asking the
@@ -99,8 +113,18 @@ def do_one(conn, name, lookup, load_fund, latest_only=False, today=None,
     try:
         # exclude_ids only on a retry, so a caller-supplied `resolve` stub
         # that does not accept it still works on the common path.
-        m = (resolve(name, exclude_ids=exclude_ids) if exclude_ids
-             else resolve(name))
+        #
+        # A STORED MATCH IS USED FIRST WHERE THE NAME IS ITSELF THE STORED ONE,
+        # and otherwise only when the search fails: a rename AMFI has made and
+        # ETMoney has not leaves the same code on a name nobody can find.
+        s = stored_match(stored, exclude_ids)
+        if s and (scheme or {}).get("recovered"):
+            m = s
+        else:
+            m = (resolve(name, exclude_ids=exclude_ids) if exclude_ids
+                 else resolve(name))
+            if not m["found"] and s:
+                m = s
     except Exception as exc:                       # noqa: BLE001
         return _log(dict(status="error",
                          reason=f"search: {type(exc).__name__}: "
@@ -132,7 +156,8 @@ def do_one(conn, name, lookup, load_fund, latest_only=False, today=None,
             return do_one(conn, name, lookup, load_fund,
                           latest_only=latest_only, today=today, fetch=fetch,
                           resolve=resolve, scheme=scheme,
-                          exclude_ids=tuple(exclude_ids) + (m["fund_id"],))
+                          exclude_ids=tuple(exclude_ids) + (m["fund_id"],),
+                          stored=stored)
         return _log(dict(status="conflict", fund_id=m["fund_id"],
                          match_score=m["score"],
                          reason=f"id {m['fund_id']} already resolved from "
@@ -174,7 +199,8 @@ def do_one(conn, name, lookup, load_fund, latest_only=False, today=None,
                                       fetch=fetch, resolve=resolve,
                                       scheme=scheme,
                                       exclude_ids=tuple(exclude_ids)
-                                      + (m["fund_id"],))
+                                      + (m["fund_id"],),
+                                      stored=stored)
                     return _log(dict(status="conflict", fund_id=fund_id,
                                      match_score=m["score"],
                                      reason=f"direct id {fund_id} already "
@@ -223,6 +249,8 @@ def main(argv=None):
                     help="one fund name per line, instead of downloading AMFI")
     ap.add_argument("--retry-errors", action="store_true",
                     help="only names that errored today")
+    ap.add_argument("--behind", action="store_true",
+                    help="only stored funds missing the newest month")
     ap.add_argument("--reapply", action="store_true",
                     help="fill stored holdings from overrides; no fetching")
     ap.add_argument("--timings", action="store_true",
@@ -298,6 +326,7 @@ def main(argv=None):
         print(f"filled {n:,} holdings from the override table")
         return 0
 
+    known = {}
     if a.names_file:
         names = [ln.strip() for ln in
                  pathlib.Path(a.names_file).read_text().splitlines()
@@ -306,10 +335,28 @@ def main(argv=None):
         print(f"{len(names):,} names from {a.names_file}")
     else:
         print("downloading AMFI NAVAll.txt ...")
-        funds = A.load()
+        known, unplanned = F.known_schemes(conn), []
+        funds = A.load(known=known, unplanned=unplanned)
+        gone = [f for f in funds if has_matured(f["name"], today)]
+        funds = [f for f in funds if not has_matured(f["name"], today)]
         names = [f["name"] for f in funds]
         schemes = {f["name"]: f for f in funds}
         print(f"{len(names):,} funds after Direct-Plan-Growth deduplication")
+        back = sum(bool(f.get("recovered")) for f in funds)
+        print(f"{back:,} of them recognised by AMFI code, not by name; "
+              f"{len(gone):,} matured funds left out")
+        if unplanned:
+            print(f"{len(unplanned):,} names have no plan in AMFI's file and "
+                  f"are new to us: " + "; ".join(unplanned[:8])
+                  + (" ..." if len(unplanned) > 8 else ""))
+        if a.behind:
+            newest = max((k["latest"] for k in known.values() if k["latest"]),
+                         default=None)
+            late = {c for c, k in known.items()
+                    if k["latest"] and k["latest"] < newest}
+            names = [f["name"] for f in funds
+                     if late.intersection(f["scheme_codes"])]
+            print(f"{len(names):,} stored funds are behind {newest}")
         cats = {f.get("category") for f in funds if f.get("category")}
         print(f"{len(cats)} categories, which is what fund_score ranks within")
 
@@ -347,7 +394,10 @@ def main(argv=None):
         print(f"  [{i}/{len(names)}] {name[:52]:<54}", end="", flush=True)
         row = do_one(conn, name, lookup, fund_load.load_fund,
                      latest_only=a.latest_only, today=today,
-                     scheme=schemes.get(name))
+                     scheme=schemes.get(name),
+                     stored=next((known[c] for c in
+                                  (schemes.get(name) or {}).get(
+                                      "scheme_codes", ()) if c in known), None))
         mark = {"ok": "ok", "no_match": "--", "error": "!!",
                 "conflict": "><"}.get(row["status"], "??")
         detail = (f"id {row.get('fund_id')} "
