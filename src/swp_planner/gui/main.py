@@ -4475,19 +4475,22 @@ class AllocateCapitalDialog(QDialog):
                 wtd_std = _wtd_col("Std_Dev_used")
                 wtd_dd  = _wtd_col("Max_DD_used")
 
-                # Sharpe/Sortino: weighted average, prefer 5Y, fall back to 10Y
-                def _wtd_ratio(col5, col10):
-                    if col5 not in df.columns and col10 not in df.columns:
+                # Sharpe/Sortino: weighted average, prefer 5Y, then 10Y, then 3Y
+                def _wtd_ratio(*cols):
+                    if not any(c in df.columns for c in cols):
                         return None
-                    s5  = pd.to_numeric(df.get(col5,  np.nan), errors="coerce")
-                    s10 = pd.to_numeric(df.get(col10, np.nan), errors="coerce")
-                    vals = s5.where(s5.notna(), s10).fillna(0).values
-                    valid_mask = s5.notna() | s10.notna()
+                    first = pd.Series(np.nan, index=df.index)
+                    for c in cols:
+                        if c in df.columns:
+                            first = first.fillna(
+                                pd.to_numeric(df[c], errors="coerce"))
+                    vals = first.fillna(0).values
+                    valid_mask = first.notna()
                     w_valid = w[valid_mask.values].sum()
                     return float(np.dot(w, vals) / w_valid) if w_valid > 1e-9 else None
 
-                port_sharpe  = _wtd_ratio("Sharpe_5Y",  "Sharpe_10Y")
-                port_sortino = _wtd_ratio("Sortino_5Y", "Sortino_10Y")
+                port_sharpe  = _wtd_ratio("Sharpe_5Y", "Sharpe_10Y", "Sharpe_3Y")
+                port_sortino = _wtd_ratio("Sortino_5Y", "Sortino_10Y", "Sortino_3Y")
                 port_calmar  = (wtd_ret / abs(wtd_dd)) if (wtd_dd and abs(wtd_dd) > 1e-9) else None
 
                 summary_row = {c: "" for c in df.columns}

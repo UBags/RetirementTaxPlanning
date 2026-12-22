@@ -1023,21 +1023,27 @@ class AppState:
             # Current — best-available (10Y preferred)
             # fund.std_dev = _first_available(_f("Std_Dev_10Y"), _f("Std_Dev_5Y"), _f("Std_Dev_3Y"), default=0.0) * 100
             # Fix — worst-case across all periods
-            _std_vals = [v for v in [_f("Std_Dev_10Y"), _f("Std_Dev_5Y"), _f("Std_Dev_3Y")] if v is not None]
+            _std_vals = [v for v in [_f("Std_Dev_10Y"), _f("Std_Dev_5Y"), _f("Std_Dev_3Y"),
+                                    _f("Std_Dev_SI")] if v is not None]
             fund.std_dev = (max(_std_vals) if _std_vals else 0.0) * 100
-            fund.sharpe = _first_available(_f("Sharpe_10Y"), _f("Sharpe_5Y"), _f("Sharpe_3Y"), default=0.0)
-            fund.sortino = _first_available(_f("Sortino_10Y"), _f("Sortino_5Y"), _f("Sortino_3Y"), default=0.0)
-            fund.calmar = _first_available(_f("Calmar_10Y"), _f("Calmar_5Y"), _f("Calmar_3Y"), default=0.0)
+            fund.sharpe = _first_available(_f("Sharpe_10Y"), _f("Sharpe_5Y"), _f("Sharpe_3Y"),
+                _f("Sharpe_SI"), default=0.0)
+            fund.sortino = _first_available(_f("Sortino_10Y"), _f("Sortino_5Y"), _f("Sortino_3Y"),
+                _f("Sortino_SI"), default=0.0)
+            fund.calmar = _first_available(_f("Calmar_10Y"), _f("Calmar_5Y"), _f("Calmar_3Y"),
+                _f("Calmar_SI"), default=0.0)
             # max_dd in CSV is already a fraction (e.g. -0.004); keep as-is
             # fund.max_dd = _first_available(_f("Max_DD_10Y"), _f("Max_DD_5Y"), _f("Max_DD_3Y"), default=0.0)
             # Fix — worst-case across all periods
-            _dd_vals = [v for v in [_f("Max_DD_10Y"), _f("Max_DD_5Y"), _f("Max_DD_3Y")] if v is not None]
+            _dd_vals = [v for v in [_f("Max_DD_10Y"), _f("Max_DD_5Y"), _f("Max_DD_3Y"),
+                                    _f("Max_DD_SI")] if v is not None]
             fund.max_dd = min(_dd_vals) if _dd_vals else 0.0  # min = most negative = worst
             fund.alpha = (_f("Alpha_10Y") or 0.0) * 100     # fraction -> %
             fund.beta = _f("Beta_10Y") or 0.0
             fund.treynor = (_f("Treynor_10Y") or 0.0) * 100  # fraction -> %
             # fund.combined_ratio = _first_available(_f("Combined_Ratio_10Y"), _f("Combined_Ratio_5Y"), _f("Combined_Ratio_3Y"), default=0.0)
-            _cr_vals = [v for v in [_f("Combined_Ratio_10Y"), _f("Combined_Ratio_5Y"), _f("Combined_Ratio_3Y")]
+            _cr_vals = [v for v in [_f("Combined_Ratio_10Y"), _f("Combined_Ratio_5Y"), _f("Combined_Ratio_3Y"),
+                                    _f("Combined_Ratio_SI")]
                         if v is not None and v > 0]
             fund.combined_ratio = min(_cr_vals) if _cr_vals else 0.0
             # CAGRs in CSV are fractions (0.0808 = 8.08%); store as % (8.08)

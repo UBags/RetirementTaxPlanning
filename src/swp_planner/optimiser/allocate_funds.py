@@ -1454,18 +1454,20 @@ def report(
     #
     # Weighted-avg Sharpe/Sortino is the standard approach when individual fund
     # ratios are already risk-free-rate adjusted (which AMFI-derived ratios are).
-    def _wtd_ratio(col5, col10):
-        """Weighted avg of a ratio column; 5Y preferred, 10Y fallback."""
+    def _wtd_ratio(col5, col10, col3):
+        """Weighted avg of a ratio column; 5Y preferred, then 10Y, then 3Y."""
         s5  = pd.to_numeric(df_a.get(col5,  np.nan), errors="coerce")
         s10 = pd.to_numeric(df_a.get(col10, np.nan), errors="coerce")
-        vals = s5.where(s5.notna(), s10).values
-        # If a fund has NaN for both windows, treat its contribution as 0
+        s3  = pd.to_numeric(df_a.get(col3,  np.nan), errors="coerce")
+        vals = s5.where(s5.notna(), s10)
+        vals = vals.where(vals.notna(), s3).values
+        # If a fund has NaN for every window, treat its contribution as 0
         valid = np.where(np.isfinite(vals), vals, 0.0)
         w_sum = w_a[np.isfinite(vals)].sum()
         return float(np.dot(w_a, valid) / w_sum) if w_sum > 1e-9 else float("nan")
 
-    port_sharpe  = _wtd_ratio("Sharpe_5Y",  "Sharpe_10Y")
-    port_sortino = _wtd_ratio("Sortino_5Y", "Sortino_10Y")
+    port_sharpe  = _wtd_ratio("Sharpe_5Y",  "Sharpe_10Y",  "Sharpe_3Y")
+    port_sortino = _wtd_ratio("Sortino_5Y", "Sortino_10Y", "Sortino_3Y")
     # Calmar = annualised return / |max drawdown|  (both already as fractions)
     port_calmar  = (wtd_ret / abs(wtd_dd)) if abs(wtd_dd) > 1e-9 else float("nan")
 

@@ -49,7 +49,8 @@ MIN_PEERS = 5
 # Five years first: long enough to contain a drawdown, short enough that most
 # funds have it. This mirrors the existing adj_quality convention rather than
 # inventing a second one.
-WINDOW_PREFERENCE = ("5Y", "10Y", "7Y", "3Y")
+# "SI", since inception, exists only for funds under three years old.
+WINDOW_PREFERENCE = ("5Y", "10Y", "7Y", "3Y", "SI")
 
 # Composite weights. They sum to 1 and they are a JUDGEMENT, not a result --
 # stated here so they can be moved in one place and the effect measured.
@@ -126,7 +127,7 @@ def from_metrics_row(row):
     that is a fact about the fund, not a parse error.
     """
     clean = {k: _number(v) for k, v in row.items()
-             if isinstance(k, str) and k[-2:] in ("0Y", "7Y", "5Y", "3Y")}
+             if isinstance(k, str) and k[-2:] in ("0Y", "7Y", "5Y", "3Y", "SI")}
     sharpe, w1 = _pick_window(clean, "Sharpe")
     sortino, w2 = _pick_window(clean, "Sortino")
     calmar, _ = _pick_window(clean, "Calmar")
@@ -139,9 +140,10 @@ def from_metrics_row(row):
     if dd is None:
         dd, _ = _pick_window(clean, "Worst_Max_DD")
     months = _number(row.get("History_Months"))
-    # THE WINDOW LABEL IS NOT THE WINDOW. get_funds_data slices iloc[-N:] for
-    # each window, so a fund shorter than N reports that window computed on
-    # everything it has -- a 20-month fund shows identical 3Y, 5Y, 7Y and 10Y
+    # THE WINDOW LABEL IS NOT THE WINDOW in a metrics file from before the _SI
+    # columns. get_funds_data sliced iloc[-N:] for
+    # each window, so a fund shorter than N reported that window computed on
+    # everything it had -- a 20-month fund shows identical 3Y, 5Y, 7Y and 10Y
     # figures. Since MIN_HISTORY dropped from 36 to 12 there are hundreds of
     # such funds, and "Sharpe_5Y" on one of them is a 20-month Sharpe wearing
     # a five-year label.
@@ -153,7 +155,7 @@ def from_metrics_row(row):
     label = w1 or w2
     effective = label
     if months is not None and label:
-        want = {"10Y": 120, "7Y": 84, "5Y": 60, "3Y": 36}.get(label)
+        want = {"10Y": 120, "7Y": 84, "5Y": 60, "3Y": 36, "SI": 36}.get(label)
         if want and months < want:
             effective = f"{int(months)}m"
     return dict(

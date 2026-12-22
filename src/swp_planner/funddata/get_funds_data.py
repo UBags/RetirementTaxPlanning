@@ -8,7 +8,7 @@ Indian Mutual Fund Metrics Analyser – Version 4
 
 New in v4 (over v3):
   1. Three explicit lookback windows – all five metrics computed for each:
-       - 10-Year  (last 120 months, or all available when fund is younger):
+       - 10-Year  (last 120 months; blank when the fund is younger):
            Std_Dev_10Y, Sharpe_10Y, Sortino_10Y, Max_DD_10Y, Calmar_10Y
        - 5-Year   (last 60 months):
            Std_Dev_5Y,  Sharpe_5Y,  Sortino_5Y,  Max_DD_5Y,  Calmar_5Y
@@ -19,7 +19,7 @@ New in v4 (over v3):
 
   2. Three Combined_Ratio columns – sqrt(Sortino_XY × Calmar_XY):
        Combined_Ratio_10Y, Combined_Ratio_5Y, Combined_Ratio_3Y
-       NaN when either component ≤ 0.
+       0 when either component ≤ 0; NaN when one is missing.
 
   3. Output sorted by Combined_Ratio_10Y desc → 5Y desc → 3Y desc (NaN last).
 
@@ -69,7 +69,9 @@ Building / reviewing the AMFI code map
 """
 
 import argparse
+import gzip
 import io
+import json
 import logging
 import re
 import sys
@@ -91,7 +93,7 @@ from scipy import stats
 from tqdm import tqdm
 
 from swp_planner.funddata.amfi_format import split_nav_line
-from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
+from swp_planner.paths import FUNDS_DIR, LOGS_DIR, NAV_DIR, ensure_parent
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"(numpy|pandas|scipy).*")
 
@@ -167,6 +169,7 @@ RATE_LIMIT_MAX_WAIT   = 120.0
 MAX_NETWORK_FAILURES  = 0.02
 
 # Lookback windows
+WINDOW_3Y   = 36    # months for the 3-year window
 WINDOW_5Y   = 60    # months for the 5-year window  (Sharpe, Sortino, Std_Dev)
 WINDOW_7Y   = 84    # months for the 7-year window
 WINDOW_10Y  = 120   # months for the 10-year window (Alpha, Beta, Treynor, Max_DD, Calmar)
@@ -176,16 +179,9 @@ MIN_HISTORY = 12    # minimum months required to attempt any computation
 # thematic, momentum, multi-asset and arbitrage universe, plus whole categories
 # where the newest funds are the only ones anyone is choosing between.
 #
-# NOTHING DOWNSTREAM BREAKS, because _metrics_for_window already returns {} for
-# any window under 12 months and each window slices iloc[-N:], which for a
-# short fund is simply all of its data. A 20-month fund therefore reports the
-# SAME numbers under 3Y, 5Y, 7Y and 10Y.
-#
-# WHICH IS THE THING TO BE CAREFUL ABOUT. Those columns are labelled by window
-# and computed on whatever exists, so a "Sharpe_5Y" on a 20-month fund is a
-# 20-month Sharpe wearing a five-year label. History_Months is the column that
-# says so, and any ranking that treats the two as comparable is comparing a
-# fund through one market to a fund through three.
+# A fund under three years old has its ratios in the _SI (since inception)
+# columns only. The 3Y, 5Y, 7Y and 10Y ones are blank until it has lived
+# through the whole window.
 
 # ── Overnight fund Direct-Growth AMFI codes (source of dynamic Rf) ───────────
 # SEBI notified the Overnight Fund category in Oct 2018; most funds launched
@@ -707,6 +703,39 @@ def nav_flags(df: pd.DataFrame, debt: bool) -> str:
     return "; ".join(notes + df.attrs.get("unit_changes", []))
 
 
+class SavedNavMissing(requests.RequestException):
+    """Counted with the network failures, so that a run on an incomplete set
+    of saved NAVs is refused instead of replacing the metrics file."""
+
+
+# main() sets the folder. Importers and tests neither write nor read files.
+_raw_nav_dir: Optional[Path] = None
+_use_saved_navs = False
+
+
+def _scheme_json(amfi_code) -> dict:
+    """mfapi's answer for one scheme, untouched, and kept on disk.
+
+    SAVED BEFORE ANY CORRECTION, so a change to the corrections or the
+    formulas can be rerun with --saved-navs, without another download.
+    """
+    path = _raw_nav_dir / f"{amfi_code}.json.gz" if _raw_nav_dir else None
+    if _use_saved_navs:
+        if path is None or not path.exists():
+            raise SavedNavMissing(f"no saved NAVs for {amfi_code}")
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    data = _get_json(f"{MFAPI_BASE}/{amfi_code}")
+    if path is not None and data.get("data"):
+        # Written aside and renamed, so a stopped run leaves no half file.
+        tmp = ensure_parent(path).with_suffix(f".{threading.get_ident()}.tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(data, fh, separators=(",", ":"))
+        tmp.replace(path)
+    return data
+
+
 def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
     """Download NAV history and return the corrected DAILY frame.
 
@@ -719,7 +748,7 @@ def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
     That logic is subtle, it carries a hand-maintained table of scheme codes,
     and a second copy would drift the moment either was edited.
     """
-    data    = _get_json(f"{MFAPI_BASE}/{amfi_code}")
+    data    = _scheme_json(amfi_code)
     records = data.get("data", [])
     if not records:
         raise ValueError(f"No NAV data for AMFI code {amfi_code}")
@@ -856,7 +885,9 @@ def fetch_nav(amfi_code: str) -> pd.DataFrame:
 def _month_ends(df: pd.DataFrame) -> pd.DataFrame:
     eom = df.set_index("date")["nav"].resample("ME").last().dropna()
     ret = eom.pct_change().dropna()
-    return pd.DataFrame({"nav": eom, "ret": ret}).dropna()
+    # The first month has a NAV and no return. It stays: it is where the first
+    # return starts from, and Max_DD and Calmar need it.
+    return pd.DataFrame({"nav": eom, "ret": ret})
 
 
 def fetch_nav_daily(amfi_code: str) -> pd.DataFrame:
@@ -916,7 +947,7 @@ def get_rf_monthly() -> pd.Series:
     series_list = []
     for fname, code in OVERNIGHT_CODES.items():
         try:
-            data    = _get_json(f"{MFAPI_BASE}/{code}")
+            data    = _scheme_json(code)
             records = data.get("data", [])
             if not records:
                 continue
@@ -1859,21 +1890,16 @@ def _metrics_for_window(
     # ── Sharpe ────────────────────────────────────────────────────────────────
     sharpe = (ann_ret - ann_rf) / std_dev if std_dev > 1e-9 else np.nan
 
-    # ── Sortino (downside = monthly returns below that month's Rf) ────────────
-    # IMPORTANT: downside deviation is computed on raw returns that fall below
-    # their corresponding Rf, NOT on excess returns that are negative.
-    # Using excess_monthly < 0 as the threshold but computing std on the raw
-    # ret values in those months avoids the Sharpe > Sortino inversion that
-    # occurs for near-flat funds where excess_monthly has higher variance than
-    # raw returns (because Rf subtraction adds noise to a near-constant series).
-    # Epsilon floor of 0.01% annualised prevents hyper-inflation for funds with
-    # prolonged bull runs where downside variance approaches zero.
-    SORTINO_DS_STD_FLOOR = 0.0001   # 0.01% annualised
-    downside_mask = (ret - rf_w) < 0          # months where fund underperformed Rf
-    downside_ret  = ret[downside_mask]         # raw returns in those months
-    ds_std_raw = float(downside_ret.std() * np.sqrt(12)) if len(downside_ret) > 1 else np.nan
-    ds_std     = max(ds_std_raw, SORTINO_DS_STD_FLOOR) if (ds_std_raw is not None and np.isfinite(ds_std_raw)) else np.nan
-    sortino    = (ann_ret - ann_rf) / ds_std if (ds_std and np.isfinite(ds_std)) else np.nan
+    # ── Sortino ───────────────────────────────────────────────────────────────
+    # Downside deviation is the root mean square SHORTFALL below Rf, over all
+    # months. It used to be the standard deviation of the returns in the bad
+    # months, which measures how much those differ from each other: a fund
+    # that fell short by the same amount every month showed almost no risk.
+    # The floor (0.01% annualised) stands in for a fund that never fell short.
+    SORTINO_DS_STD_FLOOR = 0.0001
+    shortfall = np.minimum(ret - rf_w, 0.0)
+    ds_dev    = float(np.sqrt((shortfall ** 2).mean()) * np.sqrt(12))
+    sortino   = (ann_ret - ann_rf) / max(ds_dev, SORTINO_DS_STD_FLOOR)
 
     # ── Beta & Alpha ──────────────────────────────────────────────────────────
     # Guard against degenerate benchmark (e.g. Rf used as proxy → near-constant)
@@ -1918,12 +1944,12 @@ def _metrics_for_window(
     # 0.01% matches the Sortino denominator floor for consistency.
     mdd_for_calmar = mdd if abs(mdd) >= 0.0001 else -0.0001
 
-    n_years = len(nav) / 12.0
+    n_years = (len(nav) - 1) / 12.0
     if len(nav) >= 2 and nav.iloc[0] > 0 and n_years > 0:
         cagr_window = float((nav.iloc[-1] / nav.iloc[0]) ** (1.0 / n_years) - 1)
     else:
         cagr_window = np.nan
-    calmar = (abs(cagr_window) / abs(mdd_for_calmar)
+    calmar = (cagr_window / abs(mdd_for_calmar)
               if (mdd_for_calmar < -1e-9 and np.isfinite(cagr_window)) else np.nan)
 
     def _r(v):
@@ -1951,20 +1977,13 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
     -------------
     Three windows are always attempted: 10Y (120 months), 5Y (60 months), 3Y (36 months).
     Each window only produces output if the fund has at least that much history.
-    A window that falls back to fewer months than requested still uses whatever
-    data is available (e.g. a 90-month fund fills the 5Y window with 60 months
-    and the 10Y window with all 90 months it has).
+    A window is blank until the fund has lived through all of it. A fund under
+    three years old gets one set over its whole life, in the _SI columns.
 
     Per-window columns (5 metrics × 3 windows = 15 columns):
         Std_Dev_10Y, Sharpe_10Y, Sortino_10Y, Max_DD_10Y, Calmar_10Y
         Std_Dev_5Y,  Sharpe_5Y,  Sortino_5Y,  Max_DD_5Y,  Calmar_5Y
         Std_Dev_3Y,  Sharpe_3Y,  Sortino_3Y,  Max_DD_3Y,  Calmar_3Y
-    A metric is NaN for a given window when the fund does not yet have enough
-    history to populate that window (minimum 12 months for any window).  A
-    fund shorter than a window reports that window computed on all the data it
-    has, so a 20-month fund shows identical 3Y, 5Y, 7Y and 10Y figures --
-    History_Months is what distinguishes them.
-
     Alpha, Beta, Treynor are computed once on the longest available window
     (up to 10Y) for regression stability.
 
@@ -2007,20 +2026,22 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         bm_raw = get_debt_benchmark_monthly(start_date)
 
     # ── Compute the three windows ─────────────────────────────────────────────
-    # Each window slices the last N months.  If the fund is shorter than N,
-    # the slice naturally returns all available data (pandas iloc[-N:] behaviour).
-    # We still run the window; the result is based on whatever data exists.
-    # Windows with fewer than 12 months return empty dicts (handled in
-    # _metrics_for_window).
+    # A WINDOW IS BLANK UNLESS THE FUND HAS LIVED THROUGH ALL OF IT. A 20-month
+    # fund used to report the same 20 months as its 3Y, 5Y, 7Y and 10Y ratios.
+    # Funds under three years get one set, over everything they have, in the
+    # _SI (since inception) columns.
+    #
+    # The NAV slice is one longer than the returns: N returns span N + 1 month
+    # ends, and Max_DD and Calmar must see the first of them.
+    def _window(n_win):
+        if n_months < n_win:
+            return {}
+        return _metrics_for_window(ret.iloc[-n_win:], nav.iloc[-(n_win + 1):],
+                                   rf_all, bm_raw)
 
-    WINDOW_3Y = 36
-
-    windows = {}
-    for label, n_win in [("10Y", WINDOW_10Y), ("7Y", WINDOW_7Y),
-                         ("5Y", WINDOW_5Y),  ("3Y", WINDOW_3Y)]:
-        ret_w = ret.iloc[-n_win:]
-        nav_w = nav.loc[nav.index >= ret_w.index.min()]
-        windows[label] = _metrics_for_window(ret_w, nav_w, rf_all, bm_raw)
+    windows = {"10Y": _window(WINDOW_10Y), "7Y": _window(WINDOW_7Y),
+               "5Y": _window(WINDOW_5Y), "3Y": _window(WINDOW_3Y),
+               "SI": _window(n_months) if n_months < WINDOW_3Y else {}}
 
     # Rolling stats for worst-case scenario modelling
     rolling = {}
@@ -2040,16 +2061,16 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
                 and np.isfinite(s) and np.isfinite(c)
                 and s > 0 and c > 0):
             return round(float(np.sqrt(s * c)), 4)
-        # Sortino <= 0 or missing → zero quality credit (not NaN)
-        if s is not None and np.isfinite(s) and s <= 0:
+        # Either ratio <= 0 → zero quality credit (not NaN)
+        if any(v is not None and np.isfinite(v) and v <= 0 for v in (s, c)):
             return 0.0
         return np.nan
 
     # ── Assemble output dict ──────────────────────────────────────────────────
     out = {}
 
-    # Per-window metrics (5 metrics x 4 windows: 10Y, 7Y, 5Y, 3Y)
-    for label in ("10Y", "7Y", "5Y", "3Y"):
+    # Per-window metrics (5 metrics x 5 windows)
+    for label in windows:
         w = windows[label]
         out[f"Std_Dev_{label}"] = w.get("Std_Dev", np.nan)
         out[f"Sharpe_{label}"]  = w.get("Sharpe",  np.nan)
@@ -2084,7 +2105,7 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         if rolling.get(label)
     }
 
-    # Combined_Ratio columns (10Y, 7Y, 5Y, 3Y)
+    # Combined_Ratio columns
     # Cross-window safety: negative Sortino in 5Y or 10Y zeroes all windows.
     sort_5  = windows["5Y"].get("Sortino", np.nan)
     sort_10 = windows["10Y"].get("Sortino", np.nan)
@@ -2092,14 +2113,15 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         (sort_5  is not None and np.isfinite(sort_5)  and sort_5  < 0) or
         (sort_10 is not None and np.isfinite(sort_10) and sort_10 < 0)
     )
-    for label in ("10Y", "7Y", "5Y", "3Y"):
+    for label in windows:
         if any_negative_sortino:
             out[f"Combined_Ratio_{label}"] = 0.0
         else:
             out[f"Combined_Ratio_{label}"] = _combined(windows[label])
 
     # Alpha / Beta / Treynor on the longest available window (up to 10Y)
-    w_long = windows["10Y"]
+    w_long = _metrics_for_window(ret.iloc[-WINDOW_10Y:],
+                                 nav.iloc[-(WINDOW_10Y + 1):], rf_all, bm_raw)
     out["Alpha_10Y"]   = w_long.get("Alpha",   np.nan)
     out["Beta_10Y"]    = w_long.get("Beta",    np.nan)
     out["Treynor_10Y"] = w_long.get("Treynor", np.nan)
@@ -2275,7 +2297,13 @@ def main():
     parser.add_argument("--workers",        default=4, type=int,   help="Parallel threads")
     parser.add_argument("--build-map-only", action="store_true",
                         help="Only build the AMFI code map, then exit")
+    parser.add_argument("--saved-navs", action="store_true",
+                        help="Recompute from the NAVs the last run saved in "
+                             "data/nav/raw instead of downloading them")
     args = parser.parse_args()
+
+    global _raw_nav_dir, _use_saved_navs
+    _raw_nav_dir, _use_saved_navs = NAV_DIR / "raw", args.saved_navs
 
     # ── Ensure output directory exists ────────────────────────────────────────
     # The --output path is supplied by main.py as an absolute path inside the
@@ -2376,6 +2404,7 @@ def main():
         "Std_Dev_7Y",  "Sharpe_7Y",  "Sortino_7Y",  "Max_DD_7Y",  "Calmar_7Y",
         "Std_Dev_5Y",  "Sharpe_5Y",  "Sortino_5Y",  "Max_DD_5Y",  "Calmar_5Y",
         "Std_Dev_3Y",  "Sharpe_3Y",  "Sortino_3Y",  "Max_DD_3Y",  "Calmar_3Y",
+        "Std_Dev_SI",  "Sharpe_SI",  "Sortino_SI",  "Max_DD_SI",  "Calmar_SI",
         "Avg_CAGR_10Y",    "Min_CAGR_10Y",    "Pctile_CAGR_10Y",
         "Avg_Std_Dev_10Y",
         "Max_Std_Dev_10Y", "Worst_Max_DD_10Y",
@@ -2389,7 +2418,7 @@ def main():
         "Avg_Std_Dev_3Y",
         "Max_Std_Dev_3Y",  "Worst_Max_DD_3Y",
         "Combined_Ratio_10Y", "Combined_Ratio_7Y",
-        "Combined_Ratio_5Y",  "Combined_Ratio_3Y",
+        "Combined_Ratio_5Y",  "Combined_Ratio_3Y", "Combined_Ratio_SI",
         "Alpha_10Y", "Beta_10Y", "Treynor_10Y",
         "History_Months",
         *(f"{y}Y_CAGR" for y in TRAILING_YEARS),
@@ -2482,9 +2511,8 @@ def main():
                 rolling_json[fname] = series
         rolling_path = Path(args.output).parent / "rolling_data.json"
         try:
-            import json as _json
             with open(rolling_path, "w", encoding="utf-8") as _jf:
-                _json.dump(rolling_json, _jf, separators=(',', ':'))
+                json.dump(rolling_json, _jf, separators=(',', ':'))
             log.info("Rolling data saved -> %s (%d funds)",
                      rolling_path, len(rolling_json))
         except Exception as _je:
