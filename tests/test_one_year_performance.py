@@ -57,3 +57,20 @@ def test_top_third_needs_all_three_periods_and_enough_peers():
     assert df.loc["F9", "5Y_rank"] == pytest.approx(100)
     assert set(df.index[df["top_third_all"]]) == {"F7"}
     assert "vs_peers5" in df.columns
+
+
+def test_jump_free_ranking_drops_a_fund_that_lived_on_one_recovery(
+        tmp_path, capsys):
+    cols = [*METRICS.columns, *M.CLEAN]
+    rows = [["Debt Scheme - C", f"F{i}", *[i / 100] * 6] for i in range(1, 10)]
+    rows[8][5:] = [.001] * 3                # best only because of its jumps
+    df = M.compare(pd.DataFrame(rows, columns=cols)).set_index("Fund Name")
+    assert df.loc["F9", "top_third_all"]
+    assert not df.loc["F9", "top_third_no_jumps"]
+    assert df.loc["F8", "top_third_no_jumps"]
+
+    src, out = tmp_path / "m.csv", tmp_path / "o.csv"
+    pd.DataFrame(rows, columns=cols).to_csv(src, index=False)
+    assert M.main(["--metrics", str(src), "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "F9" in text.split("ONLY BECAUSE OF JUMPS")[1]

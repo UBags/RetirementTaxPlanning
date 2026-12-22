@@ -17,6 +17,10 @@ return against a fund, so a strong one having an ordinary year looks worse than
 a weak one doing the same. The top-third table asks instead which funds are in
 the best third of their category over 1, 5 AND 7 years.
 
+A THIRD TABLE, DEBT FUNDS ONLY, RANKS RETURNS WITHOUT ONE-DAY JUMPS. A bond
+written off and later recovered can put years of return into one day. Those
+returns are right but will not repeat; get_funds_data.py measures both.
+
 TARGET-MATURITY FUNDS ARE LEFT OUT. They wind down into cash, so their last
 year describes the calendar and not the fund.
 """
@@ -37,8 +41,11 @@ from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 CAGRS = ["1Y_CAGR", "5Y_CAGR", "7Y_CAGR"]
 RANKS = ["1Y_rank", "5Y_rank", "7Y_rank"]     # percentile in category, 100 best
+CLEAN = [f"{c}_No_Jumps" for c in CAGRS]      # debt funds only
+CLEAN_RANKS = ["1Y_clean_rank", "5Y_clean_rank", "7Y_clean_rank"]
 COLUMNS = ["Fund Type", "Fund Name", *CAGRS, "gap5", "gap7", "vs_peers5",
-           "keeping_up", "good_long_run", "peers", *RANKS, "top_third_all"]
+           "keeping_up", "good_long_run", "peers", *RANKS, "top_third_all",
+           *CLEAN, *CLEAN_RANKS, "top_third_no_jumps", "NAV_Flags"]
 TOP_THIRD = 100 * 2 / 3
 MIN_PEERS = 8       # a third of fewer funds than this is one or two of them
 
@@ -46,7 +53,11 @@ MIN_PEERS = 8       # a third of fewer funds than this is one or two of them
 def compare(metrics):
     """One row per fund with 5 years of history, returns in percent."""
     df = metrics.copy()
-    df[CAGRS] = df[CAGRS].apply(pd.to_numeric, errors="coerce") * 100
+    for col in [*CLEAN, "NAV_Flags"]:           # a metrics file from before
+        if col not in df.columns:               # these columns existed
+            df[col] = None
+    df[CAGRS + CLEAN] = df[CAGRS + CLEAN].apply(
+        pd.to_numeric, errors="coerce") * 100
     dated = df["Fund Name"].map(lambda n: maturity(n) is not None)
     df = df[~dated & df["1Y_CAGR"].notna() & df["5Y_CAGR"].notna()].copy()
 
@@ -59,11 +70,13 @@ def compare(metrics):
     df["keeping_up"] = (df["gap5"] >= 0) & (
         (df["gap7"] >= 0) | df["gap7"].isna())
     df["good_long_run"] = df["5Y_CAGR"] >= by["5Y_CAGR"].transform("median")
-    for cagr, rank in zip(CAGRS, RANKS):
+    for cagr, rank in zip(CAGRS + CLEAN, RANKS + CLEAN_RANKS):
         df[rank] = by[cagr].rank(pct=True) * 100
     # A fund without seven years of history has no 7Y rank and cannot qualify.
     df["top_third_all"] = ((df[RANKS] >= TOP_THIRD).all(axis=1)
                            & (df["peers"] >= MIN_PEERS))
+    df["top_third_no_jumps"] = ((df[CLEAN_RANKS] >= TOP_THIRD).all(axis=1)
+                                & (df["peers"] >= MIN_PEERS))
     return df.sort_values(["Fund Type", "keeping_up", "5Y_CAGR"],
                           ascending=[True, False, False])[COLUMNS]
 
@@ -111,6 +124,29 @@ def main(argv=None):
               .assign(**{"Fund Name": m["Fund Name"].str[:46]})
               .round(dict.fromkeys(CAGRS, 1) | dict.fromkeys(RANKS, 0))
               .to_string(index=False, na_rep="-"))
+
+    clean = df[df.top_third_no_jumps].sort_values(
+        ["Fund Type", CLEAN[1]], ascending=[True, False])
+    print(f"\n\nDEBT FUNDS, TOP THIRD WITHOUT ONE-DAY JUMPS: {len(clean):,} "
+          f"funds (top {a.top} each)")
+    if df[CLEAN[0]].isna().all():
+        print("no such returns in this metrics file; run get_funds_data.py")
+    else:
+        print("nj = moves of 1.5% or more in a day left out")
+    for category, m in clean.groupby("Fund Type"):
+        print(f"\n{category}")
+        print(m.head(a.top)[["Fund Name", *CLEAN, *CAGRS]]
+              .assign(**{"Fund Name": m["Fund Name"].str[:46]})
+              .rename(columns=dict(zip(CLEAN, ["1Y_nj", "5Y_nj", "7Y_nj"])))
+              .round(1).to_string(index=False, na_rep="-"))
+
+    lost = df[df.top_third_all & df[CLEAN[0]].notna() & ~df.top_third_no_jumps]
+    if len(lost):
+        print("\n\nTOP THIRD ONLY BECAUSE OF JUMPS")
+        print(lost[["Fund Name", *CAGRS, *CLEAN]]
+              .assign(**{"Fund Name": lost["Fund Name"].str[:46]})
+              .rename(columns=dict(zip(CLEAN, ["1Y_nj", "5Y_nj", "7Y_nj"])))
+              .round(1).to_string(index=False, na_rep="-"))
     print(f"\nall {len(df):,} funds written to {a.out}")
     return 0
 

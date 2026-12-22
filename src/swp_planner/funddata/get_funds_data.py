@@ -640,8 +640,80 @@ def build_amfi_map(input_csv: str, output_csv: str = AMFI_MAP_FILE):
 # NAV FETCHING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _nav_history_frame(amfi_code: str) -> pd.DataFrame:
+DEBT_JUMP = 0.015           # a one-day move this big is an event, not accrual
+DEBT_MOVE_FLAG = 0.10
+OTHER_MOVE_FLAG = 0.20     # equity funds did fall 13% on 23 March 2020
+MAX_NAV_GAP_DAYS = 10       # a move across a longer hole is not a one-day move
+UNIT_FACTORS = (10, 100, 1000)
+TRAILING_YEARS = (1, 3, 5, 7, 10)
+
+
+def _is_debt(fund_type: str) -> bool:
+    return str(fund_type).strip().lower().startswith("debt scheme")
+
+
+def _is_unit_change(ratio: float) -> bool:
+    """Is this one-day NAV ratio a round change of face value, within 3%?"""
+    return any(abs(ratio * f - 1) < 0.03 or abs(ratio / f - 1) < 0.03
+               for f in UNIT_FACTORS)
+
+
+def _moves(df: pd.DataFrame) -> pd.DataFrame:
+    """NAV ratio between consecutive published NAVs, long holes left out."""
+    m = pd.DataFrame({"date": df["date"], "ratio": df["nav"] / df["nav"].shift()})
+    near = df["date"].diff() <= pd.Timedelta(days=MAX_NAV_GAP_DAYS)
+    return m[near]
+
+
+def trailing_returns(df: pd.DataFrame, debt: bool) -> dict:
+    """Trailing CAGRs over FULL years, from the daily NAVs.
+
+    They used to run between month ends. The newest "month end" is simply the
+    latest NAV, so a run on the 21st measured the year from 31 December to
+    21 December, and one on the 2nd measured eleven months.
+
+    THE _No_Jumps COLUMNS leave out every one-day move of DEBT_JUMP or more,
+    up or down. A debt fund that recovers a written-off bond gains years of
+    return in a day, and its CAGR then says nothing about what it earns. They
+    are blank for other funds, whose NAVs move that much with the market.
+    """
+    end, last = df["date"].iloc[-1], df["nav"].iloc[-1]
+    moves = _moves(df)
+    jumps = moves[(moves["ratio"] - 1).abs() >= DEBT_JUMP]
+    out = {}
+    for years in TRAILING_YEARS:
+        start = end - pd.DateOffset(years=years)
+        before = df[df["date"] <= start]
+        cagr = clean = np.nan
+        if not before.empty:
+            growth = last / before["nav"].iloc[-1]
+            cagr = growth ** (1 / years) - 1
+            if debt:
+                since = jumps["date"] > before["date"].iloc[-1]
+                clean = (growth / jumps.loc[since, "ratio"].prod()
+                         ) ** (1 / years) - 1
+        out[f"{years}Y_CAGR"] = round(float(cagr), 4)
+        out[f"{years}Y_CAGR_No_Jumps"] = round(float(clean), 4)
+    return out
+
+
+def nav_flags(df: pd.DataFrame, debt: bool) -> str:
+    """Large one-day moves, and any unit change that was corrected."""
+    moves = _moves(df)
+    limit = DEBT_MOVE_FLAG if debt else OTHER_MOVE_FLAG
+    big = moves[(moves["ratio"] - 1).abs() >= limit]
+    notes = [f"{d.date()} {'fell' if r < 1 else 'rose'} {abs(r - 1) * 100:.1f}%"
+             for d, r in zip(big["date"], big["ratio"])]
+    return "; ".join(notes + df.attrs.get("unit_changes", []))
+
+
+def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
     """Download NAV history and return the corrected DAILY frame.
+
+    For a debt fund (debt=True) a one-day move past the split thresholds is
+    corrected only when it is a round change of face value. A bond write-off
+    can take more than 60% off a debt fund, and rescaling the history would
+    erase that loss; it stays in the series and nav_flags reports it.
 
     Extracted from fetch_nav so fetch_nav and fetch_nav_daily can share it.
     That logic is subtle, it carries a hand-maintained table of scheme codes,
@@ -716,6 +788,7 @@ def _nav_history_frame(amfi_code: str) -> pd.DataFrame:
     # fixes the earliest remaining one and rescans, because scaling the rows
     # before a cutoff changes every ratio at and before it. Capped so that a
     # pathological series cannot spin.
+    unit_changes = []
     _MAX_AUTO_FIXES = 6
     for _auto_pass in range(_MAX_AUTO_FIXES if code_str not in _NAV_BASE_FIXES
                             else 0):
@@ -725,6 +798,8 @@ def _nav_history_frame(amfi_code: str) -> pd.DataFrame:
         for i in range(1, len(navs)):
             if navs[i - 1] > 0:
                 ratio = navs[i] / navs[i - 1]
+                if debt and not _is_unit_change(ratio):
+                    continue
                 if ratio < 0.40:                          # Split: NAV fell > 60%
                     if ratio < 0.02:
                         multiplier = 1 / 100
@@ -741,6 +816,8 @@ def _nav_history_frame(amfi_code: str) -> pd.DataFrame:
                         code_str, (1 - ratio) * 100,
                         str(cutoff.date()), multiplier, pre.sum()
                     )
+                    unit_changes.append(
+                        f"{cutoff.date()} unit change x{multiplier:g}")
                     _fixed_this_pass = True
                     break                        # rescan from the top
                 elif ratio > 2.5:                         # Consolidation
@@ -759,18 +836,24 @@ def _nav_history_frame(amfi_code: str) -> pd.DataFrame:
                         code_str, ratio, str(cutoff.date()),
                         multiplier, pre.sum()
                     )
+                    unit_changes.append(
+                        f"{cutoff.date()} unit change x{multiplier:g}")
                     _fixed_this_pass = True
                     break                        # rescan from the top
 
         if not _fixed_this_pass:
             break
 
+    df.attrs["unit_changes"] = unit_changes
     return df
 
 
 def fetch_nav(amfi_code: str) -> pd.DataFrame:
     """Download NAV history; return monthly EOM DataFrame with [nav, ret]."""
-    df = _nav_history_frame(amfi_code)
+    return _month_ends(_nav_history_frame(amfi_code))
+
+
+def _month_ends(df: pd.DataFrame) -> pd.DataFrame:
     eom = df.set_index("date")["nav"].resample("ME").last().dropna()
     ret = eom.pct_change().dropna()
     return pd.DataFrame({"nav": eom, "ret": ret}).dropna()
@@ -1739,17 +1822,6 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     }
 
 
-def _cagr(nav: pd.Series, years: int) -> float:
-    months = years * 12
-    if len(nav) < months + 1:
-        return np.nan
-    start = nav.iloc[-(months + 1)]
-    end   = nav.iloc[-1]
-    if start <= 0:
-        return np.nan
-    return (end / start) ** (1.0 / years) - 1
-
-
 def _max_drawdown(nav: pd.Series) -> float:
     roll_max = nav.cummax()
     return float(((nav / roll_max) - 1.0).min())
@@ -1956,13 +2028,6 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
                          ("5Y", WINDOW_5Y),  ("3Y", WINDOW_3Y)]:
         rolling[label] = _rolling_stats(nav, ret, n_win)
 
-    # ── CAGR (always from full history) ──────────────────────────────────────
-    cagr_1  = _cagr(nav, 1)
-    cagr_3  = _cagr(nav, 3)
-    cagr_5  = _cagr(nav, 5)
-    cagr_7  = _cagr(nav, 7)
-    cagr_10 = _cagr(nav, 10)
-
     def _r(v):
         if v is None: return np.nan
         f = float(v)
@@ -2042,13 +2107,6 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
     # History metadata
     out["History_Months"] = n_months
 
-    # Point-in-time CAGR columns (trailing from today)
-    out["1Y_CAGR"]  = _r(cagr_1)
-    out["3Y_CAGR"]  = _r(cagr_3)
-    out["5Y_CAGR"]  = _r(cagr_5)
-    out["7Y_CAGR"]  = _r(cagr_7)
-    out["10Y_CAGR"] = _r(cagr_10)
-
     return out
 
 
@@ -2087,8 +2145,11 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
 
     # ── Fetch & compute ───────────────────────────────────────────────────────
     try:
-        eom     = fetch_nav(str(amfi_code))
-        metrics = compute_metrics(eom, fund_type)
+        debt    = _is_debt(fund_type)
+        daily   = _nav_history_frame(str(amfi_code), debt=debt)
+        metrics = compute_metrics(_month_ends(daily), fund_type)
+        metrics.update(trailing_returns(daily, debt))
+        metrics["NAV_Flags"] = nav_flags(daily, debt)
         return {**base, **metrics}, None
     except requests.RequestException as exc:
         return base, f"{NETWORK_ERROR}{exc}"
@@ -2331,7 +2392,9 @@ def main():
         "Combined_Ratio_5Y",  "Combined_Ratio_3Y",
         "Alpha_10Y", "Beta_10Y", "Treynor_10Y",
         "History_Months",
-        "1Y_CAGR", "3Y_CAGR", "5Y_CAGR", "7Y_CAGR", "10Y_CAGR",
+        *(f"{y}Y_CAGR" for y in TRAILING_YEARS),
+        *(f"{y}Y_CAGR_No_Jumps" for y in TRAILING_YEARS),
+        "NAV_Flags",
     ]
 
     # REFUSE BEFORE WRITING ANYTHING. The missing funds are whichever ones the
@@ -2430,6 +2493,12 @@ def main():
         # Strip _rolling_series from df_out before CSV export
         if "_rolling_series" in df_out.columns:
             df_out = df_out.drop(columns=["_rolling_series"])
+
+        flagged = df_out[df_out["NAV_Flags"].fillna("") != ""]
+        for _, r in flagged.iterrows():
+            log.warning("NAV  %-60s | %s", r["Fund Name"], r["NAV_Flags"])
+        log.info("%d fund(s) with a large one-day move or a unit change; see "
+                 "the NAV_Flags column", len(flagged))
 
         df_out.to_csv(args.output, index=False)
         log.info("Saved %d results -> %s", len(df_out), args.output)
