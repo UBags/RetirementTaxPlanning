@@ -45,3 +45,15 @@ def test_it_runs_end_to_end(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "2 of 4 are keeping up" in text
     assert "Up on both Fund" in text and "Down on both Fund" not in text
+
+
+def test_top_third_needs_all_three_periods_and_enough_peers():
+    rows = [["C", f"F{i}", i / 100, i / 100, i / 100] for i in range(1, 10)]
+    rows[8][4] = None                       # best on 1Y and 5Y, no 7Y history
+    rows[7][2] = 0.0                        # poor over 5Y
+    rows += [["Small", f"S{i}", i / 100, i / 100, i / 100] for i in range(1, 6)]
+    df = M.compare(pd.DataFrame(rows, columns=METRICS.columns))
+    df = df.set_index("Fund Name")
+    assert df.loc["F9", "5Y_rank"] == pytest.approx(100)
+    assert set(df.index[df["top_third_all"]]) == {"F7"}
+    assert "vs_peers5" in df.columns

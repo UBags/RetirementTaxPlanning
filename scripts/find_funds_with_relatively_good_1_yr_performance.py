@@ -12,6 +12,11 @@ THE GAP IS JUDGED TWICE: in its own right, and against the median gap of the
 fund's category. In a weak year a whole category falls short of its long run
 together, and only the second figure says which funds slipped least.
 
+A SECOND TABLE RANKS THE RETURNS THEMSELVES. The gap counts a high 5-year
+return against a fund, so a strong one having an ordinary year looks worse than
+a weak one doing the same. The top-third table asks instead which funds are in
+the best third of their category over 1, 5 AND 7 years.
+
 TARGET-MATURITY FUNDS ARE LEFT OUT. They wind down into cash, so their last
 year describes the calendar and not the fund.
 """
@@ -31,8 +36,11 @@ from swp_planner.fund_filters.maturity import maturity  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 CAGRS = ["1Y_CAGR", "5Y_CAGR", "7Y_CAGR"]
+RANKS = ["1Y_rank", "5Y_rank", "7Y_rank"]     # percentile in category, 100 best
 COLUMNS = ["Fund Type", "Fund Name", *CAGRS, "gap5", "gap7", "vs_peers5",
-           "keeping_up", "good_long_run", "peers"]
+           "keeping_up", "good_long_run", "peers", *RANKS, "top_third_all"]
+TOP_THIRD = 100 * 2 / 3
+MIN_PEERS = 8       # a third of fewer funds than this is one or two of them
 
 
 def compare(metrics):
@@ -51,6 +59,11 @@ def compare(metrics):
     df["keeping_up"] = (df["gap5"] >= 0) & (
         (df["gap7"] >= 0) | df["gap7"].isna())
     df["good_long_run"] = df["5Y_CAGR"] >= by["5Y_CAGR"].transform("median")
+    for cagr, rank in zip(CAGRS, RANKS):
+        df[rank] = by[cagr].rank(pct=True) * 100
+    # A fund without seven years of history has no 7Y rank and cannot qualify.
+    df["top_third_all"] = ((df[RANKS] >= TOP_THIRD).all(axis=1)
+                           & (df["peers"] >= MIN_PEERS))
     return df.sort_values(["Fund Type", "keeping_up", "5Y_CAGR"],
                           ascending=[True, False, False])[COLUMNS]
 
@@ -85,6 +98,19 @@ def main(argv=None):
         print(m[["Fund Name", *CAGRS, "vs_peers5"]]
               .assign(**{"Fund Name": m["Fund Name"].str[:46]})
               .round(1).to_string(index=False, na_rep="-"))
+
+    third = df[df.top_third_all].sort_values(
+        ["Fund Type", "5Y_CAGR"], ascending=[True, False])
+    print(f"\n\nTOP THIRD OF THE CATEGORY OVER 1, 5 AND 7 YEARS: "
+          f"{len(third):,} funds (top {a.top} each, by 5Y)")
+    print("rank = percentile within the category, 100 is best; categories "
+          f"under {MIN_PEERS} funds and funds without 7 years are left out")
+    for category, m in third.groupby("Fund Type"):
+        print(f"\n{category}")
+        print(m.head(a.top)[["Fund Name", *CAGRS, *RANKS]]
+              .assign(**{"Fund Name": m["Fund Name"].str[:46]})
+              .round(dict.fromkeys(CAGRS, 1) | dict.fromkeys(RANKS, 0))
+              .to_string(index=False, na_rep="-"))
     print(f"\nall {len(df):,} funds written to {a.out}")
     return 0
 
