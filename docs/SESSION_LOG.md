@@ -14,10 +14,10 @@ of the conversation. Where a number appears it came from a run.
 
 | commit | what | snapshots |
 |---|---|---|
-| `87051b1` | pytest-xdist pinned, run in CI | none |
-| `ac41ad7` | per-year requirement-delivery guard, 5 scenarios, 25 items | none |
-| `bfbf226` | glide-path transition scheduler retired; 341 lines removed | **none** |
-| `3a3813c` | secant step in `solve_schedule`, gated so it cannot fire yet | **none** |
+| `5d8f6ab` | pytest-xdist pinned, run in CI | none |
+| `92fd9c0` | per-year requirement-delivery guard, 5 scenarios, 25 items | none |
+| `0a47dfa` | glide-path transition scheduler retired; 341 lines removed | **none** |
+| `33d8377` | secant step in `solve_schedule`, gated so it cannot fire yet | **none** |
 | — | Phase 3: the final cash identity + a double debit | all ten |
 | — | `PLAN_TOL = 1e-2` | none |
 | — | conservation identity, `YearSummary` fields | none |
@@ -229,23 +229,23 @@ Added when the session log was committed. §7 above was written at 4b-ii and is
 left as it stood; this records where its predictions held and where they did
 not.
 
-**All three conversions landed** — `7f271a5`, `2cb57ce`, `1ba8718` — each
+**All three conversions landed** — `e8a2d85`, `3101bc7`, `95eec42` — each
 guarded and each inert.
 
 **Only one of the three ever blocked the gate.** `_rebalance_portfolio`, which
 held the other two, was called nowhere in the engine: its caller went with the
-341 lines retired in `bfbf226`. §7's inventory came from grepping for lot
+341 lines retired in `0a47dfa`. §7's inventory came from grepping for lot
 assignments, which finds assignments but not callers. See `HANDOVER` §9.15.
 
 **§7 item 3 resolved itself.** HIFO lived only in `_rebalance_portfolio` and
 `_estimate_transition_tax`, both dead. Archiving them to
-`archive/rebalance_portfolio.py` (`73103bf`) removed HIFO entirely and moved no
+`archive/rebalance_portfolio.py` (`3828ebc`) removed HIFO entirely and moved no
 snapshot — the opposite of the prediction that it would move every one. Dead
 code cannot move a snapshot. 722 → 720.
 
 **§4.3's lesson had a second half that was missed.** Every Phase 4 verification
 was correctly shaped like the plan, and every one lived in a throwaway script.
-Nothing in the suite exercised a multi-folio path until `5b72d42` added
+Nothing in the suite exercised a multi-folio path until `7d5272e` added
 `tests/test_folio_set.py`. A fixture shaped like the plan proves nothing once
 the session ends unless it lives in the suite. 720 → 736.
 

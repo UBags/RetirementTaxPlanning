@@ -45,7 +45,7 @@ jobs:
       - name: Full suite
         # -n 4 is not for speed. Splitting the suite across workers is what
         # exposes order-dependent tests a sequential run hides; that is how
-        # a965e4a was found (HANDOVER §9.10). Four workers to match the
+        # c577a80 was found (HANDOVER §9.10). Four workers to match the
         # documented local command exactly.
         run: pytest -v -n 4 -m "not network"
 
