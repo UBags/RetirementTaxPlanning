@@ -38,6 +38,7 @@ from typing import Callable, Optional
 
 import requests
 
+from swp_planner.funddata.amfi_format import split_nav_line
 from swp_planner.paths import FUNDS_DIR
 
 AMFI_URL        = "https://portal.amfiindia.com/spages/NAVAll.txt"
@@ -210,8 +211,8 @@ def _parse_nav_text(
             current_scheme = m.group(1).strip()
             continue
         if current_scheme and ";" in ls:
-            parts = [p.strip() for p in ls.split(";")]
-            if len(parts) < 4 or not parts[3]:
+            parts = split_nav_line(ls)
+            if parts is None or not parts[3]:
                 skipped += 1
                 continue
             # ── Skip Regular plan variants (Direct-only universe) ─────

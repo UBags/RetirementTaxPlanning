@@ -89,6 +89,7 @@ import requests
 from scipy import stats
 from tqdm import tqdm
 
+from swp_planner.funddata.amfi_format import split_nav_line
 from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"(numpy|pandas|scipy).*")
@@ -413,15 +414,12 @@ def _load_amfi_master() -> pd.DataFrame:
             continue
 
         # Data lines
-        parts = line.split(";")
-        if len(parts) < 6:
+        parts = split_nav_line(line)
+        if parts is None:
             continue
-        try:
-            code = int(parts[0].strip())
-        except ValueError:
-            continue
+        code = int(parts[0])
 
-        scheme_name = parts[3].strip()
+        scheme_name = parts[3]
         name_lower  = scheme_name.lower()
 
         is_direct = ("direct" in name_lower)
