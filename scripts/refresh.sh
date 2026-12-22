@@ -6,6 +6,9 @@
 #
 # THE ORDER IS NOT A PREFERENCE. Each step needs the one before it:
 #
+#   0. nav_update        the day's NAVs of every scheme. Nothing below needs
+#                        them; get_funds_data.py does. THE FIRST RUN LOADS THE
+#                        HISTORY SINCE 2006, so do that one by hand.
 #   1. nsdl_daily        ratings, so holdings have something to resolve
 #                        against. Second, and the day's new funds resolve
 #                        against yesterday's ratings.
@@ -19,12 +22,11 @@
 #                        both the holdings from step 2 and the ratings those
 #                        holdings resolved to.
 #
-# THE METRICS CSV IS NOT REGENERATED HERE, DELIBERATELY. get_funds_data.py
-# downloads NAV history for every AMFI scheme from mfapi.in and recomputes
-# Sharpe, Sortino, Calmar and rolling CAGR -- hours of work against a third
-# endpoint, on data that moves slowly. Bolting it onto a job someone runs twice
-# a week would make that job unrunnable. Step 4 uses whatever CSV is on disk
-# and says how old it is; regenerating is a separate, deliberate act.
+# THE METRICS CSV IS NOT REGENERATED HERE, DELIBERATELY. It also rewrites the
+# risk-free rates in the configuration, which moves every plan's minimum
+# returns; that should be a separate, deliberate act. Step 4 uses whatever CSV
+# is on disk and says how old it is. Regenerate with get_funds_data.py, which
+# reads the NAVs from the database.
 #
 # If the CSV is absent, step 4 is SKIPPED rather than failed: ranking is the
 # only optional part of this pipeline, and a missing metrics file should not
@@ -73,6 +75,7 @@ step () {
   echo
 }
 
+step navs    "$PY" scripts/nav_update.py --dsn "$DSN"
 step nsdl    "$PY" scripts/nsdl_daily.py --dsn "$DSN"
 step funds   "$PY" scripts/fund_batch.py --dsn "$DSN" "$@"
 step reapply "$PY" scripts/fund_batch.py --dsn "$DSN" --reapply

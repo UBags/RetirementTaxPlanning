@@ -1,8 +1,4 @@
-"""Sharpe, Sortino, Calmar and Max_DD, and the NAVs saved for recomputing."""
-import gzip
-import json
-import sys
-
+"""Sharpe, Sortino, Calmar and Max_DD."""
 import numpy as np
 import pandas as pd
 import pytest
@@ -78,46 +74,3 @@ def test_a_young_fund_is_still_scored_and_says_how_young():
         {k: str(v) for k, v in metrics([0.01, 0.002] * 10).items()})
     assert got["sortino"] is not None and got["volatility"] is not None
     assert got["window"] == "20m" and got["window_label"] == "SI"
-
-
-# ── saved NAVs ──────────────────────────────────────────────────────────────
-
-def test_what_is_saved_is_what_was_downloaded(tmp_path, monkeypatch):
-    data = {"data": [{"date": "02-01-2024", "nav": "0.0"},
-                     {"date": "01-01-2024", "nav": "10.5"}]}
-    monkeypatch.setattr(G, "_raw_nav_dir", tmp_path / "raw")
-    monkeypatch.setattr(G, "_get_json", lambda url: data)
-    G._scheme_json("123")
-    path = tmp_path / "raw" / "123.json.gz"
-    with gzip.open(path, "rt") as fh:
-        assert json.load(fh) == data
-    assert [p.name for p in path.parent.iterdir()] == ["123.json.gz"]
-
-    def offline(url):
-        raise AssertionError("asked the network")
-    monkeypatch.setattr(G, "_get_json", offline)
-    monkeypatch.setattr(G, "_use_saved_navs", True)
-    assert G._scheme_json("123") == data
-
-
-def test_an_import_saves_nothing(monkeypatch):
-    assert G._raw_nav_dir is None
-    monkeypatch.setattr(G, "_get_json", lambda url: {"data": [1]})
-    assert G._scheme_json("123") == {"data": [1]}
-
-
-def test_missing_saved_navs_refuse_the_run(tmp_path, monkeypatch):
-    src, out = tmp_path / "in.csv", tmp_path / "out.csv"
-    pd.DataFrame({"Fund Type": [DEBT], "Fund Name": ["X"], "Fund Size": [1],
-                  "AMFI Code": ["123"]}).to_csv(src, index=False)
-    out.write_text("previous run")
-    monkeypatch.setattr(G, "NAV_DIR", tmp_path)
-    monkeypatch.setattr(G, "_raw_nav_dir", None)
-    monkeypatch.setattr(G, "_use_saved_navs", False)
-    monkeypatch.setattr(G, "_load_amfi_master", lambda: None)
-    monkeypatch.setattr(G, "get_nifty_monthly", lambda s: None)
-    monkeypatch.setattr(sys, "argv", ["x", "--input", str(src), "--output",
-                                      str(out), "--saved-navs"])
-    with pytest.raises(SystemExit):
-        G.main()
-    assert out.read_text() == "previous run"

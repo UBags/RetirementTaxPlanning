@@ -69,7 +69,6 @@ Building / reviewing the AMFI code map
 """
 
 import argparse
-import gzip
 import io
 import json
 import logging
@@ -92,8 +91,10 @@ import requests
 from scipy import stats
 from tqdm import tqdm
 
+from swp_planner.funddata import nav_adjust
 from swp_planner.funddata.amfi_format import split_nav_line
-from swp_planner.paths import FUNDS_DIR, LOGS_DIR, NAV_DIR, ensure_parent
+from swp_planner.ingest.nav_store import NavReader, default_dsn
+from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"(numpy|pandas|scipy).*")
 
@@ -639,19 +640,9 @@ def build_amfi_map(input_csv: str, output_csv: str = AMFI_MAP_FILE):
 DEBT_JUMP = 0.015           # a one-day move this big is an event, not accrual
 DEBT_MOVE_FLAG = 0.10
 OTHER_MOVE_FLAG = 0.20     # equity funds did fall 13% on 23 March 2020
+NAV_STALE_DAYS = 7
 MAX_NAV_GAP_DAYS = 10       # a move across a longer hole is not a one-day move
-UNIT_FACTORS = (10, 100, 1000)
 TRAILING_YEARS = (1, 3, 5, 7, 10)
-
-
-def _is_debt(fund_type: str) -> bool:
-    return str(fund_type).strip().lower().startswith("debt scheme")
-
-
-def _is_unit_change(ratio: float) -> bool:
-    """Is this one-day NAV ratio a round change of face value, within 3%?"""
-    return any(abs(ratio * f - 1) < 0.03 or abs(ratio / f - 1) < 0.03
-               for f in UNIT_FACTORS)
 
 
 def _moves(df: pd.DataFrame) -> pd.DataFrame:
@@ -703,37 +694,56 @@ def nav_flags(df: pd.DataFrame, debt: bool) -> str:
     return "; ".join(notes + df.attrs.get("unit_changes", []))
 
 
-class SavedNavMissing(requests.RequestException):
-    """Counted with the network failures, so that a run on an incomplete set
-    of saved NAVs is refused instead of replacing the metrics file."""
+class NavMissing(requests.RequestException):
+    """No NAVs in the database for this fund. Counted with the network
+    failures, so a run on a half-loaded database is refused instead of
+    replacing the metrics file."""
 
 
-# main() sets the folder. Importers and tests neither write nor read files.
-_raw_nav_dir: Optional[Path] = None
-_use_saved_navs = False
+# main() sets this. Without it every NAV comes from mfapi.in.
+_nav_db: Optional[NavReader] = None
 
 
 def _scheme_json(amfi_code) -> dict:
-    """mfapi's answer for one scheme, untouched, and kept on disk.
+    """One scheme's NAVs as published: from the database, else mfapi.in."""
+    if _nav_db is None:
+        return _get_json(f"{MFAPI_BASE}/{amfi_code}")
+    rows = _nav_db.raw(amfi_code)
+    if not rows:
+        raise NavMissing(f"no NAVs in the database for {amfi_code}")
+    return {"data": [{"date": d.strftime("%d-%m-%Y"), "nav": float(n)}
+                     for d, n in rows]}
 
-    SAVED BEFORE ANY CORRECTION, so a change to the corrections or the
-    formulas can be rerun with --saved-navs, without another download.
+
+def _open_nav_db(source: str, dsn: str) -> Optional[NavReader]:
+    """The database reader, or None to download.
+
+    "auto" downloads when there is no usable database, and says so: the app
+    also runs on machines without PostgreSQL. "db" stops instead.
     """
-    path = _raw_nav_dir / f"{amfi_code}.json.gz" if _raw_nav_dir else None
-    if _use_saved_navs:
-        if path is None or not path.exists():
-            raise SavedNavMissing(f"no saved NAVs for {amfi_code}")
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            return json.load(fh)
-
-    data = _get_json(f"{MFAPI_BASE}/{amfi_code}")
-    if path is not None and data.get("data"):
-        # Written aside and renamed, so a stopped run leaves no half file.
-        tmp = ensure_parent(path).with_suffix(f".{threading.get_ident()}.tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
-            json.dump(data, fh, separators=(",", ":"))
-        tmp.replace(path)
-    return data
+    if source == "download":
+        return None
+    try:
+        reader = NavReader(dsn)
+        upto = reader.loaded_to()
+        problem = (None if upto else
+                   "its NAVs are missing or half loaded; run "
+                   "scripts/nav_update.py")
+    except Exception as exc:
+        problem = str(exc).strip()
+    if problem:
+        if source == "db":
+            log.error("Cannot read NAVs from the database: %s", problem)
+            sys.exit(1)
+        log.warning("Not using the NAV database: %s. Downloading instead.",
+                    problem)
+        return None
+    age = (pd.Timestamp.today().normalize() - pd.Timestamp(upto)).days
+    log.info("NAVs from the database, loaded up to %s", upto)
+    if age > NAV_STALE_DAYS:
+        log.warning("The NAV database is %d days old; run "
+                    "scripts/nav_update.py", age)
+    return reader
 
 
 def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
@@ -748,6 +758,15 @@ def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
     That logic is subtle, it carries a hand-maintained table of scheme codes,
     and a second copy would drift the moment either was edited.
     """
+    if _nav_db is not None:
+        stored, changes = _nav_db.adjusted(amfi_code)
+        if stored:
+            df = pd.DataFrame(stored, columns=["date", "nav"])
+            df["date"] = pd.to_datetime(df["date"])
+            df["nav"] = df["nav"].astype(float)
+            return _with_changes(df, changes)
+        # Not sorted into direct, regular or IDCW: corrected from raw, below.
+
     data    = _scheme_json(amfi_code)
     records = data.get("data", [])
     if not records:
@@ -758,122 +777,15 @@ def _nav_history_frame(amfi_code: str, debt: bool = False) -> pd.DataFrame:
     df["nav"]  = pd.to_numeric(df["nav"], errors="coerce")
     df = df.dropna(subset=["nav"]).sort_values("date")
 
-    # A NAV OF ZERO IS A FEED ARTEFACT, NOT A PRICE, and dropna does not
-    # remove it. Left in, it does double damage: the split detector below sees
-    # a ratio of 0.000, reads it as a 100:1 split, rescales all the GOOD
-    # history before it by 1/100 -- and then breaks, spending the fund's one
-    # permitted fix so that a genuine consolidation later is never repaired.
-    #
-    # SBI Overnight (101206) is exactly this. A single zero on 2006-07-29
-    # shielded a real 100x consolidation on 2012-01-13, and the fund came out
-    # of the corpus at 34% CAGR with 2226% volatility.
-    df = df[df["nav"] > 0]
-
+    df, changes = nav_adjust.adjust(df[["date", "nav"]], amfi_code, debt)
     if df.empty:
         raise ValueError(f"NAV series empty after cleaning for code {amfi_code}")
+    return _with_changes(df, changes)
 
-    # ── NAV base adjustments for known unit-split discontinuities ─────────
-    # Some funds underwent unit consolidation/split where the MFAPI NAV series
-    # has a discontinuity (e.g. NAV jumps from ~24 to ~2455 overnight).
-    # We normalise pre-split NAVs to the post-split base so that the entire
-    # series is continuous and return calculations are correct.
-    # Format: amfi_code → (cutoff_date, multiplier_for_navs_before_cutoff)
-    _NAV_BASE_FIXES: dict[str, tuple[str, float]] = {
-        # ── Overnight / Liquid fund consolidations (low→high NAV) ─────
-        # Pre-split NAVs must be scaled UP to match post-consolidation base
-        "120785": ("2018-05-03", 100),    # UTI Overnight Fund
-        "140196": ("2017-07-02", 100),    # Edelweiss Liquid Fund
-        "145536": ("2022-08-17",  10),    # ICICI Prudential Overnight Fund
-        # ── Gold ETF face-value splits (high→low NAV) ────────────────
-        # Pre-split NAVs must be scaled DOWN to match post-split base
-        "113049": ("2021-02-22", 1/100),  # HDFC Gold ETF
-        "105463": ("2021-03-30", 1/100),  # UTI Gold Exchange Traded Fund
-        "111954": ("2022-01-10", 1/100),  # SBI Gold ETF
-        "115127": ("2021-11-29", 1/100),  # Aditya Birla Sun Life Gold ETF
-        "106193": ("2021-07-23", 1/10),   # Kotak Gold ETF
-        "113434": ("2020-07-27", 1/100),  # Axis Gold ETF
-        # ── Index ETF face-value splits (high→low NAV) ───────────────
-        "112351": ("2017-07-28", 1/10),   # Kotak Nifty 50 ETF
-        "135320": ("2023-09-26", 1/10),   # UTI Nifty 50 ETF
-        "135853": ("2021-02-22", 1/10),   # HDFC Nifty 50 ETF
-        "115512": ("2021-11-29", 1/10),   # ABSL Nifty 50 ETF
-    }
-    code_str = str(amfi_code)
-    if code_str in _NAV_BASE_FIXES:
-        cutoff_str, multiplier = _NAV_BASE_FIXES[code_str]
-        cutoff = pd.Timestamp(cutoff_str)
-        mask = df["date"] < cutoff
-        df.loc[mask, "nav"] = df.loc[mask, "nav"] * multiplier
-        log.debug("NAV base fix applied for code %s: ×%.4f before %s (%d rows adjusted)",
-                  code_str, multiplier, cutoff_str, mask.sum())
 
-    # ── Auto-detect remaining splits: single-day NAV change > 60% ───────
-    # Safety net for ETFs not yet in the manual table.
-    # Handles both splits (high→low, ratio < 0.40) and consolidations
-    # (low→high, ratio > 2.5).
-    # Skip auto-detect if a manual fix was already applied.
-    # RESCANNED UNTIL CLEAN, not once. The loop used to break after the first
-    # correction, so a fund with two discontinuities kept the second. Each pass
-    # fixes the earliest remaining one and rescans, because scaling the rows
-    # before a cutoff changes every ratio at and before it. Capped so that a
-    # pathological series cannot spin.
-    unit_changes = []
-    _MAX_AUTO_FIXES = 6
-    for _auto_pass in range(_MAX_AUTO_FIXES if code_str not in _NAV_BASE_FIXES
-                            else 0):
-        navs = df["nav"].tolist()
-        dates = df["date"].tolist()
-        _fixed_this_pass = False
-        for i in range(1, len(navs)):
-            if navs[i - 1] > 0:
-                ratio = navs[i] / navs[i - 1]
-                if debt and not _is_unit_change(ratio):
-                    continue
-                if ratio < 0.40:                          # Split: NAV fell > 60%
-                    if ratio < 0.02:
-                        multiplier = 1 / 100
-                    elif ratio < 0.15:
-                        multiplier = 1 / 10
-                    else:
-                        multiplier = ratio
-                    cutoff = pd.Timestamp(dates[i])
-                    pre = df["date"] < cutoff
-                    df.loc[pre, "nav"] = df.loc[pre, "nav"] * multiplier
-                    log.warning(
-                        "AUTO split-fix for code %s: NAV dropped %.1f%% on %s "
-                        "→ applied ×%.4f to %d pre-split rows",
-                        code_str, (1 - ratio) * 100,
-                        str(cutoff.date()), multiplier, pre.sum()
-                    )
-                    unit_changes.append(
-                        f"{cutoff.date()} unit change x{multiplier:g}")
-                    _fixed_this_pass = True
-                    break                        # rescan from the top
-                elif ratio > 2.5:                         # Consolidation
-                    if ratio > 50:
-                        multiplier = 100
-                    elif ratio > 5:
-                        multiplier = 10
-                    else:
-                        multiplier = ratio
-                    cutoff = pd.Timestamp(dates[i])
-                    pre = df["date"] < cutoff
-                    df.loc[pre, "nav"] = df.loc[pre, "nav"] * multiplier
-                    log.warning(
-                        "AUTO consolidation-fix for code %s: NAV jumped %.0fx "
-                        "on %s → applied ×%.1f to %d pre-split rows",
-                        code_str, ratio, str(cutoff.date()),
-                        multiplier, pre.sum()
-                    )
-                    unit_changes.append(
-                        f"{cutoff.date()} unit change x{multiplier:g}")
-                    _fixed_this_pass = True
-                    break                        # rescan from the top
-
-        if not _fixed_this_pass:
-            break
-
-    df.attrs["unit_changes"] = unit_changes
+def _with_changes(df, changes):
+    df.attrs["unit_changes"] = [
+        f"{pd.Timestamp(c).date()} unit change x{m:g}" for c, m in changes]
     return df
 
 
@@ -2167,7 +2079,7 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
 
     # ── Fetch & compute ───────────────────────────────────────────────────────
     try:
-        debt    = _is_debt(fund_type)
+        debt    = nav_adjust.is_debt(fund_type)
         daily   = _nav_history_frame(str(amfi_code), debt=debt)
         metrics = compute_metrics(_month_ends(daily), fund_type)
         metrics.update(trailing_returns(daily, debt))
@@ -2297,13 +2209,15 @@ def main():
     parser.add_argument("--workers",        default=4, type=int,   help="Parallel threads")
     parser.add_argument("--build-map-only", action="store_true",
                         help="Only build the AMFI code map, then exit")
-    parser.add_argument("--saved-navs", action="store_true",
-                        help="Recompute from the NAVs the last run saved in "
-                             "data/nav/raw instead of downloading them")
+    parser.add_argument("--navs", choices=("auto", "db", "download"),
+                        default="auto",
+                        help="Where NAVs come from: the database, mfapi.in, or "
+                             "the database when there is one (default)")
+    parser.add_argument("--dsn", default=default_dsn())
     args = parser.parse_args()
 
-    global _raw_nav_dir, _use_saved_navs
-    _raw_nav_dir, _use_saved_navs = NAV_DIR / "raw", args.saved_navs
+    global _nav_db
+    _nav_db = _open_nav_db(args.navs, args.dsn)
 
     # ── Ensure output directory exists ────────────────────────────────────────
     # The --output path is supplied by main.py as an absolute path inside the
