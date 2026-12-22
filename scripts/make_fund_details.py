@@ -41,6 +41,7 @@ _ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
+from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 DEFAULT_DSN = "dbname=RetirementPlanning"
@@ -68,8 +69,9 @@ def rows_from_db(conn, require_holdings=True, require_code=True):
               FROM india.fund f {join}{clause}
              ORDER BY 1, 2
         """)
-        return [dict(zip(COLUMNS, (cat, name, "", code)))
+        rows = [dict(zip(COLUMNS, (canonical_category(cat), name, "", code)))
                 for cat, name, code in cur.fetchall()]
+    return sorted(rows, key=lambda r: (r["Fund Type"], r["Fund Name"]))
 
 
 def write(rows, path, backup=True):

@@ -73,6 +73,7 @@ import io
 import logging
 import re
 import sys
+import threading
 import time
 
 # Suppress numpy/pandas RuntimeWarnings from degenerate statistical computations
@@ -152,6 +153,18 @@ REQUEST_TIMEOUT    = (8, 30)   # (connect_timeout, read_timeout) in seconds
                                # Fast-fail on connection; allow 30s for data transfer
 MAX_RETRIES        = 2         # Reduced: fewer retries on unreachable hosts
 RETRY_BACKOFF      = 1.5
+
+# mfapi.in publishes no limit but enforces one. Eight unpaced workers drew 429s
+# on roughly half their requests, and the two quick retries landed inside the
+# same window, so large funds vanished from the output while small ones stayed.
+MFAPI_INTERVAL        = 0.5    # seconds between requests, ACROSS all threads
+RATE_LIMIT_RETRIES    = 8
+RATE_LIMIT_WAIT       = 5.0    # doubled per attempt when no Retry-After given
+RATE_LIMIT_MAX_WAIT   = 120.0
+
+# Above this share of funds lost to the NETWORK (not to short history), the
+# run is not a result and must not replace the last good one.
+MAX_NETWORK_FAILURES  = 0.02
 
 # Lookback windows
 WINDOW_5Y   = 60    # months for the 5-year window  (Sharpe, Sortino, Std_Dev)
@@ -340,14 +353,64 @@ _session.headers.update({
 })
 
 
+class _Pacer:
+    """One request slot at a time, shared by every worker thread.
+
+    A 429 pushes the next slot back for ALL threads, because the limit is on
+    the client and not on the thread that happened to be told.
+    """
+
+    def __init__(self, interval):
+        self.interval = interval
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self):
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if now >= self._next:
+                    self._next = now + self.interval
+                    return
+                delay = self._next - now
+            time.sleep(delay)
+
+    def pause(self, seconds):
+        with self._lock:
+            self._next = max(self._next, time.monotonic() + seconds)
+
+
+_mfapi_pacer = _Pacer(MFAPI_INTERVAL)
+
+
+def _retry_after(response, attempt: int) -> float:
+    """Seconds to wait after a 429: the server's figure, else doubling."""
+    try:
+        wait = float(response.headers.get("Retry-After", ""))
+    except ValueError:                       # absent, or the HTTP-date form
+        wait = RATE_LIMIT_WAIT * 2 ** (attempt - 1)
+    return min(max(wait, 1.0), RATE_LIMIT_MAX_WAIT)
+
+
 def _get(url: str) -> requests.Response:
-    for attempt in range(1, MAX_RETRIES + 1):
+    paced = url.startswith(MFAPI_BASE)
+    attempt = limited = 0
+    while True:
+        if paced:
+            _mfapi_pacer.wait()
         try:
             r = _session.get(url, timeout=REQUEST_TIMEOUT)
+            if paced and r.status_code == 429 and limited < RATE_LIMIT_RETRIES:
+                limited += 1
+                wait = _retry_after(r, limited)
+                log.info("rate limited by mfapi.in; pausing %.0fs", wait)
+                _mfapi_pacer.pause(wait)
+                continue
             r.raise_for_status()
             return r
         except requests.RequestException as exc:
-            if attempt == MAX_RETRIES:
+            attempt += 1
+            if attempt >= MAX_RETRIES or limited >= RATE_LIMIT_RETRIES:
                 raise
             wait = RETRY_BACKOFF ** attempt
             log.debug('Attempt %d failed for %s: %s — retrying in %.1fs',
@@ -2027,6 +2090,8 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
         eom     = fetch_nav(str(amfi_code))
         metrics = compute_metrics(eom, fund_type)
         return {**base, **metrics}, None
+    except requests.RequestException as exc:
+        return base, f"{NETWORK_ERROR}{exc}"
     except Exception as exc:
         return base, str(exc)
 
@@ -2034,6 +2099,13 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════════
+
+NETWORK_ERROR = "network: "
+
+
+def _network_failures(errors: list) -> int:
+    return sum(e["Error"].startswith(NETWORK_ERROR) for e in errors)
+
 
 def _write_risk_free_rate(results: list, df_out) -> None:
     """Measure the liquid-fund risk-free rate and write it to the config file.
@@ -2261,6 +2333,18 @@ def main():
         "History_Months",
         "1Y_CAGR", "3Y_CAGR", "5Y_CAGR", "7Y_CAGR", "10Y_CAGR",
     ]
+
+    # REFUSE BEFORE WRITING ANYTHING. The missing funds are whichever ones the
+    # server turned away, so a throttled run is not a smaller sample of the
+    # universe but a skewed one, and it would replace both the metrics file and
+    # the risk-free rates in the configuration.
+    lost = _network_failures(errors)
+    if lost > MAX_NETWORK_FAILURES * len(funds):
+        pd.DataFrame(errors).to_csv(error_file, index=False)
+        log.error("REFUSED: %d of %d funds failed on the network. %s and the "
+                  "configuration are unchanged; errors in %s. Run it again "
+                  "later.", lost, len(funds), args.output, error_file)
+        sys.exit(1)
 
     if results:
         df_out = pd.DataFrame(results).reindex(columns=cols)

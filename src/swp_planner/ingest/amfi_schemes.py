@@ -54,7 +54,7 @@ from __future__ import annotations
 import re
 import urllib.request
 
-from swp_planner.funddata.amfi_format import split_nav_line
+from swp_planner.funddata.amfi_format import canonical_category, split_nav_line
 
 NAV_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 
@@ -137,7 +137,7 @@ def _section(line):
     if not m:
         return None
     kind = " ".join(m.group(1).split()).title()
-    category = " ".join(m.group(2).split())
+    category = canonical_category(m.group(2))
     return kind, category
 
 

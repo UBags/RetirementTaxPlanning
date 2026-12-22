@@ -38,7 +38,7 @@ from typing import Callable, Optional
 
 import requests
 
-from swp_planner.funddata.amfi_format import split_nav_line
+from swp_planner.funddata.amfi_format import canonical_category, split_nav_line
 from swp_planner.paths import FUNDS_DIR
 
 AMFI_URL        = "https://portal.amfiindia.com/spages/NAVAll.txt"
@@ -206,9 +206,11 @@ def _parse_nav_text(
         line_count += 1
         if not ls or ls.startswith("Scheme Code;"):
             continue
-        m = re.search(r'Schemes?\((.+?)\)', ls)
+        # Greedy to the closing bracket: "Fund of Funds Scheme (Domestic)" has
+        # brackets of its own. Data rows are never headers.
+        m = None if ";" in ls else re.search(r'Schemes?\s*\((.+)\)\s*$', ls)
         if m:
-            current_scheme = m.group(1).strip()
+            current_scheme = canonical_category(m.group(1))
             continue
         if current_scheme and ";" in ls:
             parts = split_nav_line(ls)

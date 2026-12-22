@@ -76,6 +76,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from swp_planner.funddata.amfi_format import canonical_category
 from swp_planner.paths import NAV_DIR, ensure_parent
 
 log = logging.getLogger("nav_corpus")
@@ -147,7 +148,7 @@ def _subcategory(amfi_category):
     inner = amfi_category
     if "(" in inner and ")" in inner:
         inner = inner[inner.index("(") + 1:inner.rindex(")")]
-    return inner.rsplit(" - ", 1)[-1].strip()
+    return canonical_category(inner).rsplit(" - ", 1)[-1].strip()
 
 
 _PLAN_WORDS = ("regular plan", "direct plan", "super institutional",

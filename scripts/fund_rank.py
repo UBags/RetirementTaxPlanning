@@ -43,6 +43,7 @@ if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
 from swp_planner.fund_filters import fund_score as FS  # noqa: E402
+from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.ingest import fund_store as F  # noqa: E402
 from swp_planner.lookup.api import normalise as _normalise  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
@@ -151,7 +152,10 @@ def peer_groups(funds, min_peers=FS.MIN_PEERS):
     """
     by_cat = {}
     for f in funds:
-        cat = f.get("category") or f.get("metrics_category") or "(uncategorised)"
+        # Canonical HERE as well as at load: funds not re-fetched since AMFI
+        # renamed the categories are still stored under whichever name they had.
+        cat = canonical_category(
+            f.get("category") or f.get("metrics_category")) or "(uncategorised)"
         by_cat.setdefault(cat, []).append(f)
 
     groups, rolled = {}, {}
