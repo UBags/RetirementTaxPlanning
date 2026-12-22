@@ -54,6 +54,8 @@ from __future__ import annotations
 import re
 import urllib.request
 
+from swp_planner.funddata.amfi_format import split_nav_line
+
 NAV_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 
 TIMEOUT = 120
@@ -163,8 +165,8 @@ def parse_nav_text(text):
             elif line.strip() and not line.lower().startswith("scheme code"):
                 amc = " ".join(line.split())
             continue
-        parts = [p.strip() for p in line.split(";")]
-        if len(parts) < 5 or not parts[0].isdigit():
+        parts = split_nav_line(line)
+        if parts is None:
             continue
         out.append(dict(scheme_code=int(parts[0]), isin=parts[1] or None,
                         name=parts[3], nav=parts[4], amc=amc,
@@ -280,6 +282,14 @@ def base_name(name):
 # a guess.
 INVESTABLE_SCHEME_TYPES = ("Open Ended",)
 
+# Well below the ~1,400 open-ended Direct-Growth funds in the real file, and
+# far above what a layout change leaves behind.
+MIN_UNIVERSE = 500
+
+
+class FeedFormatError(RuntimeError):
+    """NAVAll.txt arrived but did not yield a plausible fund universe."""
+
 
 def fund_names(rows, scheme_types=INVESTABLE_SCHEME_TYPES):
     """Deduplicated base names, with category, AMC and the codes behind each.
@@ -340,8 +350,22 @@ def excluded_by_word(rows):
 
 
 def load(url=NAV_URL, opener=None, timeout=TIMEOUT,
-         scheme_types=INVESTABLE_SCHEME_TYPES):
-    """Download and reduce, in one call."""
-    return fund_names(parse_nav_text(
-        fetch_nav_text(url, timeout=timeout, opener=opener)),
-        scheme_types=scheme_types)
+         scheme_types=INVESTABLE_SCHEME_TYPES, min_funds=MIN_UNIVERSE):
+    """Download and reduce, in one call.
+
+    RAISES ON AN IMPLAUSIBLY SMALL RESULT. When AMFI added two columns this
+    returned an empty list, the batch attempted nothing, and refresh.sh said
+    "funds ok" over holdings five months old. A feed that parses to almost
+    nothing is a broken feed, not a quiet day.
+    """
+    text = fetch_nav_text(url, timeout=timeout, opener=opener)
+    rows = parse_nav_text(text)
+    funds = fund_names(rows, scheme_types=scheme_types)
+    if len(funds) < min_funds:
+        header = next((ln.strip() for ln in text.splitlines()
+                       if ln.strip()), "")
+        raise FeedFormatError(
+            f"only {len(funds)} funds from {len(rows):,} scheme rows in "
+            f"{len(text):,} characters; expected at least {min_funds}. "
+            f"AMFI has probably changed the file. First line: {header[:160]}")
+    return funds
