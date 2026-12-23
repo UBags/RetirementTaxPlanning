@@ -1,6 +1,7 @@
 # Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
 # See LICENSE in the project root for license information.
-"""No single fund goes over the volatility and worst-fall limits of a period."""
+"""Neither a fund nor the portfolio goes over the volatility and worst-fall
+limits of a period."""
 import pandas as pd
 import pytest
 
@@ -100,6 +101,52 @@ def test_a_suggested_swap_keeps_to_the_limits(metrics, tmp_path):
                 assert "Steady" in s["candidate"]["name"]
 
 
+# ── the whole portfolio ──────────────────────────────────────────────────────
+def risk(r):
+    std, dd = A._latest_risk(r["df_input"])
+    return (100 * float((r["weights"] * std).sum()),
+            100 * float((r["weights"] * dd).sum()))
+
+
+LOOSE = dict(max_fund_std=0, max_fund_dd=0)
+
+
+def test_the_portfolio_limits_hold_in_every_period(metrics, tmp_path):
+    free, = allocate(metrics, tmp_path, period(1, 30, 7.0, **LOOSE))
+    std, dd = risk(free)
+    a, b = allocate(metrics, tmp_path,
+                    period(1, 15, 7.0, max_std_dev=std + .01, max_dd=dd + .01,
+                           **LOOSE),
+                    period(16, 30, 6.6, max_std_dev=.80, max_dd=.21, **LOOSE))
+    for r, s, d in ((a, std + .01, dd + .01), (b, .80, .21)):
+        assert r["success"], r["error"]
+        assert risk(r)[0] <= s + 1e-4 and risk(r)[1] <= d + 1e-4
+
+
+@pytest.mark.parametrize("tight", [{"max_std_dev": .84}, {"max_dd": .25}])
+def test_a_target_over_the_portfolio_limits_is_refused_with_real_numbers(
+        metrics, tmp_path, tight):
+    r, = allocate(metrics, tmp_path, period(1, 30, 7.0, **LOOSE | tight))
+    assert not r["success"] and "7.00% was asked for" in r["error"]
+    # the return it names can be had within the limits, and barely more cannot
+    best = float(r["error"].split("lower Min Ret% to ")[1].split("%")[0])
+    ok, = allocate(metrics, tmp_path, period(1, 30, best, **LOOSE | tight))
+    assert ok["success"], ok["error"]
+    over, = allocate(metrics, tmp_path, period(1, 30, best + .02, **LOOSE | tight))
+    assert not over["success"]
+    # and so can the target, within the limits it names
+    std, dd = (float(x.split("%")[0])
+               for x in r["error"].split("of at least ")[1:])
+    ok, = allocate(metrics, tmp_path,
+                   period(1, 30, 7.0, max_std_dev=std, max_dd=dd, **LOOSE))
+    assert ok["success"], ok["error"]
+
+
+def test_limits_no_mix_can_meet_say_so(metrics, tmp_path):
+    r, = allocate(metrics, tmp_path, period(1, 30, 6.0, max_std_dev=.1))
+    assert not r["success"] and "no mix" in r["error"]
+
+
 # ── The Allocate Capital window ──────────────────────────────────────────────
 def dialog(qtbot, tmp_path, params):
     metrics_file = tmp_path / "m.csv"
@@ -126,7 +173,7 @@ OLD = period(1, 30, 7.0, max_fund_std=1.5, max_fund_dd=1.5)
 def test_an_old_coarse_plan_takes_the_new_defaults(qtbot, tmp_path):
     d = dialog(qtbot, tmp_path, {"mode": "coarse", "chunks": [OLD]})
     assert limits(d) == [(2.0, 2.25)]
-    assert {"max_fund_std", "max_fund_dd"} <= {c[0] for c in d._COLUMNS}
+    assert {"max_fund_std", "max_fund_dd", "max_std_dev", "max_dd"} <= {c[0] for c in d._COLUMNS}
 
 
 def test_limits_someone_chose_are_kept(qtbot, tmp_path):

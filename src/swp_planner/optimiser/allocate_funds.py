@@ -1613,11 +1613,15 @@ def report(
     _row("Min avg return",
          op["min_return"],   final["min_return"]*100,   wtd_ret*100,
          lambda a, e: a >= e - 0.001)
+    chk_std, chk_dd = wtd_std, abs(wtd_dd)
+    if info.get("latest_fund_risk"):        # what the PuLP walk limits
+        _ls, _ld = _latest_risk(df_a)
+        chk_std, chk_dd = float(np.dot(w_a, _ls)), float(np.dot(w_a, _ld))
     _row("Max avg std dev",
-         op["max_std_dev"],  final["max_std_dev"]*100,  wtd_std*100,
+         op["max_std_dev"],  final["max_std_dev"]*100,  chk_std*100,
          lambda a, e: a <= e + 0.001)
     _row("Max avg drawdown",
-         op["max_dd"],       final["max_dd"]*100,       abs(wtd_dd)*100,
+         op["max_dd"],       final["max_dd"]*100,       chk_dd*100,
          lambda a, e: a <= e + 0.001)
     _row("Max per-fund",
          op["max_per_fund"], final["max_per_fund"]*100, result["Weight_%"].max(),
@@ -2486,6 +2490,7 @@ def _substitution_advisor(
               f"|dd| ≤ {cand_dd_cap*100:.2f}%")
 
         substitutions = []
+        latest_std, latest_dd = _latest_risk(df_full)
 
         for _, orow in outliers.iterrows():
             outlier_name = orow["Fund Name"]
@@ -2495,8 +2500,12 @@ def _substitution_advisor(
             # How much room does this fund's type have?
             type_wt_without = ca["type_weights"].get(outlier_type, 0) - outlier_wt
 
-            # Find candidates from full universe
+            # Find candidates from full universe. None riskier than the fund it
+            # replaces, so that a swap cannot take the portfolio over a limit.
+            own = df_full.index[df_full["Fund Name"] == outlier_name][0]
             candidates = df_full[
+                (latest_std <= latest_std[own] + 1e-12) &
+                (latest_dd <= latest_dd[own] + 1e-12) &
                 (df_full["adj_std"] <= cand_std_cap) &
                 (df_full["adj_dd"].abs() <= cand_dd_cap) &
                 (~df_full["Fund Name"].isin(existing_names)) &
@@ -5055,37 +5064,87 @@ def _within_fund_limits(df: pd.DataFrame, max_std: float, max_dd: float):
 
 
 def _why_no_portfolio(chunk, df: pd.DataFrame) -> str:
-    """Say what stops a period: the best return its limits leave room for."""
+    """Say what stops a period, the best return its limits leave room for, and
+    how far the portfolio limits would have to rise to earn what was asked."""
+    import math
+
     import pulp
 
-    ok = _within_fund_limits(df, chunk.max_fund_std, chunk.max_fund_dd)
-    d = df[ok]
-    limits = (f"funds within volatility {chunk.max_fund_std*100:g}% and "
-              f"worst fall {chunk.max_fund_dd*100:g}%")
-    prob = pulp.LpProblem("Best_Return", pulp.LpMaximize)
-    w = pulp.LpVariable.dicts("w", list(d.index), 0, chunk.max_per_fund)
-    z = pulp.LpVariable.dicts("z", list(d.index), cat="Binary")
-    prob += pulp.lpSum(w[i] * d.at[i, "adj_ret"] for i in d.index)
-    prob += pulp.lpSum(w.values()) == 1
-    for i in d.index:
-        prob += w[i] >= chunk.min_per_fund * z[i]
-        prob += w[i] <= chunk.max_per_fund * z[i]
-    for col, cap in (("Fund Type", chunk.max_per_type),
-                     ("AMC", chunk.max_per_amc)):
-        if col in d.columns and cap < 1:
-            for _, idx in d.groupby(col).groups.items():
-                prob += pulp.lpSum(w[i] for i in idx) <= cap
-    solved = len(d) and pulp.LpStatus[prob.solve(pulp.PULP_CBC_CMD(
-        msg=0, timeLimit=30, threads=1))] == "Optimal"
-    if not solved:
-        return (f"only {len(d)} {limits}, too few to share the money out. "
+    d = df[_within_fund_limits(df, chunk.max_fund_std, chunk.max_fund_dd)]
+    std, dd = _latest_risk(d)
+
+    def solve(goal, target=None, risk_limits=True):
+        """{fund: weight} with the highest return or the lowest volatility."""
+        if not len(d):
+            return None
+        prob = pulp.LpProblem("Reach", pulp.LpMaximize if goal == "return"
+                              else pulp.LpMinimize)
+        w = pulp.LpVariable.dicts("w", list(d.index), 0, chunk.max_per_fund)
+        z = pulp.LpVariable.dicts("z", list(d.index), cat="Binary")
+        ret  = pulp.lpSum(w[i] * d.at[i, "adj_ret"] for i in d.index)
+        risk = pulp.lpSum(w[i] * std[i] for i in d.index)
+        prob += ret if goal == "return" else risk
+        prob += pulp.lpSum(w.values()) == 1
+        if target is not None:
+            prob += ret >= target
+        if risk_limits:
+            prob += risk <= chunk.max_std_dev
+            prob += pulp.lpSum(w[i] * dd[i] for i in d.index) <= chunk.max_dd
+        for i in d.index:
+            prob += w[i] >= chunk.min_per_fund * z[i]
+            prob += w[i] <= chunk.max_per_fund * z[i]
+        for col, cap in (("Fund Type", chunk.max_per_type),
+                         ("AMC", chunk.max_per_amc)):
+            if col in d.columns and cap < 1:
+                for _, idx in d.groupby(col).groups.items():
+                    prob += pulp.lpSum(w[i] for i in idx) <= cap
+        done = pulp.LpStatus[prob.solve(pulp.PULP_CBC_CMD(
+            msg=0, timeLimit=30, threads=1))] == "Optimal"
+        return pd.Series({i: w[i].varValue or 0.0 for i in d.index}
+                         ) if done else None
+
+    def down(x):        # to two decimals, and still reachable
+        return math.floor(x * 1e4 + 1e-6) / 100
+
+    def up(x):
+        return math.ceil(x * 1e4 - 1e-6) / 100
+
+    funds = (f"funds within volatility {chunk.max_fund_std*100:g}% and "
+             f"worst fall {chunk.max_fund_dd*100:g}%")
+    asked = f"{chunk.min_return*100:.2f}% was asked for"
+    free = solve("return", risk_limits=False)
+    if free is None:
+        return (f"only {len(d)} {funds}, too few to share the money out. "
                 "Raise those limits, or the most allowed per fund, type or AMC.")
-    best = pulp.value(prob.objective)
-    if best < chunk.min_return:
-        return (f"{limits} can return at most {best*100:.2f}% a year; "
-                f"{chunk.min_return*100:.2f}% was asked for. Lower Min Ret%, "
-                "or raise the limits.")
-    return "no feasible portfolio found."
+    most = float((free * d["adj_ret"]).sum())
+    if most < chunk.min_return:
+        # Even with no limit on the portfolio's risk.
+        why = f"{funds} can return at most {down(most):.2f}% a year; {asked}."
+    else:
+        why = ""
+
+    held = (f"the portfolio limits (volatility {chunk.max_std_dev*100:g}%, "
+            f"worst fall {chunk.max_dd*100:g}%)")
+    kept = solve("return")
+    if kept is None:
+        calm = solve("risk", risk_limits=False)
+        return (f"no mix of these funds stays within {held}. The steadiest one "
+                f"has volatility {up((calm * std).sum()):.2f}% and worst fall "
+                f"{up((calm * dd).sum()):.2f}%.")
+    best = float((kept * d["adj_ret"]).sum())
+    if best >= chunk.min_return:
+        return "no feasible portfolio found."
+    reach = f"The highest Min Ret% that fits {held} is {down(best):.2f}%."
+    if why:
+        return f"{why} {reach} Lower Min Ret%, or raise the limits."
+    need = solve("risk", target=chunk.min_return, risk_limits=False)
+    return (f"{asked}, but the highest that fits {held} is {down(best):.2f}% "
+            f"a year. Either lower Min Ret% to {down(best):.2f}%, or accept "
+            "more risk: "
+            f"{chunk.min_return*100:.2f}% needs Vol%≤ of at least "
+            f"{max(up((need * std).sum()), chunk.max_std_dev*100):.2f}% and "
+            f"Fall%≤ of at least "
+            f"{max(up((need * dd).sum()), chunk.max_dd*100):.2f}%.")
 
 
 def run_pulp_commonality_walk(
@@ -5209,6 +5268,10 @@ def run_pulp_commonality_walk(
         mf_min   = min_alloc_fund if min_alloc_fund is not None else getattr(chunk, "min_per_fund", 0.02)
         ma_max   = getattr(chunk, "max_per_amc", 0.16)
         meq      = getattr(chunk, "min_equity_frac", 0.0)  # FIX: equity floor
+        # The whole portfolio's limits, on the weighted average of the figures
+        # the app shows. They are never relaxed: see _why_no_portfolio.
+        port_std_max = getattr(chunk, "max_std_dev", 1.0)
+        port_dd_max  = getattr(chunk, "max_dd", 1.0)
 
         # FIX: build list of equity fund indices once per chunk using
         # _classify_fund_type logic — the CSV stores raw AMFI strings like
@@ -5227,7 +5290,7 @@ def run_pulp_commonality_walk(
               f"fund: [{mf_min*100:.0f}%, {mf_max*100:.0f}%] | "
               f"type≤{mt_max*100:.0f}% | "
               f"amc≤{ma_max*100:.0f}% | "
-              f"max_rms_std≤{max_overall_std*100:.1f}% | "
+              f"portfolio: std≤{port_std_max*100:g}% |dd|≤{port_dd_max*100:g}% | "
               f"one fund: std≤{fund_std*100:g}% |dd|≤{fund_dd*100:g}% "
               f"({len(funds)} of {len(every_fund)} funds)"
               + (f" | min_eq≥{meq*100:.0f}% ({len(_equity_idx)} eq funds)" if meq > 1e-6 else ""))
@@ -5244,6 +5307,8 @@ def run_pulp_commonality_walk(
             _cs = pulp.LpVariable("cps", lowBound=0)
             _cp += _cs == pulp.lpSum([_cw[i] * std_avgs[i] for i in funds])
             _cp += _cs
+            _cp += _cs <= port_std_max
+            _cp += pulp.lpSum([_cw[i] * dd_abs_avgs[i] for i in funds]) <= port_dd_max
             _cp += pulp.lpSum([_cw[i] for i in funds]) == 1.0
             _cp += pulp.lpSum([_cw[i] * expected_returns[i] for i in funds]) >= r_target
             for i in funds:
@@ -5309,6 +5374,11 @@ def run_pulp_commonality_walk(
                 prob += port_std == pulp.lpSum(
                     [w[i] * std_avgs[i] for i in funds]
                 ), "Def_Port_Std"
+
+                prob += port_std <= port_std_max, "Max_Port_Std"
+                prob += pulp.lpSum(
+                    [w[i] * dd_abs_avgs[i] for i in funds]
+                ) <= port_dd_max, "Max_Port_DD"
 
                 # OBJECTIVE: minimise portfolio std_dev
                 if "risk_discount" in df.columns:

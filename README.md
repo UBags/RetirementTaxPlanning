@@ -556,7 +556,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
 | **Use conservative returns derived from 36-month rolling window** | 1. My Plan | A checkbox. Adds one more candidate to each fund's expected return, which is always the lowest candidate: the average of the first major low of its 36-month rolling return and the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too |
 | **Fetch** | 2. Fund Data | Download scheme names; work out the metrics of every fund in the database. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
-| **Allocate Capital** | 3. Allocation | Choose funds and weights for each period |
+| **Allocate Capital** | 3. Allocation | Choose funds and weights for each period. **Vol%≤** and **Fall%≤** limit the volatility and worst fall of the whole portfolio, **FStd%≤** and **FDD%≤** those of any one fund. If the return asked for does not fit the portfolio limits, it chooses nothing and gives the highest return that does |
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |
 | **Monte Carlo Simulation** | 4. Results | Sequence-of-returns stress test; opens fan charts |

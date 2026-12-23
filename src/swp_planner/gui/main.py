@@ -3515,15 +3515,16 @@ class AllocateCapitalDialog(QDialog):
     Dialog for  Allocation → Allocate Capital  (multi-chunk version).
 
     Finds the steadiest mix of funds that earns at least the return asked for
-    in each period, within the limits on each fund, type and AMC.
+    in each period, within the limits on the portfolio and on each fund, type
+    and AMC.
     """
 
     _DEFAULT_CHUNK = staticmethod(lambda yf, yt: {
         "year_from":       yf,
         "year_to":         yt,
         "min_return":      6.85,
-        "max_std_dev":     0.97,     # not shown; Optimize Sticky Portfolio
-        "max_dd":          0.75,     # reads both
+        "max_std_dev":     0.97,
+        "max_dd":          0.75,
         "max_per_fund":    8.0,
         "max_per_type":    24.0,
         "min_per_fund":    2.0,
@@ -3536,6 +3537,8 @@ class AllocateCapitalDialog(QDialog):
 
     _COLUMNS = [
         ("min_return",      "Min Ret%",    "float", 0.1,  30.0,  2),
+        ("max_std_dev",     "Vol%≤",       "float", 0.01, 50.0,  2),
+        ("max_dd",          "Fall%≤",      "float", 0.01, 90.0,  2),
         ("max_per_fund",    "Max/Fund%",   "float", 1.0, 100.0,  1),
         ("min_per_fund",    "Min/Fund%",   "float", 0.0,  50.0,  1),
         ("max_per_type",    "Max/Type%",   "float", 1.0, 100.0,  1),
@@ -3589,6 +3592,10 @@ class AllocateCapitalDialog(QDialog):
         self._chunk_label.setToolTip(
             "Each period gets the steadiest mix that earns at least Min Ret%.\n"
             "Funds are shared between periods where possible.\n\n"
+            "Vol% and Fall%: the highest volatility and worst fall allowed for\n"
+            "the whole portfolio, as the weighted average of its funds. If\n"
+            "Min Ret% cannot be earned within them, nothing is chosen and the\n"
+            "window says what can be.\n\n"
             "FStd% and FDD%: the highest volatility and worst fall allowed for\n"
             "any one fund, on the figures View Fund Selection shows.\n"
             "0 = no limit.")
