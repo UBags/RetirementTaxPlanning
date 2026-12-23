@@ -2276,8 +2276,60 @@ class MainWindow(QMainWindow):
 
     def _fetch_fund_metrics(self):
         """Open dialog to run get_funds_data.py and save Fund_Metrics_Output.csv."""
-        dlg = FetchFundMetricsDialog(self.output_dir, self)
+        dlg = FetchFundMetricsDialog(self.output_dir, self,
+                                     on_done=self._offer_refresh)
         dlg.exec()
+
+    def _offer_refresh(self, metrics: Path, parent=None):
+        """After a fetch: bring the funds already chosen up to date, keeping
+        the funds and the amounts. For a plan that is already invested."""
+        box = parent or self
+        try:
+            with open(metrics, newline="", encoding="utf-8-sig") as f:
+                names = {(r.get("Fund Name") or "").strip().lower()
+                         for r in csv.DictReader(f)}
+            held = set().union(*(s.held_funds() for s in self.scenarios))
+            if not any(n.strip().lower() in names for n in held):
+                return
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                    box, "Update Your Funds?",
+                    "Update the funds in your four options with these new "
+                    "figures?\n\nYour funds and amounts will not change.\n\n"
+                    "Choose No if you are about to run Allocate Capital: it "
+                    "reads the new figures itself.",
+                    buttons.Yes | buttons.No, buttons.No) != buttons.Yes:
+                return
+            # Work on copies, so that a problem half-way changes nothing.
+            import copy as _copy
+            new = [_copy.deepcopy(s) for s in self.scenarios]
+            old_names = set().union(
+                *(s.refresh_fund_figures(str(metrics)) for s in new))
+        except Exception as exc:
+            QMessageBox.critical(box, "Update Error",
+                                 f"Nothing was changed.\n\n{exc}")
+            return
+
+        lines = []
+        for i, (a, b) in enumerate(zip(self.scenarios, new), 1):
+            for x, y in zip(a.allocation_chunks or [a],
+                            b.allocation_chunks or [b]):
+                years = (f"years {x.year_from}–{x.year_to}"
+                         if a.allocation_chunks else "all years")
+                lines.append(f"Option {i}, {years}: "
+                             f"{x.portfolio_yield()*100:.2f}% → "
+                             f"{y.portfolio_yield()*100:.2f}%")
+        self.scenarios[:] = new
+        text = ("Expected return a year, before and after:\n\n"
+                + "\n".join(lines))
+        if old_names:
+            text += ("\n\nNot in the new file, so these keep their old "
+                     "figures:\n" + "\n".join(sorted(old_names)))
+        text += ("\n\nPress Run Calculations on each option to see the "
+                 "effect, then File → Save to keep the new figures.")
+        QMessageBox.information(box, "Funds Updated", text)
+        self.statusBar().showMessage(
+            "Fund figures updated. Run Calculations to see the effect.")
 
     def _offer_newer_metrics(self, metrics_path: Path) -> bool:
         """Offer the data/funds metrics when they are newer than this plan's.
@@ -3279,11 +3331,13 @@ class FetchFundMetricsDialog(QDialog):
     2. Output is written to  <output_dir>/Fund_Metrics_Output.csv.
     3. get_funds_data.py is invoked as a subprocess; live log is shown in a text area.
     4. Optional: number of worker threads (default 4).
+    5. `on_done(metrics file, this window)` runs after a successful fetch.
     """
 
-    def __init__(self, output_dir: Path, parent=None):
+    def __init__(self, output_dir: Path, parent=None, on_done=None):
         super().__init__(parent)
         self.output_dir = output_dir
+        self._on_done = on_done
         self.setWindowTitle("Fetch Fund Metrics")
         self.resize(700, 560)
 
@@ -3420,6 +3474,8 @@ class FetchFundMetricsDialog(QDialog):
                 self, "Complete",
                 f"Fund metrics saved to:\n{out}"
             )
+            if self._on_done:
+                self._on_done(out, self)
         else:
             msg = err or f"Process exited with code {returncode}"
             self._log(f"\n✗ Error: {msg}")

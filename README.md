@@ -554,7 +554,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
-| **Fetch** | 2. Fund Data | Download scheme names and fund metrics |
+| **Fetch** | 2. Fund Data | Download scheme names and fund metrics. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period |
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |

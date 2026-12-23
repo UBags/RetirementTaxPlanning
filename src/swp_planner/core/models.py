@@ -1083,6 +1083,48 @@ class AppState:
                     updated_names.add(f.name)
         return len(updated_names)
 
+    def held_funds(self) -> set:
+        """Names of the funds with money in them, in any period."""
+        lists = [ac.funds for ac in self.allocation_chunks] or [self.funds]
+        return {f.name for fs in lists for f in fs if f.allocation > 0}
+
+    def refresh_fund_figures(self, csv_path: str) -> set:
+        """New figures for the funds already chosen; funds and amounts stay.
+
+        Return rates that came from the funds follow them; a rate someone
+        typed in stays. A fund the file does not have, or has no returns for,
+        keeps its old figures. Returns the names of the held ones like that.
+        """
+        import csv as _csv
+        with open(csv_path, "r", encoding="utf-8-sig") as f:
+            fresh = {(r.get("Fund Name") or "").strip().lower()
+                     for r in _csv.DictReader(f)
+                     if any((r.get(f"{kind}_CAGR_{w}") or "").strip()
+                            for kind in ("Pctile", "Avg")
+                            for w in ("3Y", "5Y", "7Y", "10Y"))}
+
+        auto = []       # (rate row, the yield function it came from)
+        periods = self.allocation_chunks
+        for r in self.return_chunks if periods else ():
+            ac = next((c for c in periods
+                       if c.year_from <= r.year_from <= c.year_to), periods[-1])
+            source = next((y for y in (ac.optimized_yield, ac.portfolio_yield)
+                           if abs(y() - r.annual_return) < 5e-5), None)
+            if source:
+                auto.append((r, source))
+
+        every = [f for fs in [self.funds] + [ac.funds for ac in
+                 self.allocation_chunks] for f in fs]
+        kept = [(f, dict(vars(f))) for f in every
+                if f.name.strip().lower() not in fresh]
+        self.import_fund_metrics(csv_path)
+        for f, old in kept:
+            vars(f).update(old)
+        for r, source in auto:
+            r.annual_return = source()
+        held = self.held_funds()
+        return {f.name for f, _ in kept if f.name in held}
+
     def evaluate_chunk_scores(self) -> List[dict]:
         """
         Evaluate each allocation chunk using the composite score formula:
