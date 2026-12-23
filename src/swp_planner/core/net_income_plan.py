@@ -177,7 +177,7 @@ def solve_schedule(
     12 / months_in_fy(fy). Defaults to 1.
 
     Years that stop responding are frozen and reported in shortfalls rather
-    than chased.
+    than chased, unless what the other years do brings them back.
     """
     years: List[int] = sorted(targets)
     gross: Dict[int, float] = {
@@ -195,9 +195,22 @@ def solve_schedule(
         net = project(gross)
         errors = {fy: targets[fy] - net.get(fy, 0.0) for fy in years}
 
-        # Freeze any year that did not move when its requirement did.
+        # Freeze any year that did not move when its requirement did, and
+        # release one that has moved since. A frozen year's own requirement
+        # is held, so only the other years can have moved it: the first pass
+        # asks too much of every year, which can empty the corpus before the
+        # last ones, and it is back once the earlier years are cut. A year
+        # with more than its target is never frozen: it can always ask for
+        # less, even if a first cut only removes what the corpus lacked.
         for fy in years:
-            if frozen[fy] or fy not in prev_gross:
+            if fy not in prev_gross:
+                continue
+            if errors[fy] < -tol:
+                frozen[fy] = False
+                continue
+            if frozen[fy]:
+                frozen[fy] = abs(net.get(fy, 0.0)
+                                 - prev_net.get(fy, 0.0)) <= tol
                 continue
             dg = gross[fy] - prev_gross[fy]
             dn = net.get(fy, 0.0) - prev_net.get(fy, 0.0)

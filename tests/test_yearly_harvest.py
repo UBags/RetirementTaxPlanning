@@ -78,7 +78,8 @@ def run(s):
 
 
 @pytest.mark.parametrize("chunks, rate, equity", [
-    (1, 7.2, ()), (1, 8.5, ()), (2, 7.2, ()), (2, 8.5, ()), (2, 7.2, (0, 1)),
+    (1, 5.5, ()), (1, 7.2, ()), (1, 8.5, ()),
+    (2, 5.5, ()), (2, 7.2, ()), (2, 8.5, ()), (2, 7.2, (0, 1)),
 ])
 def test_it_cuts_the_tax_by_a_third_and_pays_the_same_cash(
         switch, chunks, rate, equity):
@@ -86,7 +87,7 @@ def test_it_cuts_the_tax_by_a_third_and_pays_the_same_cash(
     off, _ = run(s)
     switch(True)
     on, _ = run(s)
-    assert tax(off) > 10
+    assert tax(off) > 3
     assert tax(on) < .67 * tax(off)
     for a, b in zip(off, on):
         assert b.net_cash_total == pytest.approx(a.net_cash_total, abs=.03)

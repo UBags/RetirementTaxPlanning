@@ -76,6 +76,24 @@ def test_the_live_years_still_converge_around_a_dead_one():
         assert sol.net[fy] == pytest.approx(20.0, abs=1e-3)
 
 
+def test_a_year_that_comes_back_is_solved_after_all():
+    """The first pass asks for the whole target from every year. Where other
+    income covers half of it, that emptied the corpus before the last years.
+    They were frozen at one and a half times what they needed, though the money
+    was back a pass later, and the plan was still reported as solved."""
+    def project(gross):
+        left, net = 160.0, {}
+        for fy in sorted(gross):
+            paid = min(gross[fy], left)
+            left -= paid
+            net[fy] = 25.0 + paid
+        return net
+
+    sol = solve_schedule({fy: 50.0 for fy in range(1, 7)}, project)
+    assert sol.converged and not sol.shortfalls and not sol.overdeliveries
+    assert sol.gross == pytest.approx({fy: 25.0 for fy in range(1, 7)})
+
+
 def test_it_does_not_run_forever():
     targets = {fy: 20.0 for fy in range(1, 6)}
     sol = solve_schedule(targets, _linear_project(dead=(1, 2, 3, 4, 5)),
