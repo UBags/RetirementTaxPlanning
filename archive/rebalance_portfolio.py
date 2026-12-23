@@ -10,7 +10,7 @@ REPLACED BY
 
 WHY IT WAS REMOVED
     It was already dead. The glide-path transition scheduler was retired to a
-    hard cut in bfbf226 -- 341 lines, no snapshot moved -- and that commit
+    hard cut in 0a47dfa -- 341 lines, no snapshot moved -- and that commit
     removed the only caller of both functions. Neither has run since.
     glide_costs_by_fy in Engine.run() is the visible residue: it is
     initialised and read while nothing ever writes to it.

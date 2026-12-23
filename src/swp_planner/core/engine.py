@@ -6,7 +6,7 @@ Calculation engine for SWP Financial Planner — v7.
 
 NOTE ON THE v6/v7 ENTRIES BELOW: they describe _rebalance_portfolio and its
 HIFO "Tax Alpha" lot selection. Both are gone -- see
-archive/rebalance_portfolio.py. They had been dead since bfbf226 removed
+archive/rebalance_portfolio.py. They had been dead since 0a47dfa removed
 their caller. The engine now holds no HIFO anywhere: redemption is FIFO
 within a folio, and FolioSet chooses between folios, which is the only
 lot-selection lever that exists in practice.
@@ -252,7 +252,7 @@ class FolioSet:
     no longer meaningful, and the setter raises rather than silently corrupting
     a queue, which is why the harvest routes through harvest_to_budget above
     the gate. The two rebalance sells that used to rebind it went to
-    archive/rebalance_portfolio.py; they had been dead since bfbf226.
+    archive/rebalance_portfolio.py; they had been dead since 0a47dfa.
     """
 
     __slots__ = ("folios", "order", "threshold", "max_cohorts")

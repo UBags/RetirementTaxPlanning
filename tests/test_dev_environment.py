@@ -8,7 +8,7 @@ the application:
 
   1. `pytest-xdist` was required by the documented workflow (HANDOVER §0) and
      is credited in §9.10 with exposing the `is_liquid_fund` defect fixed in
-     a965e4a -- but it was declared in no requirements file and exercised by no
+     c577a80 -- but it was declared in no requirements file and exercised by no
      CI job. It existed only as an ad-hoc install on one machine, so a fresh
      clone could not reproduce the documented baseline.
 
@@ -99,7 +99,7 @@ def test_ci_runs_the_full_suite_under_xdist(project_root):
     )
     assert any(" -n " in ln for ln in runs), (
         "CI runs the full suite sequentially. Sequential runs hide "
-        "order-dependent tests (HANDOVER §9.10 -- this is how a965e4a was "
+        "order-dependent tests (HANDOVER §9.10 -- this is how c577a80 was "
         "found). Add `-n 4` to the full-suite step, or delete this test and "
         "record the decision in the handover.\n"
         f"  found: {runs}"

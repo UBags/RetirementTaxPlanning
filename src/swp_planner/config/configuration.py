@@ -107,7 +107,7 @@ REQUIRED_KEYS = frozenset({
 # optimiser ought to read them belongs to whoever owns that feature.
 #
 # Five more arrived when _rebalance_portfolio was archived: it was their only
-# reader, and it had been dead since bfbf226 removed its caller.  The four
+# reader, and it had been dead since 0a47dfa removed its caller.  The four
 # fallback_* rates were estimation rates used to size the rebalancing tax
 # budget, and nothing else ever wanted them.
 #
