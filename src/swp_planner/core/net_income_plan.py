@@ -126,6 +126,9 @@ class PlanSolution:
     overdeliveries: Dict[int, float] = field(default_factory=dict)
     iterations: int = 0
     converged: bool = False
+    #: The chunk transitions it was solved with, so that anything projecting
+    #: the same plan again (sensitivity, Monte Carlo) uses the same ones.
+    transition_plan: object = None
 
     @property
     def total_shortfall(self) -> float:
@@ -309,6 +312,7 @@ def project_plan(state, auto_transition: bool = True, **engine_kwargs):
         return {y.year: y.net_cash_total for y in yearly}
 
     solution = solve_schedule(targets, project, scale=scale, tol=PLAN_TOL)
+    solution.transition_plan = engine_kwargs.get("transition_plan")
     p_monthly, p_yearly, h_monthly, h_yearly = Engine(
         state, gross_schedule=solution.gross, **engine_kwargs).run()
     return p_monthly, p_yearly, h_monthly, h_yearly, solution

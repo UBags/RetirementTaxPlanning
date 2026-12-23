@@ -110,6 +110,19 @@ def _fmt(val: float, d: int = 2) -> str:
     return f"{val:,.{d}f}"
 
 
+def _fund_choice() -> str:
+    """How Allocate Capital picks funds, from the configuration."""
+    from swp_planner.optimiser.allocate_funds import min_credit_score, use_category_quality
+    try:
+        floor = min_credit_score()
+    except ValueError as exc:
+        return str(exc)
+    return (f"credit score {floor:g} or better" if floor
+            else "no credit filter (min_credit_score)") + "; " + (
+        "prefers a high Sharpe for the category" if use_category_quality()
+        else "category quality off (category_quality)")
+
+
 def _classify_fund_type(amfi_fund_type: str) -> str:
     """Map AMFI 'Fund Type' string to tax category: 'debt', 'equity', or 'other'.
 
@@ -152,8 +165,12 @@ def _classify_fund_type(amfi_fund_type: str) -> str:
         # FoF Domestic could be equity or debt depending on underlying;
         # conservatively treat as 'other' (12.5% no exemption)
         return "other"
+    if "equity savings" in t:
+        # SEBI requires 65% in equity, arbitrage included, which is what makes
+        # a fund equity-oriented for tax
+        return "equity"
     if any(k in t for k in ("dynamic asset", "balanced advantage",
-                             "equity savings", "multi asset")):
+                             "multi asset")):
         return "other"    # 35-65% equity → other category
     if "solution oriented" in t:
         return "equity"   # typically equity-heavy
@@ -877,7 +894,8 @@ def build_sensitivity_table(results: dict) -> QTableWidget:
     cols = (["FY Year"] +
             [f"{n} - Net Cash (L)" for n in names] +
             [f"{n} - Total Corpus (L)" for n in names])
-    t = QTableWidget(30, len(cols))
+    rows = max((len(ys) for ys in results.values()), default=0)
+    t = QTableWidget(rows, len(cols))
     t.setHorizontalHeaderLabels(cols)
     t.setAlternatingRowColors(True)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -938,6 +956,7 @@ class MainWindow(QMainWindow):
         self._scenario_yearly  = [None, None, None, None]
         self._scenario_sensitivity = [None, None, None, None]
         self._scenario_mc = [None, None, None, None]
+        self._scenario_huf_draws = [{}, {}, {}, {}]
 
         # output_dir is a window-level concept, never stored on AppState
         self._chart_windows = []         # keep references so GC doesn't kill them
@@ -1210,9 +1229,9 @@ class MainWindow(QMainWindow):
             chk_tax = QCheckBox("Minimise taxes")
             chk_tax.setChecked(False)
             chk_tax.setToolTip(
-                "When enabled, the engine runs a two-pass optimiser that shifts\n"
-                "withdrawal load from Personal to HUF each FY to minimise the\n"
-                "combined tax bill (Personal + HUF + rebalancing).")
+                "Tries drawing more from the HUF, in several ways, and keeps\n"
+                "whichever plan pays the least tax over its whole length.\n"
+                "The cash requirement is still met. Takes up to a minute.")
             stbar.addWidget(chk_tax)
 
             stbar.addStretch()
@@ -1677,42 +1696,30 @@ class MainWindow(QMainWindow):
             # plan must leave in hand. The withdrawal schedule that delivers
             # it is solved here, then projected.
             from swp_planner.core.net_income_plan import project_plan
-            p_monthly, p_yearly, h_monthly, _, self._plan_solution = project_plan(
+            # Nothing in the app sets HUF draws by year except the option
+            # below, which used to leave its own behind in saved projects.
+            self.state.huf_annual_requirements = {}
+            huf_draws = {}
+            p_monthly, p_yearly, h_monthly, _, solution = project_plan(
                 self.state,
                 conservative_mode=conservative,
                 glide_path=self.state.glide_path,
             )
-            if self._plan_solution.shortfalls:
-                worst = self._plan_solution.worst_year()
-                self._log(
-                    f"⚠  The plan cannot meet its target in "
-                    f"{len(self._plan_solution.shortfalls)} year(s); worst is "
-                    f"FY{worst}, short by "
-                    f"{self._plan_solution.shortfalls[worst]:.2f} L.")
-
             # ── Tax-optimal HUF–Personal withdrawal split ─────────────────
             # Only runs when the user has explicitly enabled the checkbox.
             if (self.chk_tax_optimise.isChecked()
                     and self.state.huf_withdrawal_chunks):
-                import copy as _copy
-                saved_reqs = _copy.deepcopy(self.state.annual_requirements)
-                saved_huf  = _copy.deepcopy(
-                    getattr(self.state, 'huf_annual_requirements', {}))
                 try:
-                    p_monthly, p_yearly, h_monthly, _ = (
+                    p_monthly, p_yearly, h_monthly, solution, huf_draws = (
                         optimize_withdrawal_split(
                             self.state,
-                            p_monthly, h_monthly, p_yearly,
+                            p_monthly, h_monthly, p_yearly, solution,
                             user_cap=7.5,
                             conservative_mode=conservative,
                             glide_path=self.state.glide_path,
                         )
                     )
                 except Exception:
-                    # If optimizer fails, restore original settings and
-                    # keep baseline results
-                    self.state.annual_requirements = saved_reqs
-                    self.state.huf_annual_requirements = saved_huf
                     traceback.print_exc()
                     QMessageBox.warning(
                         self, "Tax Optimisation Skipped",
@@ -1724,6 +1731,7 @@ class MainWindow(QMainWindow):
                         "withdrawal settings and try again."
                     )
 
+            self._scenario_huf_draws[self._active_scenario_idx] = huf_draws
             self._last_yearly  = p_yearly
             self._last_results = (p_monthly, p_yearly, h_monthly, p_yearly)
             self._last_yearly_rows = p_yearly
@@ -1732,6 +1740,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Done [{mode_str} mode]. "
                 f"{len(p_monthly)} personal months, {len(h_monthly)} HUF months.")
+            if solution.shortfalls:
+                worst = solution.worst_year()
+                QMessageBox.warning(
+                    self, "Plan Falls Short",
+                    f"The plan cannot meet its target in "
+                    f"{len(solution.shortfalls)} year(s). The worst is "
+                    f"FY{worst}, short by {solution.shortfalls[worst]:.2f} L.")
         except Exception:
             QMessageBox.critical(self, "Calculation Error", traceback.format_exc())
             self.statusBar().showMessage("Error.")
@@ -2215,6 +2230,15 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(t)
         return container
+    def _planned_state(self):
+        """The state as last calculated: with the HUF draws that 'Minimise
+        taxes' chose, if it chose any."""
+        import copy as _copy
+        st = _copy.copy(self.state)
+        st.huf_annual_requirements = dict(
+            self._scenario_huf_draws[self._active_scenario_idx])
+        return st
+
     def _run_sensitivity(self):
         dlg = SensitivityDialog(self.state, self)
         if not dlg.exec():
@@ -2223,8 +2247,14 @@ class MainWindow(QMainWindow):
         if not scenarios:
             return
         try:
-            results = run_sensitivity(self.state, scenarios,
-                                      glide_path=self.state.glide_path)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                results = run_sensitivity(
+                    self._planned_state(), scenarios,
+                    conservative_mode=self.btn_mode.isChecked(),
+                    glide_path=self.state.glide_path)
+            finally:
+                QApplication.restoreOverrideCursor()
             self._last_sensitivity = results
             self._clear_layout(self.tab_sens_l)
 
@@ -2314,16 +2344,21 @@ class MainWindow(QMainWindow):
 
             # Monte Carlo stress-tests the schedule the deterministic solve
             # chose; it does not re-plan per path. Without this it would read
-            # the NET target as a gross withdrawal.
-            _sol = getattr(self, "_plan_solution", None)
+            # the NET target as a gross withdrawal. Solved here rather than
+            # kept from Run Calculations: the inputs, or the option tab, may
+            # have changed since.
+            plan_state = self._planned_state()
+            from swp_planner.core.net_income_plan import project_plan
+            *_, _sol = project_plan(plan_state)
             mc_kwargs = dict(
                 n_sims=n_sims, sigma_override=sigma_override,
                 floor_multiplier=floor_multiplier,
                 cap_multiplier=cap_multiplier,
                 seed=seed, use_bootstrap=use_bootstrap, block_length=block_length,
-                gross_schedule=(_sol.gross if _sol is not None else None),
+                gross_schedule=_sol.gross,
+                transition_plan=_sol.transition_plan,
             )
-            res = run_monte_carlo(self.state, **mc_kwargs)
+            res = run_monte_carlo(plan_state, **mc_kwargs)
 
             _stage("Calculating percentiles & ruin statistics…", 5)
             _stage("Done.", 6)
@@ -2963,6 +2998,7 @@ class MainWindow(QMainWindow):
             self._scenario_yearly  = [None, None, None, None]
             self._scenario_sensitivity = [None, None, None, None]
             self._scenario_mc = [None, None, None, None]
+            self._scenario_huf_draws = [{}, {}, {}, {}]
             # Sync all per-scenario widgets to defaults
             for si in range(4):
                 sw = self._swidgets[si]
@@ -3016,6 +3052,7 @@ class MainWindow(QMainWindow):
             self._scenario_yearly  = [None, None, None, None]
             self._scenario_sensitivity = [None, None, None, None]
             self._scenario_mc = [None, None, None, None]
+            self._scenario_huf_draws = [{}, {}, {}, {}]
             # Update output_dir to the folder containing the project file
             project_dir = Path(path).parent
             if project_dir.exists():
@@ -3771,7 +3808,8 @@ class AllocateCapitalDialog(QDialog):
         layout.addWidget(QLabel(
             f"<b>Input:</b> {metrics_path}  ({describe(metrics_path)})<br>"
             f"<b>Outputs:</b> {output_dir}/allocation_chunk_N_yrX-Y.csv"
-            f"  +  allocation_summary.csv"
+            f"  +  allocation_summary.csv<br>"
+            f"<b>Funds:</b> {_fund_choice()}"
         ))
 
         # ── Mode radio buttons ────────────────────────────────────────────────
@@ -4801,7 +4839,7 @@ class AllocateCapitalDialog(QDialog):
                         calmar  = _fb(row, "Calmar_10Y",  "Calmar_5Y",  "Calmar_3Y"),
                         alpha   = _fb(row, "Alpha_10Y"),
                         treynor = _fb(row, "Treynor_10Y"),
-                        max_dd  = dd_used,
+                        max_dd  = dd_used / 100.0,   # FundEntry: a fraction
                         beta    = _fb(row, "Beta_10Y"),
                         combined_ratio = _fb(row, "Combined_Ratio_10Y", "Combined_Ratio_5Y", "Combined_Ratio_3Y"),
                         cagr_1=_fn(row, "1Y_CAGR"), cagr_3=_fn(row, "3Y_CAGR"),
@@ -4984,7 +5022,7 @@ class AllocateCapitalDialog(QDialog):
                     calmar  = _fb(row, "Calmar_10Y",        "Calmar_5Y",        "Calmar_3Y"),
                     alpha   = _fb(row, "Alpha_10Y"),
                     treynor = _fb(row, "Treynor_10Y"),
-                    max_dd  = dd_used,
+                    max_dd  = dd_used / 100.0,   # FundEntry: a fraction
                     beta    = _fb(row, "Beta_10Y"),
                     combined_ratio = _fb(row, "Combined_Ratio_10Y", "Combined_Ratio_5Y", "Combined_Ratio_3Y"),
                     cagr_1=_fn(row, "1Y_CAGR"), cagr_3=_fn(row, "3Y_CAGR"),
@@ -5010,7 +5048,7 @@ class AllocateCapitalDialog(QDialog):
                         w_sortino += w * (f.sortino or 0.0)
                         cagr = _first_available(f.cagr_5, f.cagr_3, f.cagr_1, default=7.0)
                         w_ret += w * cagr
-                        w_dd  += w * abs(f.max_dd or 0.0)
+                        w_dd  += w * abs(f.max_dd or 0.0) * 100.0
                     if port_sharpe is None:
                         port_sharpe = w_sharpe
                     if port_sortino is None:

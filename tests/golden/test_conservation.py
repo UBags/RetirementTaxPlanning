@@ -9,7 +9,9 @@ what the engine does.
 The bug they were written for: the April tax event debited only the aggregate
 buckets, which are rebuilt from the per-fund buckets moments later. Personal
 income tax (Rs 84L over 30y) and the HUF tax-saving transfer (Rs 66L, compounding
-to Rs 296L of phantom HUF corpus) were both silently discarded.
+to Rs 296L of phantom HUF corpus) were both silently discarded. Withdrawals
+have since come to be solved for a NET target, which draws the tax too, so the
+April debit is gone: it had become a second payment.
 
 Each test below fails against the unfixed engine.
 """
@@ -80,32 +82,46 @@ def test_the_fd_benchmark_does_not_touch_the_portfolio(scenario):
         f"First: {bad[0]}"
     )
 
-def test_personal_tax_debits_corpus(scenario, monkeypatch):
+def test_tax_costs_the_corpus_once(scenario):
     """
-    Paying no tax must leave more corpus than paying tax. If the two runs agree,
-    tax is being reported but never deducted from the portfolio.
+    Every rupee of tax leaves the corpus, and leaves it ONCE.
+
+    With no growth nothing compounds, so the corpus must fall by exactly the
+    cash the user received from it plus the tax. The withdrawal is solved to
+    deliver a net target, so tax is already inside it; the engine used to
+    redeem the same tax again every April, and this came out short by the
+    whole tax bill.
     """
+    from swp_planner.core.net_income_plan import project_plan
     label, state = scenario
-    from swp_planner.core import engine
+    s = copy.deepcopy(state)
+    for ac in s.allocation_chunks:
+        for f in ac.funds:
+            f.allocation *= 8                   # enough to last with no growth
+    for f in s.funds:
+        f.allocation *= 8
+    for c in s.return_chunks:
+        c.annual_return = 0.0
+    s.personal_income.taxable_interest += 20.0  # enough to be taxed on
+    s.annual_requirements = {y: r + 25.0
+                             for y, r in s.annual_requirements.items()}
+    start = sum(f.allocation for f in s.get_funds_for_year(1))
+    _, yearly, _, _, solution = project_plan(
+        s, alt_return_chunks=s.return_chunks)
+    assert solution.converged, label
+    assert sum(y.tax_personal for y in yearly) > 5.0, f"{label}: no tax to test"
 
-    _, y_base, _, _ = _run(copy.deepcopy(state))
-    total_tax = sum(r.tax_personal for r in y_base)
-    if total_tax < 1.0:
-        pytest.skip(f"{label}: negligible tax over the plan; nothing to test")
-
-    monkeypatch.setattr(engine, "compute_slab_tax", lambda *a, **k: 0.0)
-    monkeypatch.setattr(engine, "compute_ltcg_individual", lambda *a, **k: 0.0)
-    monkeypatch.setattr(engine, "compute_ltcg_other_individual", lambda *a, **k: 0.0)
-    _, y_free, _, _ = _run(copy.deepcopy(state))
-
-    idx = max((i for i, r in enumerate(y_base) if _personal(r) > 1.0), default=0)
-    p_base, p_free = _personal(y_base[idx]), _personal(y_free[idx])
-
-    assert p_free > p_base + 1e-3, (
-        f"{label} FY{y_base[idx].year}: corpus is identical with and without tax "
-        f"({p_base:.6f} vs {p_free:.6f}) despite {total_tax:.2f}L of tax reported "
-        "over the plan. Tax is not being deducted from the portfolio."
-    )
+    put_in = {w: sum(x.amount for x in s.windfalls if x.target == w)
+              for w in ("personal", "huf")}
+    assert _personal(yearly[-1]) == pytest.approx(
+        start + put_in["personal"]
+        - sum(y.net_cash_personal - y.other_income_personal - y.topup_from_huf
+              + y.tax_personal for y in yearly), abs=0.05), label
+    # The same total by the other route: what was withdrawn, and nothing else.
+    assert _personal(yearly[-1]) == pytest.approx(
+        start + put_in["personal"]
+        - sum(y.swp_cash_personal - y.topup_from_huf for y in yearly),
+        abs=0.05), label
 
 
 def test_monthly_corpus_flow_balances(scenario):

@@ -236,7 +236,7 @@ class FundAllocationDialog(QDialog):
             _std_used_str  = f"{fund.std_dev:.2f}%"
             # |DD| Used = abs(fund.max_dd) = abs(min(Max_DD_10Y/5Y/3Y)):
             #   worst-case drawdown magnitude; used as adj_dd in portfolio constraint.
-            _dd_used_str   = f"{abs(fund.max_dd):.3f}%"
+            _dd_used_str   = f"{abs(fund.max_dd) * 100:.2f}%"
 
             cols = [
                 fund.name, fund.fund_type, amfi_sub,
@@ -245,7 +245,7 @@ class FundAllocationDialog(QDialog):
                 f"{fund.combined_ratio:.3f}",
                 f"{fund.std_dev:.2f}", f"{fund.sharpe:.2f}", f"{fund.sortino:.2f}",
                 f"{fund.calmar:.2f}", f"{fund.alpha:.2f}", f"{fund.treynor:.2f}",
-                f"{fund.max_dd:.3f}", f"{fund.beta:.2f}",
+                f"{fund.max_dd:.4f}", f"{fund.beta:.2f}",
                 f"{fund.avg_cagr_3:.2f}%"  if getattr(fund, 'avg_cagr_3',  None) else "–",
                 f"{fund.avg_cagr_5:.2f}%"  if getattr(fund, 'avg_cagr_5',  None) else "–",
                 f"{fund.avg_cagr_7:.2f}%"  if getattr(fund, 'avg_cagr_7',  None) else "–",

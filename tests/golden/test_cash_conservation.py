@@ -77,16 +77,10 @@ def test_every_redemption_is_reported_as_a_withdrawal(scenario):
 
         sum(monthly wd)  ==  swp_cash_personal - topup_from_huf
 
-    MEASURED, not assumed: these agree to six decimals on all five scenarios.
-    An earlier version of this test added the April tax debit on the right and
-    failed by exactly -tax in every scenario, which is how we learned that the
-    TAX REDEMPTION IS ALREADY INSIDE wd_*. It is not a separate outflow on top
-    of the withdrawal; it is part of it.
-
-    That answers a question left open when these tests were first written --
-    whether tax was double-debited the way the HUF transfer was. It is not. The
-    redemption sits inside wd, net_cash_personal subtracts the liability once,
-    and conservation holds. The transfer was the only defect of that shape.
+    The withdrawal is solved to leave the target in hand AFTER tax, so the tax
+    is part of wd_*. An April redemption of the same tax used to sit outside
+    both sides of this check, which is why it passed while tax was charged
+    twice; test_conservation.py::test_tax_costs_the_corpus_once sees it.
 
     Transfers are likewise inside wd, though that cannot be verified from the
     current fixtures because Phase 3 drove huf_transfer_in to zero everywhere.
@@ -206,7 +200,7 @@ def test_the_new_summary_fields_are_actually_populated(scenario):
 
 
 def test_tax_debited_from_the_corpus_matches_the_tax_reported(scenario):
-    """The April debit must equal the previous year's reported liability.
+    """The tax shown each April must equal the previous year's liability.
 
     This crosses the boundary the existing conservation test does not: monthly
     corpus flow on one side, yearly reporting on the other. A mismatch means

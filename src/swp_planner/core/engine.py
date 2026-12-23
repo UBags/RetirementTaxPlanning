@@ -734,45 +734,6 @@ def gain_within_cash(bucket, nav: float, amount: float) -> float:
     return gain_total
 
 
-ACCRUE_REDEMPTION_GAINS = True
-
-def _redeem_pro_rata(buckets: Dict[str, "FIFOBucket"],
-                     navs: Dict[str, float],
-                     amount: float) -> Tuple[float, float, Dict[str, float]]:
-    """Redeem *amount* across per-fund buckets in proportion to their value.
-
-    Returns (principal, gain, gain_by_fund_name).
-
-    Used for cash that leaves the portfolio without being an SWP withdrawal:
-    the April income-tax payment and the HUF tax-saving transfer. Both were
-    previously applied to the aggregate buckets only, which the annual
-    re-sync then overwrote -- so the money never actually left.
-    """
-    if amount <= 1e-9 or not buckets:
-        return 0.0, 0.0, {}
-
-    total = sum(bk.current_value(navs.get(fn, 1.0)) for fn, bk in buckets.items())
-    if total <= 1e-9:
-        return 0.0, 0.0, {}
-
-    amount = min(amount, total)
-    principal = gain = 0.0
-    gains_by_fund: Dict[str, float] = {}
-
-    for fn, bk in list(buckets.items()):
-        val = bk.current_value(navs.get(fn, 1.0))
-        if val <= 1e-9:
-            continue
-        nav = navs.get(fn, 1.0)
-        pr, gn = bk.redeem(amount * val / total, nav)
-        principal += pr
-        gain += gn
-        if gn:
-            gains_by_fund[fn] = gains_by_fund.get(fn, 0.0) + gn
-
-    return principal, gain, gains_by_fund
-
-
 # ─── Output data structures ───────────────────────────────────────────────────
 
 @dataclass
@@ -864,7 +825,8 @@ class Engine:
                  conservative_mode: bool = False,
                  glide_path: Optional[GlidePath] = None,
                  gross_schedule: Optional[Dict[int, float]] = None,
-                 transition_plan: Optional[TransitionPlan] = None):
+                 transition_plan: Optional[TransitionPlan] = None,
+                 huf_ration_k: Optional[float] = None):
         """
         Parameters
         ----------
@@ -900,10 +862,18 @@ class Engine:
         # snapshot can move; given a plan the boundary realises only the
         # gain that plan budgets for the year and carries the remainder.
         self.transition_plan = transition_plan
+        self._huf_ration_k = huf_ration_k
         # Written by `_transition_slice`, read by nothing on the live path, so
         # no snapshot can move. purse -> boundary FY -> window year -> what
         # that slice did and what closing the remaining distance would cost.
         self.transition_ledger: Dict[str, Dict[int, Dict[int, dict]]] = {}
+
+    @property
+    def huf_ration_k(self) -> float:
+        """As given to the constructor, else as configured; 0 is off."""
+        given = getattr(self, "_huf_ration_k", None)
+        return float(config.get("huf_ration_k", 0.0) if given is None
+                     else given)
 
     def _annual_return(self, fy: int) -> float:
         """Blended portfolio return (used as fallback)."""
@@ -1199,7 +1169,7 @@ class Engine:
         if total <= 0.01:
             return 0.0
         years_left = max(1, horizon - fy + 1)
-        ration = float(config.get("huf_ration_k", 0.0)) * total / years_left
+        ration = self.huf_ration_k * total / years_left
 
         chunk = self.state.get_debt_tax_chunk(fy, "huf")
         band = free_gain_capacity(
@@ -1237,7 +1207,7 @@ class Engine:
         # chunk schedule below is unchanged, so no snapshot can move. Raising
         # the gate is a separate one-line commit whose entire diff is that
         # movement -- the sequence folio_cohort_threshold used.
-        if buckets is not None and float(config.get("huf_ration_k", 0.0)) > 0.0:
+        if buckets is not None and self.huf_ration_k > 0.0:
             cache = getattr(self, "_huf_ration_by_fy", None)
             if cache is None:
                 cache = self._huf_ration_by_fy = {}
@@ -1758,117 +1728,11 @@ class Engine:
                         a_rebal["gain_e"] += rebal_gain_e
                         a_rebal["gain_o"] += rebal_gain_o
 
-                        # ── Tax-aware rebalancing: sell extra to cover tax ──
-                        # Estimate the tax on rebalancing gains and sell
-                        # additional units to cover it, choosing the category
-                        # that minimises additional tax.
-                        def _estimate_rebal_tax(gd, ge, go):
-                            """Estimate total tax for given gain breakdown."""
-                            prev_fy_tax = fy - 1  # rebalancing happens at FY boundary
-                            assessable_other = state.personal_income.assessable(
-                                prev_fy_tax, self.months_in_fy(prev_fy_tax),
-                                "individual")
-                            dc = state.get_debt_tax_chunk(prev_fy_tax, "individual")
-                            dtax = compute_slab_tax(assessable_other + gd, dc, "individual") if dc else 0.0
-                            ec = state.get_equity_tax_chunk(prev_fy_tax, "individual")
-                            etax = compute_ltcg_individual(ge, ec) if ec else 0.0
-                            oc = state.get_other_tax_chunk(prev_fy_tax, "individual")
-                            otax = compute_ltcg_other_individual(go, oc)
-                            return dtax + etax + otax
-
-                        # Total gains so far (from rebalancing)
-                        cum_gain_d = rebal_gain_d
-                        cum_gain_e = rebal_gain_e
-                        cum_gain_o = rebal_gain_o
-                        total_tax = _estimate_rebal_tax(cum_gain_d, cum_gain_e, cum_gain_o)
-                        total_sold = 0.0  # total cash raised by extra sales
-
-                        for _tax_iter in range(8):
-                            shortfall = total_tax - total_sold
-                            if shortfall < 0.01:
-                                break
-
-                            # Evaluate each category: if we sell 'shortfall'
-                            # from it, what marginal tax does it add?
-                            # FIX: compute gain_frac from per-fund buckets
-                            # (authoritative FIFO lots) instead of aggregate
-                            # buckets whose cost basis is destroyed by syncs.
-                            candidates = []
-                            for cat in ("debt", "equity", "other"):
-                                cat_fns = [fn for fn, ft in fund_types_map.items()
-                                           if ft == cat and fn in p_fund_buckets]
-                                cat_val = sum(
-                                    p_fund_buckets[fn].current_value(p_fund_navs[fn])
-                                    for fn in cat_fns)
-                                if cat_val < 1.0:
-                                    continue
-                                cat_cost = sum(
-                                    sum(lot.units * lot.purchase_nav
-                                        for lot in p_fund_buckets[fn].lots)
-                                    for fn in cat_fns)
-                                gain_frac = max(0.0, 1.0 - cat_cost / cat_val) if cat_val > 0 else 0.0
-                                # If we sell 'shortfall' from this category:
-                                sell_amt = min(shortfall, cat_val * 0.8)
-                                sell_gain = sell_amt * gain_frac
-                                # Marginal tax from this extra gain
-                                test_gd = cum_gain_d + (sell_gain if cat == "debt" else 0)
-                                test_ge = cum_gain_e + (sell_gain if cat == "equity" else 0)
-                                test_go = cum_gain_o + (sell_gain if cat == "other" else 0)
-                                new_tax = _estimate_rebal_tax(test_gd, test_ge, test_go)
-                                marginal_tax = new_tax - total_tax
-                                candidates.append((cat, cat_fns, cat_val, gain_frac, sell_amt, marginal_tax))
-
-                            if not candidates:
-                                break
-
-                            # Pick category with lowest marginal tax per unit sold
-                            candidates.sort(key=lambda x: x[5] / max(x[4], 0.01))
-                            cat, cat_fns, cat_val, gain_frac, sell_amt, _ = candidates[0]
-
-                            if sell_amt < 0.01:
-                                break
-
-                            # FIX: Execute the sale from per-fund buckets
-                            # (authoritative), and sum real gains from FIFO
-                            # lots — not from aggregate bucket.
-                            real_gain = 0.0
-                            cat_total_val = sum(
-                                p_fund_buckets[fn].current_value(p_fund_navs[fn])
-                                for fn in cat_fns)
-                            if cat_total_val > 0:
-                                for fn in cat_fns:
-                                    f_val = p_fund_buckets[fn].current_value(p_fund_navs[fn])
-                                    f_share = f_val / cat_total_val
-                                    f_sell = sell_amt * f_share
-                                    _pr, _gn = p_fund_buckets[fn].redeem(
-                                        f_sell, p_fund_navs[fn])
-                                    real_gain += _gn
-
-                            # Also redeem from aggregate bucket to keep it in sync
-                            if cat == "debt":
-                                p_debt_agg.redeem(sell_amt, p_nav_d)
-                            elif cat == "equity":
-                                p_equity_agg.redeem(sell_amt, p_nav_e)
-                            else:
-                                p_other_agg.redeem(sell_amt, p_nav_o)
-
-                            # Update running totals with real gains from per-fund FIFO
-                            if cat == "debt":
-                                cum_gain_d += real_gain
-                            elif cat == "equity":
-                                cum_gain_e += real_gain
-                            else:
-                                cum_gain_o += real_gain
-                            total_sold += sell_amt
-                            total_tax = _estimate_rebal_tax(cum_gain_d, cum_gain_e, cum_gain_o)
-
-                        # Store final cumulative gains in accumulators
-                        a_rebal["gain_d"] = cum_gain_d
-                        a_rebal["gain_e"] = cum_gain_e
-                        a_rebal["gain_o"] = cum_gain_o
-                        # Record rebalancing-specific gains for tax attribution
+                        # No extra units are sold for the tax on this: like
+                        # all other tax, the solver draws it in the year's
+                        # withdrawal. Selling here as well charged it twice.
                         rebal_gains_by_fy[fy] = dict(
-                            d=cum_gain_d, e=cum_gain_e, o=cum_gain_o)
+                            d=rebal_gain_d, e=rebal_gain_e, o=rebal_gain_o)
 
                         # Sync aggregate buckets with per-fund reality.
                         # Use ALL funds (not just new_active) to capture any
@@ -1957,10 +1821,7 @@ class Engine:
                     wf_p_this = amt
 
             # ── April tax event ───────────────────────────────────────────────
-            # Tax liabilities are bounded by available corpus.  If Personal
-            # cannot cover its own tax, the shortfall is drawn from HUF, and
-            # vice versa.  This prevents "phantom funding" where taxes are paid
-            # out of a zero-balance account.
+            # Reporting only: last year's liability, settled this April.
             ind_tax_this = fd_tax_this = huf_xfer_this = 0.0
             if cm == 4 and fy >= 2:
                 pend = pending.get(fy, {})
@@ -1973,55 +1834,12 @@ class Engine:
                     # fd_tax_benchmark survive as reported comparisons only.
                     huf_xfer_this = 0.0
 
-                    # ── Personal tax: bounded by personal corpus ──────────────
-                    # Value from the PER-FUND buckets, which are the source of
-                    # truth. The aggregates are rebuilt from them a few lines
-                    # below, so anything debited only from the aggregates is
-                    # discarded (this was the bug).
-                    _p_corpus_now = sum(
-                        bk.current_value(p_fund_navs.get(fn, 1.0))
-                        for fn, bk in p_fund_buckets.items())
-                    _p_tax_payable  = min(raw_ind_tax, max(0.0, _p_corpus_now))
-                    _p_tax_shortfall = max(0.0, raw_ind_tax - _p_tax_payable)
-
-                    # Debit the tax from the per-fund buckets.
-                    if _p_tax_payable > 1e-9:
-                        _tx_pr, _tx_gn, _tx_gbf = _redeem_pro_rata(
-                            p_fund_buckets, p_fund_navs, _p_tax_payable)
-                        if ACCRUE_REDEMPTION_GAINS and _tx_gn > 1e-12:
-                            _a_tx = acc_get(p_acc, fy)
-                            for _fn, _g in _tx_gbf.items():
-                                _ft = fund_types_map.get(_fn, "debt")
-                                _a_tx["gain_e" if _ft == "equity"
-                                      else "gain_o" if _ft == "other"
-                                      else "gain_d"] += _g
-
-                    # If personal is short, draw the remainder from HUF corpus
-                    if _p_tax_shortfall > 1e-6:
-                        _h_corpus_now = (h_debt.current_value(h_nav_d)
-                                         + h_equity.current_value(h_nav_e)
-                                         + h_other.current_value(h_nav_o))
-                        _huf_covers = min(_p_tax_shortfall, max(0.0, _h_corpus_now))
-                        # Redeem from HUF aggregate proportionally across types
-                        if _huf_covers > 1e-6:
-                            _h_tot = max(_h_corpus_now, 1e-9)
-                            h_debt.redeem(_huf_covers * h_debt.current_value(h_nav_d) / _h_tot, h_nav_d)
-                            h_equity.redeem(_huf_covers * h_equity.current_value(h_nav_e) / _h_tot, h_nav_e)
-                            h_other.redeem(_huf_covers * h_other.current_value(h_nav_o) / _h_tot, h_nav_o)
-                            # Mirror in per-fund HUF buckets
-                            _h_pf_tot = sum(
-                                h_fund_buckets[fn].current_value(p_fund_navs.get(fn, 1.0))
-                                for fn in h_fund_buckets)
-                            if _h_pf_tot > 1e-9:
-                                for fn in list(h_fund_buckets.keys()):
-                                    _fn_val = h_fund_buckets[fn].current_value(p_fund_navs.get(fn, 1.0))
-                                    if _fn_val > 1e-6:
-                                        h_fund_buckets[fn].redeem(
-                                            _huf_covers * _fn_val / _h_pf_tot,
-                                            p_fund_navs.get(fn, 1.0))
-
-                    ind_tax_this = _p_tax_payable + (
-                        _huf_covers if _p_tax_shortfall > 1e-6 else 0.0)
+                    # NOTHING IS REDEEMED HERE. The solver already draws the
+                    # tax as part of the year's withdrawal: net cash is
+                    # withdrawal + other income - tax. This block used to
+                    # redeem the same tax from the corpus again, so every
+                    # rupee of tax cost two.
+                    ind_tax_this = raw_ind_tax
 
             # ── Annual aggregate sync (every April) ─────────────────────────
             # The per-fund buckets grow at each fund's own CAGR; the aggregate
@@ -2852,15 +2670,20 @@ class Engine:
 def run_sensitivity(state: AppState, scenarios: list,
                     conservative_mode: bool = False,
                     glide_path=None) -> Dict[str, List[YearSummary]]:
-    results = {}
-    _, base, _, _ = Engine(state, conservative_mode=conservative_mode,
-                           glide_path=glide_path).run()
-    results["Base Case"] = base
+    """The plan as Run Calculations projects it, then under each scenario.
+
+    Each scenario solves its own withdrawals to meet the same cash target,
+    over the transitions planned for the base case: nobody knows in advance
+    which returns will come.
+    """
+    from swp_planner.core.net_income_plan import project_plan
+    kw = dict(conservative_mode=conservative_mode, glide_path=glide_path)
+    _, base, _, _, solution = project_plan(state, **kw)
+    results = {"Base Case": base}
     for sc in scenarios:
-        _, ys, _, _ = Engine(state, alt_return_chunks=sc["return_chunks"],
-                             conservative_mode=conservative_mode,
-                             glide_path=glide_path).run()
-        results[sc["name"]] = ys
+        _, results[sc["name"]], _, _, _ = project_plan(
+            state, alt_return_chunks=sc["return_chunks"],
+            transition_plan=solution.transition_plan, **kw)
     return results
 
 
@@ -2879,6 +2702,7 @@ def optimize_withdrawal_split(
     p_monthly: List[MonthlyRow],
     h_monthly: List[MonthlyRow],
     p_yearly: List[YearSummary],
+    solution=None,
     user_cap: float = 7.5,
     min_personal_frac: float = 0.25,
     max_huf_corpus_drain: float = 0.03,
@@ -2887,13 +2711,20 @@ def optimize_withdrawal_split(
     glide_path=None,
 ):
     """
-    Two-pass optimizer that shifts withdrawal from Personal to HUF to
-    minimise combined tax, then re-runs the engine with optimised settings.
+    Try moving withdrawal from Personal to HUF, and keep it if tax falls.
+
+    Two ways of choosing the HUF's draws are tried: year by year, moving just
+    enough to lower that year's tax; and an even ration of what the HUF holds
+    over the years left (see Engine._huf_ration), which suits a large HUF
+    corpus better. After each the plan is solved again, so the cash target is
+    still met every year and chunk transitions stay spread. The best run is
+    returned, the baseline included: asking for less tax can never return
+    more.
 
     Parameters
     ----------
-    state : AppState (will be MODIFIED in-place with optimised requirements)
-    p_monthly, h_monthly, p_yearly : baseline engine output (from first run)
+    state : AppState, not modified
+    p_monthly, h_monthly, p_yearly, solution : baseline, from project_plan
     user_cap : maximum extra HUF withdrawal per FY (₹ lakhs)
     min_personal_frac : keep at least this fraction of personal SWP
     max_huf_corpus_drain : max fraction of HUF corpus to withdraw per FY
@@ -2902,12 +2733,35 @@ def optimize_withdrawal_split(
 
     Returns
     -------
-    (p_monthly, p_yearly, h_monthly, h_yearly) from the final optimised run
+    (p_monthly, p_yearly, h_monthly, solution, huf_draws) of the best run.
+    huf_draws is FY -> HUF withdrawal, empty if the baseline was best.
     """
     import copy as _copy
 
-    # Save the ORIGINAL baseline requirements — deltas are always relative to these
-    original_personal_reqs = _copy.deepcopy(state.annual_requirements)
+    from swp_planner.core.net_income_plan import project_plan
+
+    def _rank(yearly, sol):
+        """Lower is better: shortfall, then tax, then a larger corpus."""
+        last = yearly[-1]
+        return (round(sol.total_shortfall, 2) if sol else 0.0,
+                round(sum(y.tax_personal + y.tax_huf for y in yearly), 2),
+                -(last.corpus_debt_personal + last.corpus_equity_personal
+                  + last.corpus_other_personal + last.corpus_debt_huf
+                  + last.corpus_equity_huf + last.corpus_other_huf))
+
+    best = (p_monthly, p_yearly, h_monthly, solution, {})
+
+    def _try(draws):
+        """Solve the plan with these HUF draws; keep it if it is the best."""
+        nonlocal best
+        trial = _copy.copy(state)
+        trial.huf_annual_requirements = dict(draws)
+        pm, py, hm, _, sol = project_plan(
+            trial, conservative_mode=conservative_mode, glide_path=glide_path)
+        if best[3] is None or _rank(py, sol) < _rank(best[1], best[3]):
+            best = (pm, py, hm, sol, dict(draws))
+        return pm, py, hm
+
     horizon = state.horizon
     original_huf_base = {}
     for fy in state.fy_range():
@@ -2918,10 +2772,11 @@ def optimize_withdrawal_split(
         if fy not in original_huf_base:
             original_huf_base[fy] = 0.0
 
+    huf_shift: Dict[int, float] = {}    # FY -> extra HUF draw in this run
     for iteration in range(iterations):
         # ── Extract per-FY gain fractions from latest engine output ────────
         # Personal: aggregate debt gains & debt withdrawals per FY
-        p_fy_gain_d = {}; p_fy_wd_d = {}
+        p_fy_gain_d = {}; p_fy_wd_d = {}; p_fy_wd_all = {}
         p_fy_gain_e = {}; p_fy_gain_o = {}
         for r in p_monthly:
             fy = r.fy_year
@@ -2929,6 +2784,8 @@ def optimize_withdrawal_split(
                 continue
             p_fy_gain_d[fy] = p_fy_gain_d.get(fy, 0.0) + r.gain_debt
             p_fy_wd_d[fy]   = p_fy_wd_d.get(fy, 0.0)   + r.wd_debt
+            p_fy_wd_all[fy] = (p_fy_wd_all.get(fy, 0.0)
+                               + r.wd_debt + r.wd_equity + r.wd_other)
             p_fy_gain_e[fy] = p_fy_gain_e.get(fy, 0.0) + r.gain_equity
             p_fy_gain_o[fy] = p_fy_gain_o.get(fy, 0.0) + r.gain_other
 
@@ -2956,16 +2813,13 @@ def optimize_withdrawal_split(
         pi = state.personal_income
 
         # ── Compute optimal δ for each FY ─────────────────────────────────
-        opt_personal: Dict[int, float] = {}
         opt_huf: Dict[int, float] = {}
 
         for fy in state.fy_range():
             assessable_other = pi.assessable(
                 fy, months_in_fy(state.investment_date, fy), "individual")
-            req = 0.0
-            for y in sorted(original_personal_reqs.keys()):
-                if y <= fy:
-                    req = original_personal_reqs[y]
+            # What the personal purse actually withdraws, before any shift
+            req = p_fy_wd_all.get(fy, 0.0) + huf_shift.get(fy, 0.0)
 
             # Original HUF base withdrawal (from chunks, NOT overrides)
             huf_base = original_huf_base[fy]
@@ -2998,7 +2852,6 @@ def optimize_withdrawal_split(
             h_corp = huf_corpus.get(fy, 0.0)
             if (fy <= 1 or gf_p < 0.01 or h_corp < 1.0
                     or req < 0.01 or p_wd_total < 0.01):
-                opt_personal[fy] = req
                 opt_huf[fy] = huf_base
                 continue
 
@@ -3041,7 +2894,8 @@ def optimize_withdrawal_split(
             while delta <= delta_max + 1e-9:
                 # Personal tax with reduced withdrawal
                 personal_gains_d = max(0.0,
-                    p_fy_gain_d.get(fy, 0.0) - delta * gf_p)
+                    p_fy_gain_d.get(fy, 0.0)
+                    - (delta - huf_shift.get(fy, 0.0)) * gf_p)
                 personal_slab = assessable_other + personal_gains_d
                 p_debt_tax = compute_slab_tax(personal_slab, dc_p, "individual")
                 p_eq_tax = (compute_ltcg_individual(gain_e, ec_p)
@@ -3066,19 +2920,24 @@ def optimize_withdrawal_split(
                 delta += step
 
             # Record optimised values
-            opt_personal[fy] = req - best_delta
             opt_huf[fy] = huf_base + best_delta
 
-        # ── Apply optimised settings to state ─────────────────────────────
-        state.annual_requirements = opt_personal
-        state.huf_annual_requirements = opt_huf
+        p_monthly, p_yearly, h_monthly = _try(opt_huf)
+        huf_shift = {fy: opt_huf[fy] - original_huf_base[fy] for fy in opt_huf}
 
-        # ── Re-run engine ─────────────────────────────────────────────────
-        p_monthly, p_yearly, h_monthly, _ = Engine(
-            state,
-            conservative_mode=conservative_mode,
-            glide_path=glide_path,
-        ).run()
-
-    h_yearly = p_yearly   # same combined YearSummary list; named separately for clarity
-    return p_monthly, p_yearly, h_monthly, h_yearly
+    # The ration is worked out inside a run, from what the HUF holds that year.
+    # Read the draws back and solve with them fixed, so that anything which
+    # projects the plan later needs only the numbers.
+    base = _copy.copy(state)
+    base.huf_annual_requirements = {}
+    _, _, h_ration, _, _ = project_plan(
+        base, conservative_mode=conservative_mode, glide_path=glide_path,
+        huf_ration_k=1.0)
+    draws = {fy: 0.0 for fy in state.fy_range()}
+    for r in h_ration:
+        if r.fy_year in draws:
+            draws[r.fy_year] += r.wd_debt + r.wd_equity + r.wd_other
+    # A requirement is an annual rate, spent a twelfth a month
+    _try({fy: v * 12.0 / months_in_fy(state.investment_date, fy)
+          for fy, v in draws.items()})
+    return best

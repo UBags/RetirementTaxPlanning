@@ -176,10 +176,9 @@ The engine computes tax annually in April (India FY end). Tax is calculated sepa
 
 <img src="docs/diagrams/07-tax-logic.png" alt="Tax computation per entity: slab tax, equity LTCG with exemption, rebalancing tax and tax saved">
 
-**Tax-Optimal HUF–Personal Split Optimizer** (`optimize_withdrawal_split`): iteratively shifts withdrawal ₹0.25L at a time from Personal to HUF to minimise combined household tax, subject to:
-- `min_personal_frac` (≥ 25% personal SWP retained)
-- `max_huf_corpus_drain` (≤ 3% HUF corpus per FY)
-- `user_cap` (≤ ₹7.5L extra HUF withdrawal per FY)
+**Tax-Optimal HUF–Personal Split Optimizer** (`optimize_withdrawal_split`, the **Minimise taxes** box): tries drawing more from the HUF year by year, and drawing an even ration of what the HUF holds over the years left. It solves the plan again after each, so the cash requirement is still met, and keeps whichever run pays the least tax, the plan without it included.
+
+Not in the engine yet: opening new folios and selling into them to reset the purchase price of debt funds. That exists only in the research model `scripts/swp_dp_model.py`. `folio_cohort_threshold` opens folios for new money but changes little without it.
 
 ---
 

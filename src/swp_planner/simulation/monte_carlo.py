@@ -739,6 +739,7 @@ def run_monte_carlo(
     use_bootstrap:  bool  = True,
     block_length:   int   = 3,
     gross_schedule: Optional[dict] = None,
+    transition_plan=None,
 ) -> MCResults:
     """
     Run Monte Carlo sequence-of-returns simulation.
@@ -837,7 +838,8 @@ def run_monte_carlo(
     # The deterministic spine every simulated path is scaled against. It has
     # to use the same withdrawal schedule the paths do, or the baseline and
     # the simulation are describing different plans.
-    _, det_y, h_mon, _ = Engine(state, gross_schedule=gross_schedule).run()
+    _, det_y, h_mon, _ = Engine(state, gross_schedule=gross_schedule,
+                              transition_plan=transition_plan).run()
     det_corpus   = np.array([r.corpus_debt_personal + r.corpus_equity_personal +
                               r.corpus_other_personal for r in det_y])
     det_huf_corp = np.array([r.corpus_debt_huf + r.corpus_equity_huf +

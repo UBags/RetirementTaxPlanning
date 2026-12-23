@@ -3500,8 +3500,7 @@ def _fund_list_to_df(funds: list) -> pd.DataFrame:
       Fund Type  ← fund_type
       adj_ret    ← (worst_exp_ret / 100) if set, else _first_available(cagr_5, cagr_3, cagr_1, 7.0) / 100
       adj_std    ← std_dev / 100   (FundEntry stores as %)
-      adj_dd     ← max_dd / 100    (FundEntry stores as negative %, e.g. -0.75)
-                   BUT the optimizer expects a negative fraction, so keep sign.
+      adj_dd     ← max_dd          (already a negative fraction, e.g. -0.0075)
       adj_quality← combined_ratio
       History_Months ← 120 (10 years synthetic; the universe was already filtered
                         upstream by the user's min_history setting)
@@ -3517,9 +3516,9 @@ def _fund_list_to_df(funds: list) -> pd.DataFrame:
             cagr = min(_cagrs) if _cagrs else 7.0
             ret  = cagr / 100.0
 
-        # std_dev and max_dd stored as % in FundEntry
+        # FundEntry holds std_dev as a %, max_dd as a fraction
         std = f.std_dev / 100.0 if f.std_dev > 0 else 0.01
-        dd  = f.max_dd  / 100.0 if f.max_dd  != 0 else -0.01  # negative fraction
+        dd  = -abs(f.max_dd)
 
         rows.append({
             "Fund Name":      f.name,

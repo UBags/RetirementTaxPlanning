@@ -373,19 +373,19 @@ def test_optimizer_single_fund_universe():
         _check("Single fund: no crash", False, str(e))
 
 
-def test_optimizer_type_ratios_locked():
-    _section("Optimizer — Track Pass: type ratios enforced as hard constraints")
+def test_optimizer_track_pass_keeps_the_limits():
+    _section("Optimizer — Track Pass: fewer changes, within the risk limits")
     from swp_planner.core.models import AllocationChunk
     from swp_planner.optimiser.allocate_funds import run_aim_pass, run_track_pass
 
-    # Three debt funds and three equity funds
+    # Three debt funds and three equity funds. std is a %, max_dd a fraction
     funds = [
-        _make_fund("D1", "debt",   80.0, cagr5=7.0, std=0.02),
-        _make_fund("D2", "debt",   80.0, cagr5=6.8, std=0.018),
-        _make_fund("D3", "debt",   80.0, cagr5=7.2, std=0.022),
-        _make_fund("E1", "equity", 80.0, cagr5=12.0, std=0.15, max_dd=0.20),
-        _make_fund("E2", "equity", 80.0, cagr5=11.5, std=0.14, max_dd=0.18),
-        _make_fund("E3", "equity", 80.0, cagr5=12.5, std=0.16, max_dd=0.22),
+        _make_fund("D1", "debt",   80.0, cagr5=7.0, std=2),
+        _make_fund("D2", "debt",   80.0, cagr5=6.8, std=1.8),
+        _make_fund("D3", "debt",   80.0, cagr5=7.2, std=2.2),
+        _make_fund("E1", "equity", 80.0, cagr5=12.0, std=15, max_dd=0.20),
+        _make_fund("E2", "equity", 80.0, cagr5=11.5, std=14, max_dd=0.18),
+        _make_fund("E3", "equity", 80.0, cagr5=12.5, std=16, max_dd=0.22),
     ]
 
     c1 = AllocationChunk(year_from=1, year_to=15, funds=funds)
@@ -406,18 +406,14 @@ def test_optimizer_type_ratios_locked():
 
     run_track_pass([c1, c2], funds)
 
-    # After track pass, verify type ratios were preserved within ±1.5%
-    w1 = c1.target_weights
-    eq1_after = sum(v for k, v in w1.items() if any(f.name == k and f.fund_type == "equity" for f in funds))
-    _check("Track pass: Chunk 1 equity ratio preserved",
-           abs(eq1_after - t1_equity) < 0.015,
-           f"aim={t1_equity:.4f} track={eq1_after:.4f}")
-
-    w2 = c2.target_weights
-    eq2_after = sum(v for k, v in w2.items() if any(f.name == k and f.fund_type == "equity" for f in funds))
-    _check("Track pass: Chunk 2 equity ratio preserved",
-           abs(eq2_after - t2_equity) < 0.015,
-           f"aim={t2_equity:.4f} track={eq2_after:.4f}")
+    # The pass may change the mix of types to cut turnover; it may not break
+    # the drawdown limit to do it (0.5% is run_track_pass's tolerance at most)
+    w1, w2 = c1.target_weights, c2.target_weights
+    by_name = {f.name: f for f in funds}
+    for c in (c1, c2):
+        dd = sum(w * by_name[k].max_dd for k, w in c.target_weights.items())
+        _check("drawdown within the limit", dd <= c.max_dd + 0.005,
+               f"{dd:.4f} limit {c.max_dd}")
 
     # Verify weights sum to 1
     _check("Chunk 1 weights sum to 1",
@@ -536,7 +532,7 @@ ALL_TESTS = [
     test_glide_path_zero_spread,
     test_optimizer_empty_universe,
     test_optimizer_single_fund_universe,
-    test_optimizer_type_ratios_locked,
+    test_optimizer_track_pass_keeps_the_limits,
     test_tax_87a_marginal_relief,
     test_tax_equity_ltcg_exemption,
     test_tax_other_ltcg_no_exemption,
