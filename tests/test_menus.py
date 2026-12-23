@@ -11,12 +11,13 @@ pytest.importorskip("PySide6", reason="Qt not available")
 
 from swp_planner.gui import main as gui  # noqa: E402
 
-# Every handler the 0.10.0 menus could reach.
+# Every handler the 0.10.0 menus could reach, but for importing metrics from a
+# CSV: Allocate Capital does that itself.
 HANDLERS = """
 _new_project _open_project _save_project _save_all_csvs close
 _fetch_scheme_names _fetch_fund_metrics _run_capital_allocation
 _run_sticky_optimization _show_glide_path_charts _show_optimization_report
-_import_fund_metrics _evaluate_best_chunk _open_plan_period _open_tax_rules
+_evaluate_best_chunk _open_plan_period _open_tax_rules
 _open_requirements _open_fd_rate_chunks _open_income _open_windfalls
 _open_huf_withdrawals _open_funds _open_return_rate _open_split
 _open_glide_path_params _open_rebal_constraints _run_sensitivity

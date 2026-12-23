@@ -1210,8 +1210,6 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&2. Fund Data")
         self._act(m, "Fetch Scheme Names...",  self._fetch_scheme_names)
         self._act(m, "Fetch Fund Metrics...",  self._fetch_fund_metrics)
-        m.addSeparator()
-        self._act(m, "Import Metrics from CSV...", self._import_fund_metrics)
 
         m = mb.addMenu("&3. Allocation")
         m.addSection("For the option on screen")
@@ -2331,27 +2329,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Capital allocation complete. Funds updated in state."
             )
-
-    def _import_fund_metrics(self):
-        """Import fund score metrics from a Fund_Metrics_Output.csv into project funds."""
-        # Default to output_dir
-        start_dir = str(self.output_dir)
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Fund Metrics CSV", start_dir,
-            "CSV Files (*.csv);;All Files (*)")
-        if not path:
-            return
-        try:
-            count = self.state.import_fund_metrics(path)
-            QMessageBox.information(
-                self, "Import Complete",
-                f"Updated metrics for {count} fund entries.\n\n"
-                "Scores (Sharpe, Sortino, Calmar, Alpha, Beta, etc.) "
-                "are now populated in the Fund Selection & Allocation dialog."
-            )
-            self.statusBar().showMessage(f"Imported fund metrics from: {path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", str(e))
 
     def _show_glide_path_charts(self):
         """
@@ -3484,19 +3461,16 @@ class AllocateCapitalDialog(QDialog):
     """
     Dialog for  Allocation → Allocate Capital  (multi-chunk version).
 
-    Two modes:
-      - "Coarse" (default): user specifies min_return, max/fund, min/fund, max/type.
-        Objective: minimise portfolio variance + drawdown while achieving >= min_return.
-      - "Fine": user specifies all 9 parameters (std_dev, max_dd, per-fund filters, etc.).
-        Objective: maximise return subject to all constraints (original behaviour).
+    Finds the steadiest mix of funds that earns at least the return asked for
+    in each period, within the limits on each fund, type and AMC.
     """
 
     _DEFAULT_CHUNK = staticmethod(lambda yf, yt: {
         "year_from":       yf,
         "year_to":         yt,
         "min_return":      6.85,
-        "max_std_dev":     0.97,
-        "max_dd":          0.75,
+        "max_std_dev":     0.97,     # not shown; Optimize Sticky Portfolio
+        "max_dd":          0.75,     # reads both
         "max_per_fund":    8.0,
         "max_per_type":    24.0,
         "min_per_fund":    2.0,
@@ -3507,23 +3481,7 @@ class AllocateCapitalDialog(QDialog):
         "min_equity_frac": 0.0,
     })
 
-    # Columns shown in FINE mode (all parameters)
-    _FINE_COLUMNS = [
-        ("min_return",      "Min Ret%",    "float", 0.1,  30.0,  2),
-        ("max_std_dev",     "Max Std%",    "float", 0.1,  10.0,  2),
-        ("max_dd",          "Max DD%",     "float", 0.1,  10.0,  2),
-        ("max_per_fund",    "Max/Fund%",   "float", 1.0, 100.0,  1),
-        ("max_per_amc",     "Max/AMC%",    "float", 1.0, 100.0,  1),
-        ("max_per_type",    "Max/Type%",   "float", 1.0, 100.0,  1),
-        ("min_per_fund",    "Min/Fund%",   "float", 0.0,  50.0,  1),
-        ("min_equity_frac", "Min Eq%",     "float", 0.0, 100.0,  0),
-        ("min_history",     "Min Hist Y",  "int",   1,    30,    0),
-        ("max_fund_std",    "FStd%≤",      "float", 0.0,  10.0,  2),
-        ("max_fund_dd",     "FDD%≤",       "float", 0.0,  10.0,  2),
-    ]
-
-    # Columns shown in COARSE mode
-    _COARSE_COLUMNS = [
+    _COLUMNS = [
         ("min_return",      "Min Ret%",    "float", 0.1,  30.0,  2),
         ("max_per_fund",    "Max/Fund%",   "float", 1.0, 100.0,  1),
         ("min_per_fund",    "Min/Fund%",   "float", 0.0,  50.0,  1),
@@ -3534,23 +3492,6 @@ class AllocateCapitalDialog(QDialog):
         ("max_fund_std",    "FStd%≤",      "float", 0.0,  10.0,  2),
         ("max_fund_dd",     "FDD%≤",       "float", 0.0,  10.0,  2),
     ]
-
-    # Default values when switching to coarse mode (slightly different defaults)
-    _COARSE_DEFAULT_CHUNK = staticmethod(lambda yf, yt: {
-        "year_from":       yf,
-        "year_to":         yt,
-        "min_return":      6.85,
-        "max_std_dev":     0.97,     # kept for JSON compat even though not shown
-        "max_dd":          0.75,     # kept for JSON compat
-        "max_per_fund":    8.0,
-        "max_per_type":    24.0,
-        "min_per_fund":    2.0,
-        "min_history":     7,
-        "max_fund_std":    MAX_FUND_STD_PCT,
-        "max_fund_dd":     MAX_FUND_DD_PCT,
-        "max_per_amc":     16.0,
-        "min_equity_frac": 0.0,
-    })
 
     def __init__(self, metrics_path: Path, output_dir: Path, state,
                  parent=None, all_scenarios=None, active_scenario_idx=0):
@@ -3572,41 +3513,7 @@ class AllocateCapitalDialog(QDialog):
             f"<b>Funds:</b> {_fund_choice()}"
         ))
 
-        # ── Mode radio buttons ────────────────────────────────────────────────
-        from PySide6.QtWidgets import QButtonGroup, QRadioButton
-        mode_box = QGroupBox("Optimisation mode")
-        mode_lay = QHBoxLayout(mode_box)
-        self._radio_coarse = QRadioButton(
-            "Coarser parameters  (minimise risk ≥ target return)")
-        self._radio_fine = QRadioButton(
-            "Finer parameters  (maximise return with explicit std/dd limits)")
-        self._radio_coarse.setChecked(True)   # default
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.addButton(self._radio_coarse, 0)
-        self._mode_group.addButton(self._radio_fine, 1)
-        self._mode_group.idToggled.connect(self._on_mode_changed)
-        mode_lay.addWidget(self._radio_coarse)
-        mode_lay.addWidget(self._radio_fine)
-        self._radio_coarse.setToolTip(
-            "You only specify:\n"
-            "  • Min expected return (%)\n"
-            "  • Max allocation per fund (%)\n"
-            "  • Min allocation per fund (%)\n"
-            "  • Max allocation per AMFI sub-category (%)\n"
-            "  • Highest volatility (FStd%) and worst fall (FDD%) for any\n"
-            "    one fund, on the figures View Fund Selection shows; 0 = no limit\n\n"
-            "The optimizer will automatically minimise portfolio variance\n"
-            "and drawdown while meeting your return target.\n"
-            "The optimizer sets the limits for the portfolio as a whole.")
-        self._radio_fine.setToolTip(
-            "You specify all parameters explicitly:\n"
-            "  • Min return, Max std dev, Max drawdown\n"
-            "  • Max/Min per fund, Max per type\n"
-            "  • Min fund history, Per-fund std/dd filters\n\n"
-            "The optimizer will maximise return subject to all constraints.")
-        layout.addWidget(mode_box)
-
-        # ── Top controls: corpus + commonality bonus ──────────────────────────
+        # ── Corpus ────────────────────────────────────────────────────────────
         top = QHBoxLayout()
         top.addWidget(QLabel("Total corpus (Rs lakhs):"))
         self.w_total = QDoubleSpinBox()
@@ -3617,21 +3524,6 @@ class AllocateCapitalDialog(QDialog):
         self.w_total.setFixedWidth(100)
         top.addWidget(self.w_total)
 
-        top.addSpacing(30)
-        top.addWidget(QLabel("Commonality bonus (%):"))
-        self.w_bonus = QDoubleSpinBox()
-        self.w_bonus.setRange(0.0, 2.0)
-        self.w_bonus.setDecimals(2)
-        self.w_bonus.setSingleStep(0.05)
-        self.w_bonus.setValue(0.20)
-        self.w_bonus.setToolTip(
-            "Extra return credit (%) given to funds already selected in an\n"
-            "earlier chunk. Higher = stronger preference for reusing funds\n"
-            "across periods (lower switching cost). 0 = fully independent."
-        )
-        self.w_bonus.setFixedWidth(80)
-        top.addWidget(self.w_bonus)
-
         top.addStretch()
         layout.addLayout(top)
 
@@ -3641,14 +3533,20 @@ class AllocateCapitalDialog(QDialog):
             "Year From/To refer to years 1–30 of the SWP plan.  "
             "Use ➕ Add Chunk to split the horizon into periods with different targets."
         )
+        self._chunk_label.setToolTip(
+            "Each period gets the steadiest mix that earns at least Min Ret%.\n"
+            "Funds are shared between periods where possible.\n\n"
+            "FStd% and FDD%: the highest volatility and worst fall allowed for\n"
+            "any one fund, on the figures View Fund Selection shows.\n"
+            "0 = no limit.")
         layout.addWidget(self._chunk_label)
 
-        # Placeholder for the chunk table — will be (re)built by _rebuild_chunk_table
+        # The chunk table, (re)built by _rebuild_chunk_table
         self._chunk_container = QVBoxLayout()
         layout.addLayout(self._chunk_container)
         self.chunk_table = None   # set by _rebuild_chunk_table
 
-        # ── Coarse-mode history status label ─────────────────────────────────
+        # ── History status label ──────────────────────────────────────────────
         # Shows "{n} funds with minimum history of {h} years selected out of {total}"
         # Updated live whenever the chunk table changes (any min_history value edit).
         self._lbl_history_status = QLabel("")
@@ -3656,8 +3554,7 @@ class AllocateCapitalDialog(QDialog):
             "color: #2c3e50; font-size: 11px; padding: 2px 0px;")
         layout.addWidget(self._lbl_history_status)
 
-        # Build the initial chunk table for the default mode (coarse)
-        self._rebuild_chunk_table("coarse")
+        self._rebuild_chunk_table()
 
         # ── Copy allocation params from another scenario ──────────────────────
         if len(self._all_scenarios) > 1:
@@ -3680,7 +3577,7 @@ class AllocateCapitalDialog(QDialog):
                     self._cmb_copy.addItem(label)
             self._cmb_copy.setFixedWidth(200)
             self._cmb_copy.setToolTip(
-                "Copy the allocation parameters (corpus, bonus, chunk table)\n"
+                "Copy the allocation parameters (corpus, chunk table)\n"
                 "from another option into this dialog.\n"
                 "You can then modify them before running.")
             self._cmb_copy.currentIndexChanged.connect(self._on_copy_from)
@@ -3736,21 +3633,8 @@ class AllocateCapitalDialog(QDialog):
         self._worker       = None
         self._result_paths = []
 
-    def _current_mode(self) -> str:
-        return "coarse" if self._radio_coarse.isChecked() else "fine"
-
-    def _on_mode_changed(self, button_id: int, checked: bool):
-        if not checked:
-            return
-        mode = "coarse" if button_id == 0 else "fine"
-        # Save current chunk data before rebuilding
-        old_data = self.chunk_table.get_data() if self.chunk_table else []
-        self._rebuild_chunk_table(mode, old_data)
-        # Show/hide history status label based on mode
-        self._lbl_history_status.setVisible(mode == "coarse")
-
-    def _rebuild_chunk_table(self, mode: str, preserve_data: list = None):
-        """Tear down and rebuild the chunk table for the given mode."""
+    def _rebuild_chunk_table(self, preserve_data: list = None):
+        """Tear down and rebuild the chunk table, with these periods in it."""
         from swp_planner.gui.chunk_editor import ChunkTableWidget
 
         # Remove old widget if present
@@ -3759,11 +3643,10 @@ class AllocateCapitalDialog(QDialog):
             self.chunk_table.setParent(None)
             self.chunk_table.deleteLater()
 
-        columns = self._COARSE_COLUMNS if mode == "coarse" else self._FINE_COLUMNS
-        default_fn = self._COARSE_DEFAULT_CHUNK if mode == "coarse" else self._DEFAULT_CHUNK
+        default_fn = self._DEFAULT_CHUNK
 
         self.chunk_table = ChunkTableWidget(
-            columns            = columns,
+            columns            = self._COLUMNS,
             make_default_chunk = default_fn,
             parent             = self,
         )
@@ -3773,7 +3656,6 @@ class AllocateCapitalDialog(QDialog):
         # Connect live history-status update
         self.chunk_table.chunks_changed.connect(self._update_history_status)
 
-        # Restore data — carry forward any values that exist in both column sets
         if preserve_data:
             # Merge old chunk data with new defaults so missing keys get defaults
             merged = []
@@ -3795,11 +3677,6 @@ class AllocateCapitalDialog(QDialog):
         Recount eligible funds given the tightest min_history across all chunks
         and update the status label.  Reads the CSV lazily (cached after first load).
         """
-        # Only show the label in coarse mode where min_history is a column
-        if self._current_mode() != "coarse":
-            self._lbl_history_status.setText("")
-            return
-
         # Get the tightest (largest) min_history value across all chunks
         chunks_data = self.chunk_table.get_data() if self.chunk_table else []
         min_hist_years = max(
@@ -3858,16 +3735,8 @@ class AllocateCapitalDialog(QDialog):
             return
         if "total_money" in params:
             self.w_total.setValue(params["total_money"])
-        if "commonality_bonus" in params:
-            self.w_bonus.setValue(params["commonality_bonus"] * 100.0)
-        # Restore mode (default to "coarse" if not saved)
-        saved_mode = params.get("mode", "coarse")
-        if saved_mode == "fine":
-            self._radio_fine.setChecked(True)
-        else:
-            self._radio_coarse.setChecked(True)
         if "chunks" in params and params["chunks"]:
-            self._rebuild_chunk_table(saved_mode, self._chunks_from(params))
+            self._rebuild_chunk_table(self._chunks_from(params))
 
     def _on_copy_from(self, combo_idx):
         """Copy allocation params from another scenario into this dialog."""
@@ -3888,16 +3757,8 @@ class AllocateCapitalDialog(QDialog):
         # Apply the copied params
         if "total_money" in params:
             self.w_total.setValue(params["total_money"])
-        if "commonality_bonus" in params:
-            self.w_bonus.setValue(params["commonality_bonus"] * 100.0)
-        # Restore mode
-        copied_mode = params.get("mode", "coarse")
-        if copied_mode == "fine":
-            self._radio_fine.setChecked(True)
-        else:
-            self._radio_coarse.setChecked(True)
         if "chunks" in params:
-            self._rebuild_chunk_table(copied_mode, self._chunks_from(params))
+            self._rebuild_chunk_table(self._chunks_from(params))
         self._cmb_copy.setCurrentIndex(0)
         self._log(f"Copied allocation parameters from Option {source_idx+1}")
 
@@ -3925,13 +3786,10 @@ class AllocateCapitalDialog(QDialog):
                     f"Chunk {i+1}: Year From > Year To.")
                 return
 
-        mode = self._current_mode()
-
         params = {
             "total_money":       self.w_total.value(),
-            "commonality_bonus": round(self.w_bonus.value() / 100.0, 6),
             "chunks":            chunks,
-            "mode":              mode,
+            "mode":              "coarse",   # Optimize Sticky Portfolio reads it
             "pulp_commonality":  True,
             "fund_limits_set":   True,   # see _chunks_from
         }
@@ -3963,9 +3821,8 @@ class AllocateCapitalDialog(QDialog):
             "--input",             str(self.metrics_path),
             "--output-dir",        str(self.output_dir),
             "--total",             str(self.w_total.value()),
-            "--commonality-bonus", str(round(self.w_bonus.value() / 100.0, 6)),
             "--chunks-file",       chunks_file,
-            "--mode",              mode,
+            "--mode",              "coarse",
             "--pulp-commonality",
         )
         self._log_start = len(self.log_area.toPlainText())

@@ -496,7 +496,6 @@ All numeric constraint values in the JSON are in **percentage points** (e.g., `6
 ```
 usage: python -m swp_planner.optimiser.allocate_funds [-h] [--input INPUT] [--total TOTAL]
                                                       [--chunks-file CHUNKS_FILE] [--output-dir OUTPUT_DIR]
-                                                      [--commonality-bonus COMMONALITY_BONUS]
                                                       [--mode {coarse,fine}]
                                                       [--frontier-walk] [--pulp-commonality]
                                                       [--pulp-max-portfolios N] [--pulp-max-std PCT]
@@ -555,7 +554,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
-| **Fetch / Import** | 2. Fund Data | Download scheme names and fund metrics, or import metrics from CSV |
+| **Fetch** | 2. Fund Data | Download scheme names and fund metrics |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period |
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |

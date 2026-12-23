@@ -110,7 +110,7 @@ def dialog(qtbot, tmp_path, params):
     s = default_state()
     s.allocation_params = params
     cls = next(c for c in vars(gui).values()
-               if isinstance(c, type) and hasattr(c, "_COARSE_COLUMNS"))
+               if isinstance(c, type) and c.__name__ == "AllocateCapitalDialog")
     d = cls(metrics_file, tmp_path, s)
     qtbot.addWidget(d)
     return d
@@ -126,7 +126,7 @@ OLD = period(1, 30, 7.0, max_fund_std=1.5, max_fund_dd=1.5)
 def test_an_old_coarse_plan_takes_the_new_defaults(qtbot, tmp_path):
     d = dialog(qtbot, tmp_path, {"mode": "coarse", "chunks": [OLD]})
     assert limits(d) == [(2.0, 2.25)]
-    assert {"max_fund_std", "max_fund_dd"} <= {c[0] for c in d._COARSE_COLUMNS}
+    assert {"max_fund_std", "max_fund_dd"} <= {c[0] for c in d._COLUMNS}
 
 
 def test_limits_someone_chose_are_kept(qtbot, tmp_path):
@@ -145,3 +145,22 @@ def test_the_window_shows_why_a_period_failed(qtbot, tmp_path, monkeypatch):
     d._log("  ✗  Years 16-30: funds can return at most 7.10% a year")
     d._on_finished(1, "")
     assert said == ["Years 16-30: funds can return at most 7.10% a year"]
+
+
+def test_a_plan_saved_with_the_old_settings_runs_the_one_way_there_is(
+        qtbot, tmp_path, monkeypatch):
+    from swp_planner.gui import main as gui
+    ran = []
+    monkeypatch.setattr(gui._SubprocessWorker, "start",
+                        lambda self: ran.append(self._cmd))
+    d = dialog(qtbot, tmp_path, {"mode": "fine", "commonality_bonus": .01,
+                                 "total_money": 300.0, "chunks": [OLD]})
+    d._run()
+    cmd, = ran
+    assert cmd[cmd.index("--mode") + 1] == "coarse"
+    assert "--pulp-commonality" in cmd and "--commonality-bonus" not in cmd
+    assert "commonality_bonus" not in d.state.allocation_params
+    # the optimiser accepts every option the window gives it
+    from swp_planner.optimiser import allocate_funds as opt
+    text = open(opt.__file__, encoding="utf-8").read()
+    assert all(f'"{x}"' in text for x in cmd if x.startswith("--"))

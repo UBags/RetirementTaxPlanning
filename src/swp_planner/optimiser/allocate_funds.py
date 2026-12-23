@@ -1820,7 +1820,6 @@ def allocate_chunks(
     chunks:            list,        # list of dicts — see below
     total_money:       float,       # Rs lakhs (same corpus for every chunk)
     output_dir:        str,         # directory to write per-chunk CSVs
-    commonality_bonus: float = 0.002,  # (ignored — kept for backward compat)
     mode:              str   = "coarse",  # "coarse" = minimise risk, "fine" = maximise return
     frontier_walk:     bool  = False,    # use frontier-walk instead of α-blending
     risk_ref:          str   = "portfolio",  # "portfolio" or "pct75"
@@ -5994,8 +5993,6 @@ def main():
                         help="JSON file with list of chunk dicts")
     parser.add_argument("--output-dir",        default=None,
                         help="Directory for per-chunk CSVs + summary")
-    parser.add_argument("--commonality-bonus", type=float, default=0.002,
-                        help="adj_ret bonus for already-selected funds (fraction, e.g. 0.002)")
     parser.add_argument("--mode",              default="coarse",
                         help="Optimization mode: coarse (minimise risk) or fine (maximise return)")
     parser.add_argument("--frontier-walk",     action="store_true", default=False,
@@ -6061,14 +6058,12 @@ def main():
         print(f"\n  Multi-chunk allocation: {len(chunks)} chunk(s)")
         print(f"  Total corpus : ₹{total:,.2f} L")
         print(f"  Output dir   : {output_dir}")
-        print(f"  Commonality bonus: {args.commonality_bonus*100:.2f}%")
 
         results = allocate_chunks(
             input_csv         = args.input,
             chunks            = chunks,
             total_money       = total,
             output_dir        = output_dir,
-            commonality_bonus = args.commonality_bonus,
             mode              = args.mode,
             frontier_walk     = args.frontier_walk,
             risk_ref          = args.risk_ref,

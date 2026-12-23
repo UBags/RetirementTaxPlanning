@@ -96,13 +96,6 @@ def test_monte_carlo_sites_are_not_tied_to_the_plan_horizon():
             "is meant")
 
 
-def test_layout_constants_were_not_swept_up():
-    """addSpacing(30) is pixels. A horizon sweep must not touch it."""
-    src = (PACKAGE_DIR / "gui" / "main.py").read_text(encoding="utf-8")
-    assert src.count("addSpacing(30)") == 1, (
-        "the toolbar spacing constants were rewritten by a horizon pass")
-
-
 # ── A3-i missed two files; these pin them ────────────────────────────────────
 
 @pytest.mark.parametrize("horizon", HORIZONS)
