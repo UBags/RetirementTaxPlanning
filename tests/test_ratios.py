@@ -74,3 +74,16 @@ def test_a_young_fund_is_still_scored_and_says_how_young():
         {k: str(v) for k, v in metrics([0.01, 0.002] * 10).items()})
     assert got["sortino"] is not None and got["volatility"] is not None
     assert got["window"] == "20m" and got["window_label"] == "SI"
+
+
+@pytest.mark.parametrize("months, label",
+                         [(36, "3Y"), (60, "5Y"), (84, "7Y"), (120, "10Y")])
+def test_rolling_returns_cover_the_whole_window(months, label):
+    m = metrics([1.07 ** (1 / 12) - 1] * (months + 30))
+    for stem in ("Avg_CAGR", "Min_CAGR", "Pctile_CAGR"):
+        assert m[f"{stem}_{label}"] == pytest.approx(0.07, abs=1e-4), stem
+
+
+def test_rolling_drawdown_sees_a_fall_in_a_windows_first_month():
+    r = [-0.05] + [0.01] * 35
+    assert metrics(r)["Worst_Max_DD_3Y"] == pytest.approx(-0.05, abs=1e-4)

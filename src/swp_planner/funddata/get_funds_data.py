@@ -1637,8 +1637,6 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     std_devs = []
     max_dds  = []
 
-    # Align nav onto the ret index so we can slice by integer position
-    nav_aligned = nav.reindex(ret.index, method="nearest").values
     ret_arr     = ret.values
     n           = len(ret_arr)
 
@@ -1654,10 +1652,11 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
 
     # Rebuild a clean nav from clipped returns so CAGR and drawdown
     # are also free of the split artefact.
-    nav_clean = np.ones(n)
-    for _i in range(1, n):
-        nav_clean[_i] = nav_clean[_i - 1] * (1 + ret_arr[_i])
-    nav_aligned = nav_clean
+    #
+    # ONE LONGER THAN THE RETURNS: nav_clean[i] is the NAV before return i. A
+    # window of N returns spans N + 1 of these. It used to take N, so 35
+    # months of growth were annualised over 36 and a true 7.2% read as 7.0%.
+    nav_clean = np.concatenate(([1.0], np.cumprod(1 + ret_arr)))
 
     # First pass: collect raw values
     # One record per window, NaNs kept in place, so the four series stay
@@ -1676,11 +1675,11 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     for start in range(0, n - window_months + 1):
         end   = start + window_months      # exclusive
         r_win = ret_arr[start:end]
-        n_win = nav_aligned[start:end]
+        n_win = nav_clean[start:end + 1]
 
         # --- CAGR ---
-        nav_s = nav_aligned[start]
-        nav_e = nav_aligned[end - 1]
+        nav_s = nav_clean[start]
+        nav_e = nav_clean[end]
         if nav_s > 0 and np.isfinite(nav_s) and np.isfinite(nav_e):
             cagr = float((nav_e / nav_s) ** (1.0 / years) - 1)
         else:
