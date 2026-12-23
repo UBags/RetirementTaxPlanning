@@ -14,13 +14,18 @@ scheme from its first NAV. IDCW plans are left out, because their NAVs drop
 with each payout. It is rebuilt whole, since a split found today changes every
 earlier NAV of that scheme.
 
-THE RANKING uses rolling Sharpe = (mean return - mean risk-free) / standard
-deviation of the rolling returns, for the Direct Growth funds in india.fund.
+THE RANKING covers the Direct Growth funds in india.fund. At every month end a
+fund has one rolling return per window; the mean and the standard deviation are
+of those, over a look-back of --years:
 
-EVERY FUND IS JUDGED ON THE SAME MONTHS: the last --ends month ends (60). A
-fund launched two years ago has only seen one kind of market, so its rolling
-returns hardly vary and it would win on being young. The cost is that a fund
-needs 84, 96 and 120 months of history for the three windows.
+    24-month returns at each month end of the last 10 years
+    36-month returns at each month end of the last  7 years
+    60-month returns at each month end of the last  5 years
+
+EVERY FUND IS JUDGED ON THE SAME MONTHS. A fund launched two years ago has only
+seen one kind of market, so its rolling returns hardly vary and it would win on
+being young. The cost is history: 12 years for the first line, 10 for the
+others. Direct plans began in January 2013, so longer look-backs leave nothing.
 """
 from __future__ import annotations
 
@@ -39,7 +44,12 @@ from swp_planner.ingest.nav_store import NavReader, default_dsn  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 WINDOWS = (24, 36, 60)
-ENDS = 60
+YEARS = (10, 7, 5)       # look-back for each window, in the same order
+# Ranked high to low. pervar punishes variance hardest; retstd ignores what a
+# risk-free fund would have earned, which flatters funds that barely beat one.
+MEASURES = {"ratio": "(mean - risk-free) / std",
+            "pervar": "(mean - risk-free) / variance",
+            "retstd": "mean / std"}
 MONTH_END_SLACK = 7     # days: a month counts if its last NAV is this near its end
 
 SCHEMA = """
@@ -106,8 +116,8 @@ def build(conn, rf_monthly, upto):
         return cur.rowcount
 
 
-def read(conn, ends=ENDS):
-    """Each india.fund fund's figures over the last `ends` month ends."""
+def read(conn, years=YEARS):
+    """Each india.fund fund's figures over each window's look-back."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT f.fund, f.category, r.scheme_code, r.window_months,
@@ -119,44 +129,53 @@ def read(conn, ends=ENDS):
                      ORDER BY amfi_scheme_code, last_fetched_date DESC) f
               JOIN india.fund_rolling_return r
                 ON r.scheme_code = f.amfi_scheme_code
+              JOIN unnest(%s::int[], %s::int[]) AS w(n, ends)
+                ON w.n = r.window_months
              WHERE r.month_end > (date_trunc('month', (SELECT max(month_end)
                                   FROM india.fund_rolling_return))
-                                  - (%s - 1) * interval '1 month'
+                                  - (w.ends - 1) * interval '1 month'
                                   - interval '1 day')::date
-             GROUP BY 1, 2, 3, 4""", (ends,))
+             GROUP BY 1, 2, 3, 4""",
+                    (list(WINDOWS), [12 * y for y in years]))
         return pd.DataFrame(cur.fetchall(), columns=[
             "fund", "category", "code", "window", "n", "mean", "rf", "std",
             "worst", "best"])
 
 
-def rank(stats, ends=ENDS):
+def rank(stats, years=YEARS):
     """One row per fund that has every month end in every window.
 
-    rank_ratio and rank_std average the fund's percentile (100 is best) across
-    the three windows: the ratios themselves are not on one scale, since longer
+    Each rank_ column averages the fund's percentile (100 is best) across the
+    three windows: the ratios themselves are not on one scale, since longer
     windows always vary less.
     """
+    ends = stats["window"].map({w: 12 * y for w, y in zip(WINDOWS, years)})
     df = stats[(stats["n"] == ends) & (stats["std"] > 0)].copy()
     df["category"] = df["category"].map(canonical_category)
     for c in ("mean", "rf", "std", "worst", "best"):
         df[c] = df[c].astype(float) * 100
     df["ratio"] = (df["mean"] - df["rf"]) / df["std"]
+    df["pervar"] = (df["mean"] - df["rf"]) / df["std"] ** 2
+    df["retstd"] = df["mean"] / df["std"]
     wide = df.pivot(index=["fund", "category", "code"], columns="window",
-                    values=["mean", "rf", "std", "worst", "best", "ratio"])
+                    values=["mean", "rf", "std", "worst", "best", "ratio",
+                            "pervar", "retstd"])
     wide.columns = [f"{a}_{b}" for a, b in wide.columns]
     need = [f"ratio_{w}" for w in WINDOWS]
     if not set(need) <= set(wide.columns):
         return pd.DataFrame(columns=["fund", "category", "code"])
     wide = wide.dropna(subset=need).reset_index()
-    wide["rank_ratio"] = wide[need].rank(pct=True).mean(axis=1) * 100
+    for m in MEASURES:
+        wide[f"rank_{m}"] = wide[[f"{m}_{w}" for w in WINDOWS]].rank(
+            pct=True).mean(axis=1) * 100
     wide["rank_std"] = wide[[f"std_{w}" for w in WINDOWS]].rank(
         pct=True, ascending=False).mean(axis=1) * 100
     return wide.sort_values("rank_ratio", ascending=False)
 
 
-def show(title, df, by, top):
+def show(title, df, by, top, measure="ratio"):
     print(f"\n{title}")
-    cols = [f"{a}_{w}" for a in ("ratio", "std", "mean") for w in WINDOWS]
+    cols = [f"{a}_{w}" for a in (measure, "std", "mean") for w in WINDOWS]
     out = df.sort_values(by, ascending=False).head(top)
     print(out.assign(
         fund=out["fund"].str[:40],
@@ -173,8 +192,10 @@ def main(argv=None):
     ap.add_argument("--type", default="",
                     help="only categories containing this, e.g. equity, "
                          "hybrid, 'corporate bond'")
-    ap.add_argument("--ends", type=int, default=ENDS,
-                    help="month ends every fund is judged on (default 60)")
+    ap.add_argument("--years", type=int, nargs=3, default=YEARS,
+                    metavar=("Y24", "Y36", "Y60"),
+                    help="years of month ends averaged for the 24, 36 and "
+                         "60-month returns (default 10 7 5)")
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--out", default=str(FUNDS_DIR / "rolling_returns.csv"))
     a = ap.parse_args(argv)
@@ -204,23 +225,27 @@ def main(argv=None):
             print(f"  {w} months: {funds:>6,} schemes, {n:>9,} returns, "
                   f"{lo} to {hi}")
 
-    stats = read(conn, a.ends)
+    stats = read(conn, a.years)
     conn.close()
     pick = stats["category"].fillna("").str.contains(a.type, case=False,
                                                      regex=False)
-    df = rank(stats[pick], a.ends)
+    df = rank(stats[pick], a.years)
     df.round(4).to_csv(a.out, index=False)
-    print(f"\n{len(df):,} of {stats[pick]['code'].nunique():,} funds have all "
-          f"{a.ends} month ends in all three windows"
+    print(f"\n{len(df):,} of {stats[pick]['code'].nunique():,} funds have "
+          "the history needed"
           + (f"  (type: {a.type})" if a.type else ""))
     if df.empty:
         return 0
-    print("ratio = (mean rolling return - risk-free) / std of rolling returns; "
-          "std, mean, worst in % a year\nrank = average percentile over the "
-          "three windows, 100 is best")
+    for w, y in zip(WINDOWS, a.years):
+        print(f"{w}-month returns: averaged over the {12 * y} month ends of "
+              f"the last {y} years")
+    print("mean and std are of the rolling returns; std, mean, worst in % a "
+          "year\nrank = average percentile over the three windows, 100 is best")
     print("risk-free over these windows: " + ", ".join(
         f"{w}m {df[f'rf_{w}'].median():.2f}%" for w in WINDOWS))
     show(f"BEST {a.top} BY ROLLING SHARPE", df, "rank_ratio", a.top)
+    for m in ("pervar", "retstd"):
+        show(f"BEST {a.top} BY {MEASURES[m]}", df, f"rank_{m}", a.top, m)
     show(f"{a.top} WITH THE LEAST VARIANCE", df, "rank_std", a.top)
     print(f"\nall {len(df):,} written to {a.out}")
     return 0

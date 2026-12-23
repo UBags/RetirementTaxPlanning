@@ -15,14 +15,15 @@ _S.loader.exec_module(R)
 
 DSN = os.environ.get("RTP_TEST_DSN")
 D = dt.date
+E = {24: 120, 36: 84, 60: 60}      # month ends averaged, 10, 7 and 5 years
 
 
 def test_ratio_is_excess_return_over_spread_and_needs_every_month():
-    rows = [("Good", "Debt Scheme - X", 1, w, 60, .08, .05, .01, .06, .1)
+    rows = [("Good", "Debt Scheme - X", 1, w, E[w], .08, .05, .01, .06, .1)
             for w in R.WINDOWS]
-    rows += [("Bumpy", "Debt Scheme - X", 2, w, 60, .08, .05, .03, 0, .2)
+    rows += [("Bumpy", "Debt Scheme - X", 2, w, E[w], .08, .05, .03, 0, .2)
              for w in R.WINDOWS]
-    rows += [("Young", "Debt Scheme - X", 3, w, 59, .08, .05, .001, .07, .09)
+    rows += [("Young", "Debt Scheme - X", 3, w, E[w] - 1, .08, .05, .001, .07, .09)
              for w in R.WINDOWS]
     cols = ["fund", "category", "code", "window", "n", "mean", "rf", "std",
             "worst", "best"]
@@ -30,6 +31,22 @@ def test_ratio_is_excess_return_over_spread_and_needs_every_month():
     assert list(df["fund"]) == ["Good", "Bumpy"]
     assert df.iloc[0]["ratio_24"] == pytest.approx(3)
     assert df.iloc[1]["ratio_60"] == pytest.approx(1)
+    assert df.iloc[1]["pervar_24"] == pytest.approx(3 / 3 ** 2)
+    assert df.iloc[1]["retstd_24"] == pytest.approx(8 / 3)
+
+
+def test_the_three_measures_can_disagree():
+    """Swingy earns more per unit of std, Calm more per unit of variance, and
+    Cash looks best only when the risk-free rate is ignored."""
+    cols = ["fund", "category", "code", "window", "n", "mean", "rf", "std",
+            "worst", "best"]
+    rows = [(f, "X", c, w, E[w], m, .05, s, 0, 0) for w in R.WINDOWS
+            for f, c, m, s in (("Swingy", 1, .25, .08), ("Calm", 2, .09, .02),
+                               ("Cash", 3, .051, .005))]
+    df = R.rank(pd.DataFrame(rows, columns=cols)).set_index("fund")
+    assert df["rank_ratio"].idxmax() == "Swingy"
+    assert df["rank_pervar"].idxmax() == "Calm"
+    assert df["rank_retstd"].idxmax() == "Cash"
 
 
 @pytest.mark.skipif(not DSN, reason="set RTP_TEST_DSN to a PostgreSQL database")
@@ -94,6 +111,12 @@ def test_table_and_ranking_from_navs(tmp_path, capsys, monkeypatch):
                     "scheme_code = 2 AND window_months = 24 AND month_end IN "
                     "('2020-06-30', '2022-06-30')")
         assert cur.fetchone()[0] == 0
+    # 24-month returns over 10 years, 36 over 7, 60 over 5
+    stats = R.read(conn).set_index(["code", "window"])
+    assert {w: stats.loc[(1, w), "n"] for w in R.WINDOWS} == E
+    assert stats.loc[(2, 24), "n"] == 118       # the hole costs two
+    one = R.read(conn, (5, 5, 5)).set_index(["code", "window"])
+    assert one.loc[(1, 24), "n"] == 60
     # fund 2 lacks a month end within the common period, so only fund 1 ranks
     assert list(pd.read_csv(out)["fund"]) == ["F1"]
     assert "BEST 25 BY ROLLING SHARPE" in capsys.readouterr().out
