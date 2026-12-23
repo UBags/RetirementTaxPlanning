@@ -185,15 +185,12 @@ MIN_HISTORY = 12    # minimum months required to attempt any computation
 # through the whole window.
 
 # ── Overnight fund Direct-Growth AMFI codes (source of dynamic Rf) ───────────
-# SEBI notified the Overnight Fund category in Oct 2018; most funds launched
-# Jan-Jun 2019. Any code whose NAV history starts before OVERNIGHT_MIN_START
-# is automatically rejected in get_rf_monthly() to guard against stale codes.
-#
-# CORRECTED from earlier wrong codes:
-#   UTI  120785  → wrong (2013 history, was a liquid fund);   correct: 147960
-#   HDFC 119110  → wrong (2013 history, was a liquid fund);   correct: 147586
-#   SBI  119833  → wrong (2013 history, was a liquid fund);   correct: 147623
-#   ICICI 145536 → wrong (equity fund, 67% CAGR);             correct: 145479
+# EVERY CODE HERE WAS CHECKED BY NAME AGAINST mfapi.in ON 2026-12-23. Four used
+# to point at a smallcap index fund, two Sundaram equity plans and a Vodafone
+# Idea side-pocket. They had replaced the right ones, which were rejected for
+# having history from 2013: HDFC, SBI and UTI turned existing cash funds into
+# their overnight funds in 2018, so an early start is correct for them, and
+# the months before OVERNIGHT_MIN_START are dropped instead.
 OVERNIGHT_CODES = {
     "Axis Overnight Fund":                  146675,
     "DSP Overnight Fund":                   146062,
@@ -202,14 +199,19 @@ OVERNIGHT_CODES = {
     "Kotak Overnight Fund":                 146141,
     "HSBC Overnight Fund":                  147287,
     "Aditya Birla Sun Life Overnight Fund": 145486,
-    "UTI Overnight Fund":                   147960,   # corrected from 120785
-    "HDFC Overnight Fund":                  147586,   # corrected from 119110
-    "SBI Overnight Fund":                   147623,   # corrected from 119833
-    "ICICI Prudential Overnight Fund":      145479,   # corrected from 145536
+    "UTI Overnight Fund":                   120785,
+    "HDFC Overnight Fund":                  119110,
+    "SBI Overnight Fund":                   119833,
+    "ICICI Prudential Overnight Fund":      145536,
 }
 
-# Safety guard: reject any overnight fund series starting before this date
+# NAVs before this date are not used
 OVERNIGHT_MIN_START = pd.Timestamp("2018-06-01")
+
+# No overnight fund earns more than this in a month (18% a year), or loses.
+# A series that does is some other fund, and is left out whole.
+OVERNIGHT_MAX_MONTH = 0.015
+OVERNIGHT_MIN_MONTH = -0.001
 
 # ── RBI repo-rate fallback Rf for periods before overnight fund data ──────────
 # Monthly decimal rates (= annual_rate / 12).
@@ -859,8 +861,9 @@ def get_rf_monthly() -> pd.Series:
 
     Method:
       1. Download NAV history for every overnight fund in OVERNIGHT_CODES.
-      2. Convert to EOM monthly returns; take the cross-sectional mean each
-         month → overnight_rf(t).  This gives ~2019-onward.
+      2. Convert to EOM monthly returns; take the cross-sectional median each
+         month → overnight_rf(t).  This gives mid-2018 onward. A median, so
+         that one bad series cannot move the rate.
       3. Stitch with RBI repo-rate fallback for months before overnight data.
     """
     global _rf_cache
@@ -872,30 +875,18 @@ def get_rf_monthly() -> pd.Series:
     series_list = []
     for fname, code in OVERNIGHT_CODES.items():
         try:
-            data    = _scheme_json(code)
-            records = data.get("data", [])
-            if not records:
-                continue
-            df = pd.DataFrame(records)
-            df["date"] = pd.to_datetime(df["date"], dayfirst=True)
-            df["nav"]  = pd.to_numeric(df["nav"], errors="coerce")
-            df = df.dropna(subset=["nav"]).sort_values("date")
-            eom = df.set_index("date")["nav"].resample("ME").last().dropna()
-
-            # Guard: reject if data starts before overnight category existed
-            if eom.index.min() < OVERNIGHT_MIN_START:
-                log.warning(
-                    "Rf: REJECTED %-45s (code %d) – data starts %s, "
-                    "predates overnight category. Wrong code?",
-                    fname, code, eom.index.min().strftime("%Y-%m")
-                )
-                continue
-
-            ret = eom.pct_change().dropna()
-            # Drop any inf values caused by zero-NAV data errors in the source
-            ret = ret.replace([np.inf, -np.inf], np.nan).dropna()
+            # Corrected NAVs: ICICI's units were consolidated 10:1 in 2022.
+            df  = _nav_history_frame(str(code), debt=True)
+            df  = df[df["date"] >= OVERNIGHT_MIN_START]
+            ret = _month_ends(df)["ret"].dropna()
             if ret.empty:
                 log.warning("Rf: skipping %s (code %d) – no valid returns after cleaning", fname, code)
+                continue
+            if ret.max() > OVERNIGHT_MAX_MONTH or ret.min() < OVERNIGHT_MIN_MONTH:
+                log.warning("Rf: REJECTED %s (code %d) – monthly returns from "
+                            "%.2f%% to %.2f%% are not an overnight fund's. "
+                            "Wrong code?", fname, code, ret.min() * 100,
+                            ret.max() * 100)
                 continue
             series_list.append(ret.rename(fname))
             log.debug("Rf: loaded %-45s  (%d months from %s)",
@@ -904,8 +895,8 @@ def get_rf_monthly() -> pd.Series:
             log.warning("Rf: could not load %s (code %d): %s", fname, code, exc)
 
     if series_list:
-        overnight_rf  = pd.concat(series_list, axis=1, sort=True).mean(axis=1).sort_index()
-        # Sanitize: cross-sectional mean can still produce inf if any fund had an inf month
+        overnight_rf  = pd.concat(series_list, axis=1, sort=True).median(axis=1).sort_index()
+        # Sanitize: cross-sectional median can still produce inf if any fund had an inf month
         overnight_rf  = overnight_rf.replace([np.inf, -np.inf], np.nan).dropna()
         cutover       = overnight_rf.index.min()
         log.info("Overnight Rf: %d months, %s → %s",
