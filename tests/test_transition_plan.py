@@ -33,6 +33,7 @@ from swp_planner.core.transition_plan import (
     build_plan,
     converge,
     distance_to_target,
+    glide,
     normalise,
     plans_equal,
     plans_same_shape,
@@ -601,3 +602,16 @@ def test_widest_seen_takes_the_maximum_per_boundary():
 def test_widest_seen_of_nothing_is_empty():
     assert widest_seen([]) == {}
     assert widest_seen([TransitionPlan()]) == {}
+
+
+# ─── glide ────────────────────────────────────────────────────────────────────
+
+def test_the_glide_takes_equal_steps_and_arrives_at_the_boundary():
+    old, new = {"a": 100.0}, {"b": 300.0}
+    assert [round(glide(old, new, fy, 1, 5)["b"], 9)
+            for fy in range(1, 8)] == [.2, .4, .6, .8, 1.0, 1.0, 1.0]
+    assert sum(glide(old, new, 3, 1, 5).values()) == pytest.approx(1.0)
+
+
+def test_a_window_opening_at_its_boundary_does_not_glide():
+    assert glide({"a": 1.0}, {"b": 1.0}, 9, 9, 9) == {"a": 0.0, "b": 1.0}

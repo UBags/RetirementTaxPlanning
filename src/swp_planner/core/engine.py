@@ -67,6 +67,7 @@ from swp_planner.core.pro_rated_utils import months_in_fy, plan_months, prorate_
 from swp_planner.core.transition_plan import (
     TransitionPlan,
     distance_to_target,
+    glide,
     normalise,
     rebalance_moves,
 )
@@ -1336,7 +1337,8 @@ class Engine:
 
     def _transition_slice(self, fy: int, m: int, purse: str, buckets, navs,
                           funds_map, acc, target_fy: Optional[int] = None,
-                          budget: Optional[float] = None) -> dict:
+                          budget: Optional[float] = None,
+                          lo: Optional[int] = None) -> dict:
         """Move ONE instalment of a chunk transition, capped by the gain budget.
 
         The hard cut this replaces moves the whole turnover in a single FY, and
@@ -1349,6 +1351,9 @@ class Engine:
         whatever it cannot afford stays outstanding. Sells come only from funds
         ABOVE their new target and buys go only to those below, so a fund
         already at target is never churned.
+
+        `lo` is the year the window opened. Before the boundary the year moves
+        only as far as its step of the glide between the two allocations.
 
         No tax-covering sell loop. The old path estimates the tax on what it
         just sold and sells MORE to fund it, which realises more gain and is
@@ -1391,12 +1396,21 @@ class Engine:
         if outstanding <= 0.01:
             return booked
 
+        # This year's step. What the ledger reports as outstanding is still
+        # measured against the allocation the window ends at.
+        step = weights if lo is None else glide(
+            {f.name: f.allocation for f in state.get_funds_for_year(fy)},
+            weights, fy, lo, target_fy)
+        to_move = distance_to_target(values, step)
+        if to_move <= 0.01:
+            return booked
+
         # How much VALUE can be sold inside the gain budget? Split the budget
         # across over-weight funds pro rata to excess, then ask each folio what
         # cash that buys -- `cash_within_gain_budget`, never
         # `budget / gain_fraction`, which overstates on a multi-lot bucket.
         total = sum(v for v in values.values() if v > 0)
-        w_new = normalise(weights)
+        w_new = normalise(step)
         excess = {n: max(0.0, values[n] - total * w_new.get(n, 0.0))
                   for n in values}
         e_tot = sum(excess.values())
@@ -1409,10 +1423,10 @@ class Engine:
             affordable += min(ex, cash_within_gain_budget(
                 buckets[n], navs.get(n, 1.0), budget * ex / e_tot))
 
-        amount = min(outstanding, affordable)
+        amount = min(to_move, affordable)
         if amount <= 0.01:
             return booked
-        sells, buys = rebalance_moves(values, weights, amount)
+        sells, buys = rebalance_moves(values, step, amount)
 
         # `affordable` splits the budget across funds pro rata to excess and
         # then caps each at that fund's excess, while `rebalance_moves`
@@ -1423,14 +1437,14 @@ class Engine:
         # Small, but the whole point of a budget is that the year pays no tax,
         # and a cap that is only approximately a cap is one the caller cannot
         # reason about. `gain_within_cash` prices the proposed sells exactly,
-        # so one proportional correction removes almost all of it.
-        for _ in range(3):
+        # so a few proportional corrections remove it.
+        for _ in range(10):
             realised = sum(gain_within_cash(buckets[n], navs.get(n, 1.0), v)
                            for n, v in sells.items() if n in buckets)
             if realised <= budget + 1e-9 or realised <= 1e-12:
                 break
             amount *= budget / realised
-            sells, buys = rebalance_moves(values, weights, amount)
+            sells, buys = rebalance_moves(values, step, amount)
 
         for n, v in sells.items():
             if n not in buckets or v <= 0.0:
@@ -1755,7 +1769,7 @@ class Engine:
             for _w in () if yearly_harvest() else _wins:
                 _slice_g = self._transition_slice(
                     fy, m, "personal", p_fund_buckets, p_fund_navs,
-                    all_funds_map, acc_get(p_acc, fy), target_fy=_w.fy,
+                    all_funds_map, acc_get(p_acc, fy), target_fy=_w.fy, lo=_w.lo,
                     budget=_w.instalments.get("personal", {}).get(fy, 0.0))
                 if any(_slice_g.values()):
                     _rg = rebal_gains_by_fy.setdefault(
@@ -2271,7 +2285,7 @@ class Engine:
             for _w_h in () if yearly_harvest() else _wins_h:
                 _slice_h = self._transition_slice(
                     fy, m, "huf", h_fund_buckets, p_fund_navs,
-                    all_funds_map, acc_get(h_acc, fy), target_fy=_w_h.fy,
+                    all_funds_map, acc_get(h_acc, fy), target_fy=_w_h.fy, lo=_w_h.lo,
                     budget=_w_h.instalments.get("huf", {}).get(fy, 0.0))
                 if any(_slice_h.values()):
                     _rgh = h_rebal_gains_by_fy.setdefault(
@@ -2640,33 +2654,36 @@ class Engine:
                                       acc["gain_d"] + other)
 
         # Buy next year's allocation. In the years a transition plan gives to
-        # a change of period, that is already the new period's.
-        aim = min([w.fy for w in (self.transition_plan.windows
-                                  if self.transition_plan else ())
-                   if w.lo <= fy <= w.hi and w.fy > fy]
-                  or [min(fy + 1, self.state.horizon)])
-        target = [f for f in self.state.get_funds_for_year(aim)
-                  if f.allocation > 0]
-        weights = normalise({f.name: f.allocation for f in target})
-        for f in target:
-            if f.name not in buckets:
-                buckets[f.name] = new_folio_set()
-                navs.setdefault(f.name, 1.0)
-                fund_types.setdefault(f.name, f.fund_type)
+        # a change of period, that is next year's step on the way to it.
+        horizon = self.state.horizon
+        ahead = [w for w in (self.transition_plan.windows
+                             if self.transition_plan else ())
+                 if w.lo <= fy <= w.hi and w.fy > fy]
+        now, then = ({f.name: f for f in self.state.get_funds_for_year(y)
+                      if f.allocation > 0}
+                     for y in (fy, min([w.fy for w in ahead]
+                                       or [min(fy + 1, horizon)])))
+        weights = normalise({n: f.allocation for n, f in then.items()})
+        if ahead:
+            w = min(ahead, key=lambda x: x.fy)
+            weights = glide({n: f.allocation for n, f in now.items()},
+                            weights, fy + 1, w.lo, w.fy)
+        for n, f in then.items():
+            if n not in buckets:
+                buckets[n] = new_folio_set()
+                navs.setdefault(n, 1.0)
+                fund_types.setdefault(n, f.fund_type)
         held = {n: b.current_value(navs[n]) for n, b in buckets.items()}
         total = sum(held.values())
         excess = {n: v - total * weights.get(n, 0.0) for n, v in held.items()}
         # Funds taxed at a flat rate go down to their target whether or not
         # it is free: waiting for the exemption would leave the plan in equity
-        # for decades after it was meant to be out. The way down is spread
-        # over the years left before the new period.
-        years = max(1, aim - fy)
+        # for decades after it was meant to be out.
         sells: Dict[str, dict] = {}
         for kind in ("equity", "other", "debt"):
             names = [n for n in buckets if fund_types.get(n) == kind]
             key = "gain_" + kind[0]
-            over = {n: v / (1 if kind == "debt" else years)
-                    for n, v in excess.items() if v > 0}
+            over = {n: v for n, v in excess.items() if v > 0}
             room = slab_room()
             if kind != "debt" and room <= 0.0:
                 room = float("inf")     # no tax-free limit left to protect

@@ -71,7 +71,7 @@ PURSES: Tuple[str, ...] = ("personal", "huf")
 __all__ = [
     "PURSES", "Boundary", "Window", "TransitionPlan",
     "Measurement", "Convergence",
-    "normalise", "turnover_fraction", "bands", "build_plan",
+    "normalise", "turnover_fraction", "bands", "glide", "build_plan",
     "plans_equal", "plans_same_shape", "spread_residual", "converge",
     "widest_seen",
     "distance_to_target", "rebalance_moves",
@@ -122,6 +122,22 @@ def bands(boundary_fys: Sequence[int], horizon: int) -> Dict[int, Tuple[int, int
         hi = (fys[i + 1] - 1) if i + 1 < len(fys) else horizon
         out[fy] = (lo, hi)
     return out
+
+
+def glide(old: Mapping[str, float], new: Mapping[str, float],
+          fy: int, lo: int, target_fy: int) -> Dict[str, float]:
+    """Weights to hold in `fy` on the way from `old` to `new`.
+
+    An equal step each year from `lo`, arriving in `target_fy`. A window may
+    open many years early, and a gain budget alone does not hold it back: with
+    no gain yet to realise, all of the first year's moves are free, so the
+    whole portfolio went to the second allocation on day one.
+    """
+    w_old, w_new = normalise(old), normalise(new)
+    t = min(1.0, (fy - lo + 1) / (target_fy - lo + 1)) if fy < target_fy \
+        else 1.0
+    return {n: (1.0 - t) * w_old.get(n, 0.0) + t * w_new.get(n, 0.0)
+            for n in sorted(set(w_old) | set(w_new))}
 
 
 # ─── plan objects ─────────────────────────────────────────────────────────────

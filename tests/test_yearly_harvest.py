@@ -128,14 +128,14 @@ def test_march_sales_stay_in_the_limit_and_are_all_reinvested(switch):
     assert yearly[9].march_trades["personal"]["sells"]
 
 
-def test_equity_leaves_after_its_period_even_if_taxed(switch):
+def test_equity_is_gone_when_its_period_ends_even_if_taxed(switch):
     """Keeping to the exemption held a third of the plan in equity for good."""
     switch(True)
     yearly, _ = run(plan(2, equity=(0, 1)))
     held = [y.corpus_equity_personal for y in yearly]
-    assert held[4] > 100
-    assert all(b < a - 5 for a, b in zip(held[15:21], held[16:22]))
-    assert max(held[22:]) < .01
+    assert held[0] > 100
+    assert all(b < a for a, b in zip(held[1:16], held[2:17]))
+    assert max(held[16:]) < .01
 
 
 def fund(*lots):
@@ -187,3 +187,38 @@ def test_withdrawals_take_the_least_gain_first():
         dict(dear=2.0, cheap=2.0, eq=2.0),
         dict(dear="debt", cheap="debt", eq="equity"), equity_room=0.0)
     assert got == dict(cheap=pytest.approx(10.0), dear=pytest.approx(2.0))
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_first_allocation_is_held_in_its_own_period(switch, on):
+    """Its window opened in the first year, when nothing had gained, so moving
+    was free and the plan went to the second allocation on day one."""
+    switch(on)
+    s = plan(2)
+    first = {f.name for f in s.get_funds_for_year(1)}
+    later = {f.name for f in s.get_funds_for_year(16)} - first
+    held = {}
+    e = run(s)[1]
+    assert e.transition_plan.windows[0].lo == 1
+
+    class Watch(Engine):
+        def _transition_slice(self, fy, m, purse, buckets, navs, *a, **k):
+            out = super()._transition_slice(fy, m, purse, buckets, navs,
+                                            *a, **k)
+            self.note(fy, purse, buckets, navs)
+            return out
+
+        def _harvest_purse(self, purse, fy, m, acc, types, buckets, navs):
+            super()._harvest_purse(purse, fy, m, acc, types, buckets, navs)
+            self.note(fy, purse, buckets, navs)
+
+        def note(self, fy, purse, buckets, navs):
+            if purse == "personal":
+                v = {n: b.current_value(navs[n]) for n, b in buckets.items()}
+                held[fy] = (sum(v.get(n, 0.0) for n in later)
+                            / sum(v.values()))
+
+    Watch(s, gross_schedule=e.gross_schedule,
+          transition_plan=e.transition_plan).run()
+    assert held[1] < .15 and held[5] < .4
+    assert max(held.values()) > 2 * held[1]

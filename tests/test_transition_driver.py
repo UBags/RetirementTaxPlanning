@@ -160,12 +160,15 @@ def test_damping_keeps_the_hysteresis_ratchet_from_overshooting():
     that spike and the window never comes back. Measured: `s1_2chunk` M7 -> M9,
     `s2_3chunk` FY21 M5 -> M10, `s3_4chunk` FY17 M1 -> M2. Wider is not free
     -- it straddles two allocations for longer.
+
+    Those were measured before a window glided to its boundary. Since then
+    `s2_3chunk` FY21 is where it shows: M5 -> M7.
     """
-    damped = plan_transitions(_state(1))
-    undamped = plan_transitions(_state(1), damping=1.0)
+    damped = plan_transitions(_state(2))
+    undamped = plan_transitions(_state(2), damping=1.0)
     assert damped.converged and undamped.converged
-    wide = undamped.plan.windows[0].m
-    tight = damped.plan.windows[0].m
+    wide = undamped.plan.windows[-1].m
+    tight = damped.plan.windows[-1].m
     assert wide > tight, (
         f"undamped settled at M={wide}, damped at M={tight} — damping no "
         "longer constrains the ratchet and this test proves nothing")
