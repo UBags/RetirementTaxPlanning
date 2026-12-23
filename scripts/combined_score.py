@@ -10,6 +10,9 @@
     stability = (mean 36m rolling return - risk-free) / variance of the 36m
                 x  mean 24m rolling return / std of the 24m
 
+stability12 is the same stability with 12-month returns in both halves. It is
+not in the score; the backtest and --rank-by can use it.
+
 Sharpe, Sortino, Calmar and Max_DD cover 10 years; rolling returns are averaged
 over 10 years (24m) and 7 (36m). Drawdowns under 0.1% count as 0.1%, because
 most liquid funds have none and would divide by zero.
@@ -63,6 +66,7 @@ from swp_planner.ingest.nav_store import NavReader, default_dsn  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 WINDOWS = {24: 120, 36: 84, 60: 60}     # window: month ends averaged
+ROLLS = {12: 120, **WINDOWS}            # 12 is only for stability12
 LOOKBACK = 12           # years of history a fund must have
 RATIO_MONTHS = 120
 FLOOR = 10.0            # a pillar's lowest value, so that one bad rank hurts
@@ -87,7 +91,7 @@ def spans(lookback=LOOKBACK):
     A shorter look-back shortens every span to what fits.
     """
     h = 12 * lookback
-    return h, {w: min(n, h - w) for w, n in WINDOWS.items()}, min(
+    return h, {w: min(n, h - w) for w, n in ROLLS.items()}, min(
         RATIO_MONTHS, h - 24)
 
 
@@ -151,6 +155,17 @@ def product(f):
 
 def stability_part(m):
     return product(factors(m)[["excess36_var", "ret24_std"]])
+
+
+def stability12(m):
+    """The same formula with 12-month rolling returns in both halves.
+
+    Ten years hold ten separate 12-month periods but only three of 36 months,
+    so its spread is measured on more evidence.
+    """
+    return product(pd.DataFrame({
+        "excess_var": m["excess_12"] / m["std_12"] ** 2,
+        "ret_std": m["mean_12"] / m["std_12"]}))
 
 
 def pillar_score(m, group):
@@ -257,6 +272,7 @@ def score_today(nav, rf, info, min_credit=MIN_CREDIT, by="score"):
     m = measures(nav, rf, nav.index[-1]).join(info, how="inner")
     m["type"] = m["category"].map(kind_of)
     m["stability"] = stability_part(m)
+    m["stability12"] = stability12(m)
     m["score"] = product(factors(m))
     m["passed"] = ((m["debt"] < CREDIT_DEBT_SHARE)
                    | (m["rated"] & (m["credit"].round(1) >= min_credit)))
@@ -286,6 +302,7 @@ def show_today(m, top, min_credit=MIN_CREDIT, by="score"):
             "fund": t["fund"].str[:44],
             "score": t["score"].map("{:.3g}".format),
             "stability": t["stability"].map("{:.3g}".format),
+            "stab_12m": t["stability12"].map("{:.3g}".format),
             "sharpe": t["sharpe"].round(2), "sortino": t["sortino"].round(2),
             "calmar": t["calmar"].round(2),
             "max_dd": (t["max_dd"] * 100).round(1),
@@ -342,6 +359,7 @@ def add_scores(m):
     m["pillars"] = old
     m["combined"] = product(factors(m))
     m["stability_part"] = stability_part(m)
+    m["stability12"] = stability12(m)
     m["pervar"] = sum((m[f"excess_{w}"] / m[f"std_{w}"] ** 2).groupby(
         m["type"]).rank(pct=True) for w in WINDOWS)
     return m
@@ -373,10 +391,11 @@ def backtest(nav, rf, info, forward=FORWARD, step=STEP, lookback=LOOKBACK):
 SIMPLE = {"sharpe": "Sharpe", "sortino": "Sortino", "calmar": "Calmar",
           "max_dd": "Max_DD", "stability": "low spread alone",
           "return": "past return alone", "pervar": "excess / variance"}
-VARIANTS = {"stability_part": "its stability part",
+VARIANTS = {"stability_part": "stability, 24m & 36m",
+            "stability12": "stability, 12m",
             "pillars": "earlier pillar score"}
 PREDICTORS = {"combined": "COMBINED SCORE", **SIMPLE, **VARIANTS}
-MARKET = ("combined", "stability_part", "sharpe", "return", "max_dd")
+MARKET = ("combined", "stability_part", "stability12", "sharpe", "max_dd")
 OUTCOMES = {"fwd_sharpe": "Sharpe", "fwd_excess": "return",
             "fwd_std": "calmness", "fwd_max_dd": "Max_DD"}
 
@@ -540,7 +559,7 @@ def show_backtest(b, forward=FORWARD, step=STEP, lookback=LOOKBACK):
     print(f"\nBY FIFTH of the measure within its category, 5 = best: median of "
           f"what followed, % a year\nblow-ups: % of funds that fell more than "
           f"{-BLOW_UP:.0%} (debt only)")
-    for col in ("combined", "stability_part", "sharpe"):
+    for col in ("combined", "stability_part", "stability12", "sharpe"):
         print(f"\nby {PREDICTORS[col]}\n{fifths(b, col).to_string()}")
 
 
@@ -571,7 +590,7 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=3,
                     help="funds to show in each category")
     ap.add_argument("--rank-by", default="score",
-                    choices=["score", "stability", "sharpe"])
+                    choices=["score", "stability", "stability12", "sharpe"])
     ap.add_argument("--lookback", type=int, default=LOOKBACK, metavar="YEARS",
                     help="backtest: history used, 7 to 12. A shorter one lets "
                     "it start judging earlier: 7 starts in 2013")

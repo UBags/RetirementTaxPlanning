@@ -70,6 +70,21 @@ def test_score_is_the_formula():
     assert C.stability_part(_m()).iloc[0] == pytest.approx(stability)
 
 
+def test_twelve_month_stability_matches_a_direct_calculation():
+    nav = navs(A=(.008, .01), B=(.002, .01))        # B earns less than cash
+    m = C.measures(nav, RF, MONTHS[-1])
+    x = nav["A"].to_numpy()
+    roll = pd.Series(x[12:] / x[:-12] - 1).iloc[-120:]
+    want = (roll.mean() - (1.004 ** 12 - 1)) / roll.var() * (
+        roll.mean() / roll.std())
+    got = C.stability12(m)
+    assert got["A"] == pytest.approx(want)
+    assert got["B"] < 0
+    # the score itself does not use it
+    assert C.product(C.factors(m)).equals(C.product(C.factors(
+        m.assign(std_12=9.0, mean_12=9.0, excess_12=9.0))))
+
+
 def test_no_drawdown_does_not_divide_by_zero():
     a, b = (C.product(C.factors(_m(max_dd=d))).iloc[0] for d in (0.0, -.001))
     assert np.isfinite(a) and a == pytest.approx(b)
@@ -152,8 +167,8 @@ def test_a_scheme_that_closed_earns_the_median_from_then_on():
 
 
 def test_a_shorter_lookback_starts_judging_earlier():
-    assert C.spans() == (144, {24: 120, 36: 84, 60: 60}, 120)
-    assert C.spans(7) == (84, {24: 60, 36: 48, 60: 24}, 60)
+    assert C.spans() == (144, {12: 120, 24: 120, 36: 84, 60: 60}, 120)
+    assert C.spans(7) == (84, {12: 72, 24: 60, 36: 48, 60: 24}, 60)
     nav = _noise(np.random.default_rng(2), 20)
     b = C.backtest(nav, RF, _info(nav.columns), lookback=7)
     assert str(b["cohort"].iloc[0]) == "2013-02-28"
@@ -265,4 +280,5 @@ def test_both_modes_from_the_database(tmp_path, capsys, monkeypatch):
     # November is the last full month; a year must follow each date
     assert (b["cohort"].iloc[0], b["cohort"].iloc[-1]) == (
         "2018-02-28", "2025-11-30")
-    assert "RANK CORRELATION" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "RANK CORRELATION" in out and "stability, 12m" in out
