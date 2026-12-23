@@ -393,6 +393,8 @@ python -m swp_planner.funddata.get_funds_data
 
 This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 60 metrics, and writes `data/funds/Fund_Metrics_Output.csv` (input: `data/funds/Fund Details.csv`). This can take **20–60 minutes** depending on network speed.
 
+The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Data → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
+
 Optionally add AUM data:
 ```bash
 python -m swp_planner.funddata.fetch_amfi_aum

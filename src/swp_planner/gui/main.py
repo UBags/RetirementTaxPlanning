@@ -67,6 +67,7 @@ from swp_planner.core.engine import (
 )
 from swp_planner.core.models import AppState, default_state
 from swp_planner.gui.fund_dialog import FundAllocationDialog
+from swp_planner.gui.metrics_file import describe, newer_metrics, use_metrics
 from swp_planner.gui.tax_dialog import TaxRulesDialog
 from swp_planner.paths import child_env, module_command
 
@@ -2472,9 +2473,35 @@ class MainWindow(QMainWindow):
         dlg = FetchFundMetricsDialog(self.output_dir, self)
         dlg.exec()
 
+    def _offer_newer_metrics(self, metrics_path: Path) -> bool:
+        """Offer the data/funds metrics when they are newer than this plan's.
+        False if the user cancels, or if the copy fails."""
+        newer = newer_metrics(metrics_path)
+        if newer is None:
+            return True
+        mine = (describe(metrics_path) if metrics_path.exists()
+                else "no metrics file yet")
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "Newer Fund Metrics Available",
+            f"This plan's fund metrics:\n    {mine}\n\n"
+            f"Latest refresh, in {newer.parent}:\n    {describe(newer)}\n\n"
+            "Use the latest? Your current file is kept as "
+            f"{metrics_path.name}.previous.",
+            buttons.Yes | buttons.No | buttons.Cancel, buttons.Yes)
+        if answer == buttons.Yes:
+            try:
+                use_metrics(newer, metrics_path)
+            except OSError as exc:
+                QMessageBox.critical(self, "Could Not Copy Metrics", str(exc))
+                return False
+        return answer in (buttons.Yes, buttons.No)
+
     def _run_capital_allocation(self):
         """Open the Allocate Capital dialog; on success loads result into state."""
         metrics_path = self.output_dir / "Fund_Metrics_Output.csv"
+        if not self._offer_newer_metrics(metrics_path):
+            return
         if not metrics_path.exists():
             QMessageBox.warning(
                 self, "Fund Metrics Required",
@@ -3742,7 +3769,7 @@ class AllocateCapitalDialog(QDialog):
         layout = QVBoxLayout(self)
 
         layout.addWidget(QLabel(
-            f"<b>Input:</b> {metrics_path}<br>"
+            f"<b>Input:</b> {metrics_path}  ({describe(metrics_path)})<br>"
             f"<b>Outputs:</b> {output_dir}/allocation_chunk_N_yrX-Y.csv"
             f"  +  allocation_summary.csv"
         ))
