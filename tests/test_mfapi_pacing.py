@@ -94,7 +94,9 @@ def _run_main(monkeypatch, tmp_path, outcome):
     monkeypatch.setattr(D, "_load_amfi_master", lambda: None)
     monkeypatch.setattr(D, "get_rf_monthly", lambda: None)
     monkeypatch.setattr(D, "get_debt_benchmark_monthly", lambda s: None)
-    monkeypatch.setattr(D, "get_nifty_monthly", lambda s: None)
+    monkeypatch.setattr(D, "get_nifty_monthly", lambda s: pd.Series(dtype=float))
+    for state in ("_nav_db", "_navs_reach"):            # main() sets these
+        monkeypatch.setattr(D, state, None)
     monkeypatch.setattr(D, "process_fund", outcome)
     monkeypatch.setattr(D, "_write_risk_free_rate", lambda *a: wrote.append(1))
     monkeypatch.setattr(sys, "argv", [

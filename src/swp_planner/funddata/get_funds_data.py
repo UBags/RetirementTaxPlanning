@@ -91,8 +91,9 @@ import requests
 from scipy import stats
 from tqdm import tqdm
 
+from swp_planner.fund_filters.maturity import maturity
 from swp_planner.funddata import nav_adjust
-from swp_planner.funddata.amfi_format import split_nav_line
+from swp_planner.funddata.amfi_format import canonical_category, split_nav_line
 from swp_planner.funddata.fund_list import rows_from_db
 from swp_planner.ingest.nav_store import NavReader, default_dsn
 from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
@@ -276,21 +277,41 @@ CATEGORY_KEYWORDS = {
     "Arbitrage":                    ["arbitrage"],
 }
 
-# ── Fund types that use debt/hybrid benchmark ─────────────────────────────────
-DEBT_TYPES = {
-    "overnight", "liquid", "ultra short duration", "low duration",
-    "money market", "short duration", "medium duration",
-    "medium to long duration", "long duration", "dynamic bond",
-    "gilt", "gilt with 10 year constant duration",
-    "banking and psu", "corporate bond", "credit risk", "floater",
-    "target maturity", "tax efficient income",
-}
-EQUITY_TYPES   = {"equity",}
+# ── Which benchmark a fund is measured against ────────────────────────────────
+# The short names are those of hand-made fund lists; AMFI's own categories read
+# "Equity Scheme - Large Cap Fund".
+EQUITY_TYPES   = {"equity", "growth", "elss"}
 HYBRID_TYPES   = {
     "hybrid", "dynamic asset allocation", "multi asset allocation",
     "aggressive hybrid", "conservative hybrid",
     "retirement solutions", "equity savings", "arbitrage",
 }
+# "Other Scheme" (index funds, ETFs, funds of funds) says nothing about what is
+# held; the fund's name does.
+_DEBT_NAME = re.compile(
+    r"\b(sdl|g-?sec|gilt|bond|debt|crisil|ibx|aaa|t-?bill|treasury|liquid"
+    r"|overnight|money market|income|duration|1d rate|gold|silver)", re.I)
+_HYBRID_NAME = re.compile(
+    r"hybrid|asset allocat|multi[- ]?asset|balanced|conservative|moderate"
+    r"|aggressive|retirement|arbitrage", re.I)
+
+
+def benchmark_kind(fund_type: str, fund_name: str = "") -> str:
+    """"equity" (Nifty 50), "hybrid" (65% Nifty, 35% debt index) or "debt".
+
+    Gold and silver funds have no fitting benchmark here and stay on "debt".
+    """
+    t = str(canonical_category(fund_type) or "").strip().lower()
+    if t in EQUITY_TYPES or t.startswith("equity scheme"):
+        return "equity"
+    if t in HYBRID_TYPES or t.startswith(("hybrid scheme", "solution oriented")):
+        return "hybrid"
+    if t.startswith("other scheme"):
+        text = f"{t} {fund_name}"
+        if _DEBT_NAME.search(text) or maturity(fund_name):
+            return "debt"
+        return "hybrid" if _HYBRID_NAME.search(text) else "equity"
+    return "debt"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # LOGGING
@@ -1826,8 +1847,10 @@ def _metrics_for_window(
         rf_w = rf_w.fillna(rf.mean())
 
     bm_w  = bm.reindex(ret.index).ffill()
-    # Fallback: use Rf as benchmark if benchmark has gaps
-    bm_w  = bm_w.fillna(rf_w)
+    # Fallback: use Rf as benchmark if benchmark has gaps. With no benchmark at
+    # all it stays blank, and so do Beta, Alpha and Treynor.
+    if not bm.empty:
+        bm_w = bm_w.fillna(rf_w)
 
     # ── Core stats ────────────────────────────────────────────────────────────
     ann_rf  = float(rf_w.mean() * 12)
@@ -1851,7 +1874,7 @@ def _metrics_for_window(
     # ── Beta & Alpha ──────────────────────────────────────────────────────────
     # Guard against degenerate benchmark (e.g. Rf used as proxy → near-constant)
     # Suppress numpy RuntimeWarnings that arise before the variance check fires.
-    bm_var = float(np.nanvar(bm_w.values))
+    bm_var = float(np.nanvar(bm_w.values)) if bm_w.notna().any() else np.nan
     if bm_var < 1e-12 or not np.isfinite(bm_var):
         beta, alpha = np.nan, np.nan
     else:
@@ -1916,7 +1939,8 @@ def _metrics_for_window(
     }
 
 
-def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
+def compute_metrics(eom: pd.DataFrame, fund_type: str,
+                    fund_name: str = "") -> dict:
     """
     Compute all metrics across three explicit lookback windows and return a flat dict.
 
@@ -1932,7 +1956,8 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         Std_Dev_5Y,  Sharpe_5Y,  Sortino_5Y,  Max_DD_5Y,  Calmar_5Y
         Std_Dev_3Y,  Sharpe_3Y,  Sortino_3Y,  Max_DD_3Y,  Calmar_3Y
     Alpha, Beta, Treynor are computed once on the longest available window
-    (up to 10Y) for regression stability.
+    (up to 10Y) for regression stability, against benchmark_kind(). They are
+    blank for equity and hybrid funds if the Nifty could not be downloaded.
 
     Combined_Ratio_XY = sqrt(Sortino_XY × Calmar_XY), only when both > 0.
 
@@ -1948,23 +1973,19 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
             f"{MIN_HISTORY} ({MIN_HISTORY / 12:.0f} year(s))"
         )
 
-    ft         = fund_type.strip().lower()
+    kind       = benchmark_kind(fund_type, fund_name)
     start_date = ret.index.min()
 
     # ── Get Rf series ─────────────────────────────────────────────────────────
     rf_all = get_rf_monthly()
 
     # ── Select benchmark ──────────────────────────────────────────────────────
-    if ft in EQUITY_TYPES:
+    if kind == "equity":
         bm_raw = get_nifty_monthly(start_date)
-        if bm_raw.empty:
-            bm_raw = rf_all
-    elif ft in HYBRID_TYPES:
-        nifty = get_nifty_monthly(start_date)
-        debt  = get_debt_benchmark_monthly(start_date)
-        if nifty.empty:
-            bm_raw = rf_all
-        else:
+    elif kind == "hybrid":
+        bm_raw = nifty = get_nifty_monthly(start_date)
+        if not nifty.empty:
+            debt = get_debt_benchmark_monthly(start_date)
             n = nifty.reindex(ret.index).ffill().fillna(0)
             d = debt.reindex(ret.index).ffill().fillna(
                 rf_all.reindex(ret.index).ffill().fillna(rf_all.mean()))
@@ -2120,7 +2141,7 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
         debt    = nav_adjust.is_debt(fund_type)
         daily   = _nav_history_frame(str(amfi_code), debt=debt)
         _refuse_dead(daily, amfi_code)
-        metrics = compute_metrics(_month_ends(daily), fund_type)
+        metrics = compute_metrics(_month_ends(daily), fund_type, fund_name)
         metrics.update(trailing_returns(daily, debt))
         metrics["NAV_Flags"] = nav_flags(daily, debt)
         return {**base, **metrics}, None
@@ -2354,7 +2375,9 @@ def main():
     log.info("Bond index mode: %s",
              "Nifty Composite Debt (NSE API)" if USE_ACTUAL_BOND_INDEX else "Synthetic 5Y bond")
     get_debt_benchmark_monthly(pd.Timestamp("2000-01-01"))  # CRISIL/Nifty or synthetic
-    get_nifty_monthly(pd.Timestamp("2000-01-01"))         # Nifty (equity benchmark)
+    if get_nifty_monthly(pd.Timestamp("2000-01-01")).empty:   # equity benchmark
+        log.warning("No Nifty 50 history: Alpha, Beta and Treynor will be "
+                    "blank for equity and hybrid funds")
 
     # ── Process ───────────────────────────────────────────────────────────────
     results, errors = [], []

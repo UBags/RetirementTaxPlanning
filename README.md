@@ -282,7 +282,7 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `Max_Std_Dev_XY` | Maximum std dev in any rolling XY window |
 | `Worst_Max_DD_XY` | Worst drawdown in any rolling XY window |
 | `Combined_Ratio_XY` | `√(Sortino × Calmar)` |
-| `Alpha_10Y`, `Beta_10Y`, `Treynor_10Y` | Factor metrics vs Nifty 50 |
+| `Alpha_10Y`, `Beta_10Y`, `Treynor_10Y` | Equity funds vs Nifty 50, hybrids vs 65% Nifty + 35% debt index, debt funds vs the debt index |
 | `History_Months` | Number of months of NAV history |
 | `1Y_CAGR` … `10Y_CAGR` | Point-in-time CAGRs |
 
@@ -535,7 +535,7 @@ Key metrics computed per fund per time window (3Y, 5Y, 7Y, 10Y):
 - **Max Drawdown**: Peak-to-trough from NAV series (rolling worst)
 - **Calmar**: `CAGR / |Max_DD|`
 - **Combined Ratio**: `√(Sortino × Calmar)` — quality composite
-- **Alpha, Beta, Treynor**: vs. Nifty 50 Index benchmark
+- **Alpha, Beta, Treynor**: vs. the Nifty 50 for equity funds, 65% Nifty 50 + 35% Nifty Composite Debt for hybrids, and Nifty Composite Debt for debt funds
 
 ---
 
