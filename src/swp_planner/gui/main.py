@@ -72,7 +72,7 @@ from swp_planner.core.engine import (
     optimize_withdrawal_split,
     run_sensitivity,
 )
-from swp_planner.core.models import AppState, default_state
+from swp_planner.core.models import AppState, default_state, tax_category
 from swp_planner.gui.fund_dialog import FundAllocationDialog
 from swp_planner.gui.metrics_file import describe, lacks_low_and_high, newer_metrics, use_metrics
 from swp_planner.gui.tax_dialog import TaxRulesDialog
@@ -129,61 +129,6 @@ def _fund_choice() -> str:
         "prefers a high Sharpe for the category" if use_category_quality()
         else "category quality off (category_quality)")
 
-
-def _classify_fund_type(amfi_fund_type: str) -> str:
-    """Map AMFI 'Fund Type' string to tax category: 'debt', 'equity', or 'other'.
-
-    Tax categories (FY 2025-26 onwards):
-      equity  — Equity-oriented (≥65% domestic equity): LTCG 12.5% + ₹1.25L exemption
-      debt    — Specified MF (>65% debt/money-market): all gains at slab rate (Sec 50AA)
-      other   — Gold ETFs, International ETFs, non-equity ETFs, hybrid (35-65%):
-                LTCG 12.5% flat (>12m listed), no exemption, no indexation
-    """
-    t = amfi_fund_type.lower()
-    # Normalise multiple spaces
-    import re
-    t = re.sub(r'\s+', ' ', t).strip()
-
-    # ── Equity-oriented (>= 65% domestic equity) ─────────────────────
-    if any(k in t for k in ("equity scheme", "arbitrage")):
-        return "equity"
-    if "index fund" in t:
-        # Nifty 50, Sensex index funds are equity-oriented
-        return "equity"
-    if "aggressive hybrid" in t:
-        return "equity"   # 65-80% equity
-    # "Other Scheme - Other ETFs" = Nifty 50 ETFs, BHARAT 22, CPSE, PSU Bank ETFs
-    # These are equity-oriented (>65% domestic equity)
-    if "other etf" in t:
-        return "equity"
-
-    # ── Debt / Specified MF (>65% debt/money-market) ─────────────────
-    if "debt scheme" in t:
-        return "debt"
-    if "liquid" in t or "overnight" in t or "money market" in t:
-        return "debt"
-    if "conservative hybrid" in t:
-        return "debt"     # <35% equity → specified MF
-
-    # ── Other (Gold, International, non-equity ETFs, mixed hybrids) ──
-    if "gold" in t:
-        return "other"
-    if "fof overseas" in t or "fof domestic" in t:
-        # FoF Domestic could be equity or debt depending on underlying;
-        # conservatively treat as 'other' (12.5% no exemption)
-        return "other"
-    if "equity savings" in t:
-        # SEBI requires 65% in equity, arbitrage included, which is what makes
-        # a fund equity-oriented for tax
-        return "equity"
-    if any(k in t for k in ("dynamic asset", "balanced advantage",
-                             "multi asset")):
-        return "other"    # 35-65% equity → other category
-    if "solution oriented" in t:
-        return "equity"   # typically equity-heavy
-
-    # Default: debt (safest assumption for tax purposes)
-    return "debt"
 
 
 # ASCII-safe column headers (no unicode arrows/rupee signs in CSV headers)
@@ -3720,9 +3665,8 @@ class AllocateCapitalDialog(QDialog):
         self.btn_apply_subs = QPushButton("⟳  Apply Substitutions")
         self.btn_apply_subs.setEnabled(False)
         self.btn_apply_subs.setToolTip(
-            "Apply the substitution advisor's recommendations.\n"
-            "Replaces outlier funds with lower-risk alternatives\n"
-            "(subject to 10 bps / 0.1% return floor).")
+            "Replaces a fund with one that returns more at the same or lower\n"
+            "volatility, is taxed the same way and keeps to your limits.")
         self.btn_apply_subs.setStyleSheet(
             "QPushButton{background:#e8f5e9;border:1px solid #66bb6a;"
             "padding:6px 14px;border-radius:4px;}"
@@ -4049,7 +3993,7 @@ class AllocateCapitalDialog(QDialog):
         if not m:
             QMessageBox.warning(self, "No Substitutions",
                                 "No substitution data found in portfolio_viz.html.\n"
-                                "The advisor may not have found any outliers.")
+                                "Run the allocation again.")
             return
 
         try:
@@ -4061,43 +4005,41 @@ class AllocateCapitalDialog(QDialog):
 
         # Filter to chunks with active substitutions (not dropped)
         active = [s for s in sub_data
-                  if s.get("has_outliers") and s.get("substitutions")
-                  and any(sub.get("candidate") for sub in s["substitutions"])]
+                  if any(sub.get("candidate") for sub in s.get("substitutions") or [])]
         if not active:
-            QMessageBox.information(self, "No Substitutions",
-                                   "No actionable substitutions found.\n"
-                                   "All swaps may have been dropped due to\n"
-                                   "the return floor constraint.")
+            text = ("No fund returns more than one you hold with the same or "
+                    "lower volatility, within your limits.")
+            blocked = [f"{s['chunk_label']}: {b['held']} → {b['better']} "
+                       f"({b['held_ret']:.2f}% → {b['better_ret']:.2f}%), "
+                       f"{b['reason']}"
+                       for s in sub_data for b in s.get("blocked", [])]
+            if blocked:
+                text += ("\n\nThese return more but would go over a limit:\n\n"
+                         + "\n".join(blocked[:12]))
+                if len(blocked) > 12:
+                    text += f"\n… and {len(blocked) - 12} more, in the log"
+            QMessageBox.information(self, "No Substitutions", text)
             return
 
         # Build summary for confirmation dialog
         summary_lines = []
         for sa in active:
             subs = [s for s in sa["substitutions"] if s.get("candidate")]
-            label = sa.get("chunk_label", f"Chunk {sa.get('chunk_num', '?')}")
-            floor = sa.get("return_floor", "?")
-            summary_lines.append(f"{label}  (return floor: {floor}%)")
+            summary_lines.append(sa.get("chunk_label",
+                                        f"Chunk {sa.get('chunk_num', '?')}"))
             for s in subs:
                 c = s["candidate"]
-                summary_lines.append(f"  − {s['outlier_name'][:45]}")
-                summary_lines.append(f"  + {c['name'][:45]}")
-            if sa.get("after_swap"):
-                a = sa["after_swap"]
-                cur = sa["current"]
                 summary_lines.append(
-                    f"  Ret: {cur['ret']:.2f}% → {a['ret']:.2f}% | "
-                    f"Std: {cur['std']:.3f}% → {a['std']:.3f}%")
-            dropped = sa.get("dropped", [])
-            if dropped:
-                for d in dropped:
-                    summary_lines.append(f"  ⚠ Kept: {d['outlier_name'][:40]} "
-                                         f"({d.get('reason','floor')})")
-            rb_list = sa.get("rebalances", [])
-            if rb_list:
-                for rb in rb_list:
-                    summary_lines.append(
-                        f"  ↻ Shift {rb['shift_pct']:.1f}%: "
-                        f"{rb['from'][:30]} → {rb['to'][:30]}")
+                    f"  − {s['outlier_name'][:45]}\n"
+                    f"  + {c['name'][:45]}\n"
+                    f"      Return {s['outlier_ret']:.2f}% → {c['ret']:.2f}%, "
+                    f"volatility {s['outlier_std']:.2f}% → {c['std']:.2f}%, "
+                    f"worst fall {s['outlier_dd']:.2f}% → {c['dd']:.2f}%")
+            if sa.get("after_swap"):
+                a, cur = sa["after_swap"], sa["current"]
+                summary_lines.append(
+                    f"  Portfolio: return {cur['ret']:.2f}% → {a['ret']:.2f}%, "
+                    f"volatility {cur['std']:.2f}% → {a['std']:.2f}%")
             summary_lines.append("")
 
         reply = QMessageBox.question(
@@ -4206,30 +4148,6 @@ class AllocateCapitalDialog(QDialog):
                           f"(₹{o_alloc:.1f}L)")
 
             # Rewrite CSV
-            # Apply weight rebalances (shift weight between existing funds)
-            rb_list = sa.get("rebalances", [])
-            if rb_list:
-                total_alloc = df["Allocation_L"].sum()
-                for rb in rb_list:
-                    frm = rb.get("from", "")
-                    to_name = rb.get("to", "")
-                    shift_pct = rb.get("shift_pct", 0)
-                    shift_frac = shift_pct / 100.0
-
-                    fm = df["Fund Name"].str.strip() == frm.strip()
-                    tm = df["Fund Name"].str.strip() == to_name.strip()
-                    if fm.any() and tm.any():
-                        shift_alloc = shift_frac * total_alloc
-                        df.loc[fm, "Allocation_L"] = (
-                            df.loc[fm, "Allocation_L"].astype(float) - shift_alloc)
-                        df.loc[fm, "Weight_Pct"] = (
-                            df.loc[fm, "Weight_Pct"].astype(float) - shift_pct)
-                        df.loc[tm, "Allocation_L"] = (
-                            df.loc[tm, "Allocation_L"].astype(float) + shift_alloc)
-                        df.loc[tm, "Weight_Pct"] = (
-                            df.loc[tm, "Weight_Pct"].astype(float) + shift_pct)
-                        self._log(f"  C{chunk_num}: ↻ shift {shift_pct:.1f}% "
-                                  f"from {frm[:35]} → {to_name[:35]}")
 
             # ── Recompute PORTFOLIO TOTAL summary row ────────────────────────
             # The original summary row was stripped; rebuild it from fund data.
@@ -4534,7 +4452,7 @@ class AllocateCapitalDialog(QDialog):
                     if col_type:
                         t = str(row.get(col_type, ""))
                         amfi_ft = t.strip()
-                        ftype = _classify_fund_type(t)
+                        ftype = tax_category(t)
                         _log.debug(f"    {name[:40]:<40s} AMFI='{t[:35]}' → {ftype}  alloc={alloc:.2f}")
                     std_used = _fb_pct(row, "Std_Dev_used", "Std_Dev_10Y", "Std_Dev_5Y", "Std_Dev_3Y")
                     dd_used  = _fb_pct(row, "Max_DD_used",  "Max_DD_10Y",  "Max_DD_5Y",  "Max_DD_3Y")
@@ -4718,7 +4636,7 @@ class AllocateCapitalDialog(QDialog):
                 if col_type:
                     t = str(row.get(col_type, ""))
                     amfi_ft = t.strip()
-                    ftype = _classify_fund_type(t)
+                    ftype = tax_category(t)
                 std_used = _fb_pct(row, "Std_Dev_used", "Std_Dev_10Y", "Std_Dev_5Y", "Std_Dev_3Y")
                 dd_used  = _fb_pct(row, "Max_DD_used",  "Max_DD_10Y",  "Max_DD_5Y",  "Max_DD_3Y")
                 new_funds.append(FundEntry(

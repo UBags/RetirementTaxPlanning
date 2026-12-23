@@ -154,7 +154,7 @@ def test_save_and_open_give_the_same_plan(window, tmp_path, monkeypatch):
     ("Hybrid Scheme - Arbitrage Fund", "equity"),
     ("Debt Scheme - Credit Risk Fund", "debt")])
 def test_tax_treatment_by_category(amfi, want):
-    assert gui._classify_fund_type(amfi) == want
+    assert gui.tax_category(amfi) == want
 
 
 def test_drawdown_is_a_fraction_everywhere(tmp_path):

@@ -342,6 +342,62 @@ class FundEntry:
         return w * self.trough_cagr + (1 - w) * self.peak_cagr
 
 
+def tax_category(amfi_fund_type: str) -> str:
+    """Map AMFI 'Fund Type' string to tax category: 'debt', 'equity', or 'other'.
+
+    Tax categories (FY 2025-26 onwards):
+      equity  — Equity-oriented (≥65% domestic equity): LTCG 12.5% + ₹1.25L exemption
+      debt    — Specified MF (>65% debt/money-market): all gains at slab rate (Sec 50AA)
+      other   — Gold ETFs, International ETFs, non-equity ETFs, hybrid (35-65%):
+                LTCG 12.5% flat (>12m listed), no exemption, no indexation
+    """
+    t = amfi_fund_type.lower()
+    # Normalise multiple spaces
+    import re
+    t = re.sub(r'\s+', ' ', t).strip()
+
+    # ── Equity-oriented (>= 65% domestic equity) ─────────────────────
+    if any(k in t for k in ("equity scheme", "arbitrage")):
+        return "equity"
+    if "index fund" in t:
+        # Nifty 50, Sensex index funds are equity-oriented
+        return "equity"
+    if "aggressive hybrid" in t:
+        return "equity"   # 65-80% equity
+    # "Other Scheme - Other ETFs" = Nifty 50 ETFs, BHARAT 22, CPSE, PSU Bank ETFs
+    # These are equity-oriented (>65% domestic equity)
+    if "other etf" in t:
+        return "equity"
+
+    # ── Debt / Specified MF (>65% debt/money-market) ─────────────────
+    if "debt scheme" in t:
+        return "debt"
+    if "liquid" in t or "overnight" in t or "money market" in t:
+        return "debt"
+    if "conservative hybrid" in t:
+        return "debt"     # <35% equity → specified MF
+
+    # ── Other (Gold, International, non-equity ETFs, mixed hybrids) ──
+    if "gold" in t:
+        return "other"
+    if "fof overseas" in t or "fof domestic" in t:
+        # FoF Domestic could be equity or debt depending on underlying;
+        # conservatively treat as 'other' (12.5% no exemption)
+        return "other"
+    if "equity savings" in t:
+        # SEBI requires 65% in equity, arbitrage included, which is what makes
+        # a fund equity-oriented for tax
+        return "equity"
+    if any(k in t for k in ("dynamic asset", "balanced advantage",
+                             "multi asset")):
+        return "other"    # 35-65% equity → other category
+    if "solution oriented" in t:
+        return "equity"   # typically equity-heavy
+
+    # Default: debt (safest assumption for tax purposes)
+    return "debt"
+
+
 def clamp_trough_weight(value) -> float:
     """A weightage within the allowed range; the default if there is none."""
     low, high = TROUGH_WEIGHT_RANGE

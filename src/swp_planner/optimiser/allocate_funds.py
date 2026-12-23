@@ -259,6 +259,14 @@ def load_and_filter(csv_path: str, min_history_months: int,
         for c in _ret_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df["adj_ret"] = df[_ret_cols].min(axis=1)
+    # plan_ret: the return Run Calculations uses, FundEntry.expected_return():
+    # percentiles first. Swaps are judged on both.
+    _pc = [c for c in (f"Pctile_CAGR_{w}Y" for w in (3, 5, 7, 10))
+           if c in df.columns]
+    df["plan_ret"] = df["adj_ret"]
+    if _pc:
+        _pv = df[_pc].apply(pd.to_numeric, errors="coerce")
+        df["plan_ret"] = _pv.where(_pv > 0).min(axis=1).fillna(df["adj_ret"])
     if conservative_36m:
         if {"Trough_CAGR_3Y", "Peak_CAGR_3Y"} <= set(df.columns):
             _tp = (trough_weight * pd.to_numeric(df["Trough_CAGR_3Y"], errors="coerce")
@@ -270,7 +278,8 @@ def load_and_filter(csv_path: str, min_history_months: int,
                 "Conservative 36-month returns are on, but this metrics file "
                 "was made before the separate low and high figures existed. "
                 "Run Fetch Fund Metrics again.")
-        df["adj_ret"] = pd.concat([df["adj_ret"], _tp], axis=1).min(axis=1)
+        for _c in ("adj_ret", "plan_ret"):
+            df[_c] = pd.concat([df[_c], _tp], axis=1).min(axis=1)
         print(f"  Returns: {trough_weight:.2f} x the 36-month low + "
               f"{1 - trough_weight:.2f} x the high after it also counts")
 
@@ -2220,7 +2229,7 @@ def allocate_chunks(
     # ── Write master summary CSV ──────────────────────────────────────────
     _write_chunk_summary(results, output_dir, total_money)
 
-    # ── Substitution advisor: find & suggest replacements for outlier funds ─
+    # ── Substitution advisor: find & suggest a better fund for each one held ─
     sub_advice = []
     try:
         sub_advice = _substitution_advisor(results, total_money)
@@ -2337,523 +2346,166 @@ def _safe_float(row, col):
         return None
 
 
+# The least a swap must add to a fund's return: a hundredth of a point.
+MIN_SWAP_GAIN = 0.0001
+
+
 def _substitution_advisor(
     results: list,
     total_money: float,
 ) -> list:
     """
-    For each chunk, identify funds that skew portfolio std_dev, find
-    replacement candidates from the full universe, and print a
-    substitution suggestion with projected portfolio metrics.
+    For every fund a period holds, look for one that earns more with the same
+    or lower volatility. Returns one dict per period; the visualization shows
+    them and Apply Substitutions carries them out.
 
-    Returns a list of dicts (one per chunk) with substitution details,
-    used by the visualization to display suggestions.
-
-    Algorithm:
-      a) Identify "outlier" funds: std > 2× portfolio wtd_std
-      b) Compute core portfolio metrics (excluding outliers)
-      c) Find the minimum core std across all chunks → reference floor
-      d) Search full universe for candidates with:
-         - std ≤ 1.5 × min_core_std  (reasonably close to the cleanest core)
-         - |dd| ≤ max of core portfolio's fund-level |dd| values
-         - not already in the chunk's portfolio
-         - room left under the period's own fund-type and fund-house limits
-         - highest return among qualifying candidates
-      e) Hypothetically substitute (same weight), compute new portfolio metrics
-      f) Print suggestion with before/after comparison
+    A replacement must
+      - return at least MIN_SWAP_GAIN more, both on the figure funds are
+        chosen by (adj_ret) and on the one Run Calculations uses (plan_ret);
+      - have no higher volatility, on the latest figures and in its worst
+        rolling window;
+      - be taxed the same way: an arbitrage fund's return is not like for like
+        with a debt fund's;
+      - leave every limit of the period kept: volatility and worst fall of a
+        fund, worst fall of the portfolio, fund type and fund house.
+    The swap that adds most to the portfolio's return is made first.
     """
-    sep = "─" * 82
+    from swp_planner.core.models import tax_category
 
-    # ── Step (a): For each chunk, identify outliers and compute core metrics ──
-    chunk_analysis = []
+    print(f"\n{'═' * 82}")
+    print("  SUBSTITUTION ADVISOR: higher return, same or lower volatility")
+    print(f"{'═' * 82}")
+
+    sub_advice = []
     for r in results:
         if not r.get("success"):
             continue
-        weights = r["weights"]
-        df_in   = r["df_input"]
-        mask    = weights > 1e-5
-        w_sel   = weights[mask]
-        df_sel  = df_in[mask].copy()
-        df_sel["_w"] = w_sel
-
-        # Portfolio-level metrics
-        wtd_std = float(np.dot(w_sel, df_sel["adj_std"].values))
-        wtd_ret = float(np.dot(w_sel, df_sel["adj_ret"].values))
-        wtd_dd  = float(np.dot(w_sel, np.abs(df_sel["adj_dd"].values)))
-
-        # Outlier threshold: std > 2× portfolio wtd_std
-        std_threshold = 2.0 * wtd_std
-        dd_threshold  = max(5.0 * wtd_dd, 0.005)  # 0.5% floor
-
-        outliers = df_sel[
-            (df_sel["adj_std"] > std_threshold) |
-            (df_sel["adj_dd"].abs() > dd_threshold)
-        ].copy()
-        core = df_sel[~df_sel.index.isin(outliers.index)].copy()
-
-        # Core metrics
-        if len(core) > 0:
-            core_w   = core["_w"].values
-            core_std = float(np.dot(core_w, core["adj_std"].values))
-            core_ret = float(np.dot(core_w, core["adj_ret"].values))
-            core_dd  = float(np.dot(core_w, np.abs(core["adj_dd"].values)))
-            # Max per-fund dd in the core (as a ceiling for candidates)
-            core_max_fund_dd = float(core["adj_dd"].abs().max())
-            # Max per-fund std in the core
-            core_max_fund_std = float(core["adj_std"].max())
-        else:
-            core_std = wtd_std
-            core_ret = wtd_ret
-            core_dd  = wtd_dd
-            core_max_fund_dd  = dd_threshold
-            core_max_fund_std = std_threshold
-
-        chunk_analysis.append({
-            "result":       r,
-            "df_sel":       df_sel,
-            "outliers":     outliers,
-            "core":         core,
-            "wtd_std":      wtd_std,
-            "wtd_ret":      wtd_ret,
-            "wtd_dd":       wtd_dd,
-            "core_std":     core_std,
-            "core_ret":     core_ret,
-            "core_dd":      core_dd,
-            "core_max_fund_std": core_max_fund_std,
-            "core_max_fund_dd":  core_max_fund_dd,
-            "std_threshold": std_threshold,
-            "dd_threshold":  dd_threshold,
-        })
-
-    if not chunk_analysis:
-        return []
-
-    # ── Step (b): Find minimum core std across all chunks ──
-    min_core_std = min(ca["core_max_fund_std"] for ca in chunk_analysis)
-
-    print(f"\n{'═' * 82}")
-    print("  SUBSTITUTION ADVISOR")
-    print(f"{'═' * 82}")
-
-    # ── Steps (c)-(f): For each chunk, find candidates and suggest ──
-    sub_advice = []
-
-    for ca in chunk_analysis:
-        r       = ca["result"]
-        chunk   = r["chunk"]
-        df_full = r["df_input"]   # full 543-fund universe
-        df_sel  = ca["df_sel"]
-        outliers = ca["outliers"]
-        chunk_label = f"C{r['chunk_num']} (Yr {chunk['year_from']}–{chunk['year_to']})"
-        target_ret  = chunk["min_return"] / 100.0   # e.g. 0.08
-        ret_floor   = target_ret - 0.001            # 10 bps below target (≤0.1% return drop)
-
-        print(f"\n{sep}")
-        print(f"  {chunk_label}  (target ret: {target_ret*100:.2f}%, "
-              f"floor: {ret_floor*100:.2f}%)")
-        print(f"{sep}")
-
-        if len(outliers) == 0:
-            print("  ✓ No outlier funds — portfolio is harmonious.")
-            sub_advice.append({
-                "chunk_label": chunk_label,
-                "chunk_num":   r["chunk_num"],
-                "has_outliers": False,
-                "return_floor": round(ret_floor * 100, 2),
-                "current": {
-                    "ret": round(ca["wtd_ret"] * 100, 3),
-                    "std": round(ca["wtd_std"] * 100, 3),
-                    "dd":  round(ca["wtd_dd"] * 100, 3),
-                },
-                "substitutions": [],
-            })
-            continue
-
-        # Print outliers
-        print(f"  Outlier funds (std > {ca['std_threshold']*100:.2f}% "
-              f"or |dd| > {ca['dd_threshold']*100:.2f}%):")
-        for _, orow in outliers.iterrows():
-            print(f"    • {orow['Fund Name']:<45} "
-                  f"wt={orow['_w']*100:.1f}%  ret={orow['adj_ret']*100:.2f}%  "
-                  f"std={orow['adj_std']*100:.2f}%  |dd|={abs(orow['adj_dd'])*100:.2f}%")
-
-        print("\n  Core portfolio (excluding outliers):")
-        print(f"    ret={ca['core_ret']*100:.2f}%  std={ca['core_std']*100:.2f}%  "
-              f"|dd|={ca['core_dd']*100:.2f}%")
-        print(f"    Max fund std in core: {ca['core_max_fund_std']*100:.2f}%")
-        print(f"    Max fund |dd| in core: {ca['core_max_fund_dd']*100:.2f}%")
-
-        # Set of fund names already in this chunk
-        existing_names = set(df_sel["Fund Name"].values)
-
-        # Candidate search criteria. A swap keeps to the period's own limits.
-        fund_limits = (chunk.get("max_fund_std", MAX_FUND_STD_PCT) / 100.0,
-                       chunk.get("max_fund_dd", MAX_FUND_DD_PCT) / 100.0)
-        cand_std_cap = 1.5 * ca["core_max_fund_std"]
-        cand_dd_cap  = max(ca["core_max_fund_dd"], 0.003)  # floor 0.3%
-
-        print(f"\n  Searching replacements: std ≤ {cand_std_cap*100:.2f}%, "
-              f"|dd| ≤ {cand_dd_cap*100:.2f}%")
-
-        # Limits a swap must leave room under: fund type and fund house. A fund
-        # that is to be swapped out still counts for the other swaps, because
-        # its own swap may yet be dropped.
+        chunk, df = r["chunk"], r["df_input"]
+        label = f"C{r['chunk_num']} (Yr {chunk['year_from']}–{chunk['year_to']})"
+        std, dd = _latest_risk(df)
+        tax = df["Fund Type"].map(lambda t: tax_category(str(t)))
+        allowed = _within_fund_limits(
+            df, chunk.get("max_fund_std", MAX_FUND_STD_PCT) / 100.0,
+            chunk.get("max_fund_dd", MAX_FUND_DD_PCT) / 100.0)
         group_limits = {"Fund Type": chunk.get("max_per_type", 24.0) / 100.0}
-        if "AMC" in df_sel.columns:
+        if "AMC" in df.columns:
             group_limits["AMC"] = chunk.get("max_per_amc", 16.0) / 100.0
-        swapped_in: list = []       # (candidate row, weight)
+        max_fall = chunk.get("max_dd", 0.0) / 100.0
 
-        def _room(fund, leaving=None):
-            """Weight that can still go into this fund's type and house."""
-            room = 1.0
+        held = {i: float(w) for i, w in zip(df.index, r["weights"]) if w > 1e-5}
+        ever_held = set(held)
+
+        def _portfolio(weights, df=df):
+            return {k: round(100 * sum(w * abs(df.at[i, col])
+                                       for i, w in weights.items()), 3)
+                    for k, col in (("ret", "adj_ret"), ("std", "adj_std"),
+                                   ("dd", "adj_dd"))}
+
+        def _obstacle(old, new, df=df, held=held, dd=dd,
+                      group_limits=group_limits, max_fall=max_fall) -> str:
+            """The limit that `new` in place of `old` would break, or ''."""
+            after = {i: w for i, w in held.items() if i != old}
+            after[new] = held[old]
             for col, limit in group_limits.items():
-                held = df_sel[(df_sel[col] == fund[col])
-                              & (df_sel["Fund Name"] != leaving)]["_w"].sum()
-                held += sum(w for f, w in swapped_in if f[col] == fund[col])
-                room = min(room, limit - held)
-            return room
+                if (sum(w for i, w in after.items()
+                        if df.at[i, col] == df.at[new, col]) > limit + 1e-6):
+                    what = "fund house" if col == "AMC" else "fund type"
+                    return (f"over the {limit * 100:g}% {what} limit "
+                            f"({df.at[new, col]})")
+            # A fall already over the limit may not grow either.
+            fall_now = sum(w * dd[i] for i, w in held.items())
+            fall = sum(w * dd[i] for i, w in after.items())
+            if max_fall > 0 and fall > max(max_fall, fall_now) + 1e-9:
+                return f"over the portfolio's {max_fall * 100:g}% worst-fall limit"
+            return ""
 
-        substitutions = []
-        latest_std, latest_dd = _latest_risk(df_full)
-
-        for _, orow in outliers.iterrows():
-            outlier_name = orow["Fund Name"]
-            outlier_wt   = orow["_w"]
-
-            # Find candidates from full universe. None riskier than the fund it
-            # replaces, so that a swap cannot take the portfolio over a limit.
-            own = df_full.index[df_full["Fund Name"] == outlier_name][0]
-            candidates = df_full[
-                (latest_std <= latest_std[own] + 1e-12) &
-                (latest_dd <= latest_dd[own] + 1e-12) &
-                (df_full["adj_std"] <= cand_std_cap) &
-                (df_full["adj_dd"].abs() <= cand_dd_cap) &
-                (~df_full["Fund Name"].isin(existing_names)) &
-                (df_full["adj_ret"] > 0) &
-                _within_fund_limits(df_full, *fund_limits)
-            ].copy()
-
-            # The fund's type and its fund house must both have room for it
-            candidates = candidates[[
-                _room(f, leaving=outlier_name) + 1e-6 >= outlier_wt
-                for _, f in candidates.iterrows()
-            ]]
-
-            if len(candidates) == 0:
-                print(f"\n    {outlier_name}: no qualifying replacements found.")
-                substitutions.append({
-                    "outlier_name": outlier_name,
-                    "outlier_wt":   round(outlier_wt * 100, 2),
-                    "outlier_ret":  round(orow["adj_ret"] * 100, 2),
-                    "outlier_std":  round(orow["adj_std"] * 100, 2),
-                    "outlier_dd":   round(abs(orow["adj_dd"]) * 100, 2),
-                    "candidate": None,
-                })
-                continue
-
-            # Pick highest return candidate
-            best = candidates.sort_values("adj_ret", ascending=False).iloc[0]
-
-            # Hypothetical portfolio: swap outlier for candidate at same weight
-            new_sel = df_sel.copy()
-            # Remove outlier
-            new_sel = new_sel[new_sel["Fund Name"] != outlier_name]
-            # Add candidate with outlier's weight
-            cand_row = best.copy()
-            cand_row["_w"] = outlier_wt
-            new_sel = pd.concat([new_sel, cand_row.to_frame().T], ignore_index=True)
-
-            new_w   = new_sel["_w"].values.astype(float)
-            new_ret = float(np.dot(new_w, new_sel["adj_ret"].values.astype(float)))
-            new_std = float(np.dot(new_w, new_sel["adj_std"].values.astype(float)))
-            new_dd  = float(np.dot(new_w, np.abs(new_sel["adj_dd"].values.astype(float))))
-            new_calmar = (new_ret / new_dd) if new_dd > 1e-9 else float("inf")
-
-            sub_info = {
-                "outlier_name": outlier_name,
-                "outlier_wt":   round(outlier_wt * 100, 2),
-                "outlier_ret":  round(orow["adj_ret"] * 100, 2),
-                "outlier_std":  round(orow["adj_std"] * 100, 2),
-                "outlier_dd":   round(abs(orow["adj_dd"]) * 100, 2),
+        before = _portfolio(held)
+        swaps = []
+        while True:
+            best, blocked = None, []
+            for old in ever_held & set(held):
+                gain = df[["adj_ret", "plan_ret"]].sub(
+                    df.loc[old, ["adj_ret", "plan_ret"]].astype(float)).min(axis=1)
+                better = df.index[
+                    (gain >= MIN_SWAP_GAIN - 1e-9)
+                    & (std <= std[old] + 1e-9)
+                    & (df["adj_std"] <= df.at[old, "adj_std"] + 1e-9)
+                    & (tax == tax[old]) & allowed
+                    & ~df.index.isin(ever_held | set(held))]
+                for new in gain[better].sort_values(ascending=False).index:
+                    why = _obstacle(old, new)
+                    if why:
+                        blocked.append((old, new, why))
+                        continue
+                    worth = gain[new] * held[old]
+                    if best is None or worth > best[0]:
+                        best = (worth, old, new)
+                    break
+            if best is None:
+                break
+            _, old, new = best
+            weight = held.pop(old)
+            held[new] = weight
+            o, c = df.loc[old], df.loc[new]
+            swaps.append({
+                "outlier_name": str(o["Fund Name"]),
+                "outlier_wt":   round(weight * 100, 2),
+                "outlier_ret":  round(o["adj_ret"] * 100, 2),
+                "outlier_std":  round(o["adj_std"] * 100, 2),
+                "outlier_dd":   round(abs(o["adj_dd"]) * 100, 2),
                 "candidate": {
-                    "name":  str(best["Fund Name"]),
-                    "type":  str(best["Fund Type"]),
-                    "ret":   round(float(best["adj_ret"]) * 100, 2),
-                    "std":   round(float(best["adj_std"]) * 100, 2),
-                    "dd":    round(abs(float(best["adj_dd"])) * 100, 2),
-                    # Per-fund metrics for CSV reconstruction after substitution
-                    "sharpe_5y":  _safe_float(best, "Sharpe_5Y"),
-                    "sharpe_10y": _safe_float(best, "Sharpe_10Y"),
-                    "sortino_5y": _safe_float(best, "Sortino_5Y"),
-                    "sortino_10y":_safe_float(best, "Sortino_10Y"),
-                    "calmar_5y":  _safe_float(best, "Calmar_5Y"),
-                    "calmar_10y": _safe_float(best, "Calmar_10Y"),
-                    "combined_ratio_10y": _safe_float(best, "Combined_Ratio_10Y"),
-                    "cagr_1y":  _safe_float(best, "1Y_CAGR"),
-                    "cagr_3y":  _safe_float(best, "3Y_CAGR"),
-                    "cagr_5y":  _safe_float(best, "5Y_CAGR"),
-                    "cagr_10y": _safe_float(best, "10Y_CAGR"),
+                    "name":  str(c["Fund Name"]),
+                    "type":  str(c["Fund Type"]),
+                    "ret":   round(float(c["adj_ret"]) * 100, 2),
+                    "std":   round(float(c["adj_std"]) * 100, 2),
+                    "dd":    round(abs(float(c["adj_dd"])) * 100, 2),
+                    # For the allocation file, once the swap is made
+                    "sharpe_5y":  _safe_float(c, "Sharpe_5Y"),
+                    "sharpe_10y": _safe_float(c, "Sharpe_10Y"),
+                    "sortino_5y": _safe_float(c, "Sortino_5Y"),
+                    "sortino_10y": _safe_float(c, "Sortino_10Y"),
+                    "calmar_5y":  _safe_float(c, "Calmar_5Y"),
+                    "calmar_10y": _safe_float(c, "Calmar_10Y"),
+                    "combined_ratio_10y": _safe_float(c, "Combined_Ratio_10Y"),
+                    "cagr_1y":  _safe_float(c, "1Y_CAGR"),
+                    "cagr_3y":  _safe_float(c, "3Y_CAGR"),
+                    "cagr_5y":  _safe_float(c, "5Y_CAGR"),
+                    "cagr_10y": _safe_float(c, "10Y_CAGR"),
                 },
-                "new_portfolio": {
-                    "ret":    round(new_ret * 100, 3),
-                    "std":    round(new_std * 100, 3),
-                    "dd":     round(new_dd * 100, 3),
-                    "calmar": round(new_calmar, 2),
-                },
-            }
-            substitutions.append(sub_info)
-
-            # Also add candidate to existing_names so next outlier doesn't pick same fund
-            existing_names.add(str(best["Fund Name"]))
-            swapped_in.append((best, outlier_wt))
-
-            # Print
-            c = sub_info["candidate"]
-            np_ = sub_info["new_portfolio"]
-            print(f"\n    SWAP: {outlier_name}")
-            print(f"      Remove → wt={sub_info['outlier_wt']:.1f}%  "
-                  f"ret={sub_info['outlier_ret']:.2f}%  "
-                  f"std={sub_info['outlier_std']:.2f}%  "
-                  f"|dd|={sub_info['outlier_dd']:.2f}%")
-            print(f"      Add    → {c['name']}")
-            print(f"               wt={sub_info['outlier_wt']:.1f}%  "
-                  f"ret={c['ret']:.2f}%  std={c['std']:.2f}%  |dd|={c['dd']:.2f}%")
-            print(f"               Type: {c['type']}")
-
-        # Compute cumulative hypothetical (all swaps applied) with return floor
-        active_subs = [s for s in substitutions if s.get("candidate")]
-        if active_subs:
-            # ── Helper: compute hypothetical portfolio metrics ──
-            def _compute_hyp(subs_list, rebalances=None):
-                """Compute portfolio metrics after applying swaps + optional rebalances.
-                rebalances: list of {"from": name, "to": name, "shift": fraction} dicts
-                """
-                hyp = df_sel.copy()
-                for s in subs_list:
-                    hyp = hyp[hyp["Fund Name"] != s["outlier_name"]]
-                    cd = df_full[df_full["Fund Name"] == s["candidate"]["name"]].iloc[0].copy()
-                    cd["_w"] = s["outlier_wt"] / 100.0
-                    hyp = pd.concat([hyp, cd.to_frame().T], ignore_index=True)
-                # Apply weight rebalances (shift weight from one fund to another)
-                if rebalances:
-                    for rb in rebalances:
-                        fm = hyp["Fund Name"] == rb["from"]
-                        to = hyp["Fund Name"] == rb["to"]
-                        if fm.any() and to.any():
-                            hyp.loc[fm, "_w"] = hyp.loc[fm, "_w"].astype(float) - rb["shift"]
-                            hyp.loc[to, "_w"] = hyp.loc[to, "_w"].astype(float) + rb["shift"]
-                hw = hyp["_w"].values.astype(float)
-                hr = float(np.dot(hw, hyp["adj_ret"].values.astype(float)))
-                hs = float(np.dot(hw, hyp["adj_std"].values.astype(float)))
-                hd = float(np.dot(hw, np.abs(hyp["adj_dd"].values.astype(float))))
-                return hr, hs, hd
-
-            h_ret, h_std, h_dd = _compute_hyp(active_subs)
-
-            # ── Return floor enforcement ──
-            # Drop the swap with largest weighted return loss until floor is met
-            dropped = []
-            while h_ret < ret_floor and len(active_subs) > 0:
-                worst_idx = max(
-                    range(len(active_subs)),
-                    key=lambda i: (
-                        active_subs[i]["outlier_ret"] / 100.0
-                        - active_subs[i]["candidate"]["ret"] / 100.0
-                    ) * active_subs[i]["outlier_wt"] / 100.0,
-                )
-                dropped_sub = active_subs.pop(worst_idx)
-                dropped.append(dropped_sub)
-                print(f"\n    ⚠ Dropping swap of {dropped_sub['outlier_name']}"
-                      f" — return would breach {ret_floor*100:.2f}% floor")
-                if active_subs:
-                    h_ret, h_std, h_dd = _compute_hyp(active_subs)
-                else:
-                    h_ret, h_std, h_dd = ca["wtd_ret"], ca["wtd_std"], ca["wtd_dd"]
-
-            # ── Weight rebalancing for dropped outliers ──
-            # If a swap was dropped (outlier stays), but a swapped-in candidate
-            # has room below max_per_fund, shift weight from the outlier to that
-            # candidate to reduce risk, subject to the return floor.
-            rebalances = []
-            mf_max = 0.08  # max per-fund weight
-            if dropped and active_subs:
-                for ds in dropped:
-                    outlier_name = ds["outlier_name"]
-                    outlier_wt   = ds["outlier_wt"] / 100.0  # fraction
-
-                    # Find candidates that were successfully swapped in
-                    for asub in active_subs:
-                        cand_name = asub["candidate"]["name"]
-                        cand_wt   = asub["outlier_wt"] / 100.0  # current weight of candidate
-                        # Include any prior rebalance shifts already assigned to this candidate
-                        prior_shift = sum(rb["shift"] for rb in rebalances
-                                          if rb["to"] == cand_name)
-                        cand = next(f for f, _ in swapped_in
-                                    if f["Fund Name"] == cand_name)
-                        room = min(mf_max - (cand_wt + prior_shift),
-                                   _room(cand) - sum(rb["shift"] for rb in rebalances))
-                        if room < 0.005:  # less than 0.5% room — skip
-                            continue
-
-                        # Also check: candidate's ret must be < outlier's ret
-                        # (otherwise shifting weight would increase return, not decrease risk)
-                        cand_ret = asub["candidate"]["ret"] / 100.0
-                        outlier_ret_frac = ds["outlier_ret"] / 100.0
-                        if cand_ret >= outlier_ret_frac:
-                            continue  # candidate is higher return — no risk reduction
-
-                        # Max shift = min(room, outlier_wt - min_per_fund floor)
-                        min_outlier_wt = 0.02  # min per-fund if selected
-                        max_shift = min(room, outlier_wt - min_outlier_wt)
-                        if max_shift < 0.005:
-                            continue
-
-                        # Binary search for max shift that keeps return ≥ floor
-                        best_shift = 0.0
-                        lo, hi = 0.0, max_shift
-                        for _ in range(20):  # ~20 iterations gives <0.01% precision
-                            mid = (lo + hi) / 2.0
-                            test_rb = rebalances + [{"from": outlier_name,
-                                                     "to": cand_name,
-                                                     "shift": mid}]
-                            tr, ts, td = _compute_hyp(active_subs, test_rb)
-                            if tr >= ret_floor:
-                                best_shift = mid
-                                lo = mid
-                            else:
-                                hi = mid
-
-                        if best_shift >= 0.005:  # at least 0.5% shift to be meaningful
-                            rebalances.append({
-                                "from": outlier_name,
-                                "to":   cand_name,
-                                "shift": round(best_shift, 4),
-                            })
-                            outlier_wt -= best_shift  # reduce available for next candidate
-                            print(f"\n    ↻ REBALANCE: shift {best_shift*100:.1f}% "
-                                  f"from {outlier_name}")
-                            print(f"      → to {cand_name} "
-                                  f"(now {(cand_wt + prior_shift + best_shift)*100:.1f}%)")
-
-            # Recompute final metrics with rebalances applied
-            if rebalances:
-                h_ret, h_std, h_dd = _compute_hyp(active_subs, rebalances)
-
-            # Mark dropped subs
-            for ds in dropped:
-                for s in substitutions:
-                    if s["outlier_name"] == ds["outlier_name"]:
-                        s["_dropped_for_floor"] = True
-                        break
-
-            h_cal = (h_ret / h_dd) if h_dd > 1e-9 else float("inf")
-
-            remaining = [s for s in substitutions
-                         if s.get("candidate") and not s.get("_dropped_for_floor")]
-
-            # ── DD guard: if max_dd worsened, reject ALL substitutions ──
-            if h_dd > ca["wtd_dd"] + 1e-6:
-                print(f"\n  ⚠ |Max DD| would increase "
-                      f"({ca['wtd_dd']*100:.3f}% → {h_dd*100:.3f}%) "
-                      f"— substitutions rejected for {chunk_label}.")
-                sub_advice.append({
-                    "chunk_label":    chunk_label,
-                    "chunk_num":      r["chunk_num"],
-                    "has_outliers":   True,
-                    "return_floor":   round(ret_floor * 100, 2),
-                    "current": {
-                        "ret": round(ca["wtd_ret"] * 100, 3),
-                        "std": round(ca["wtd_std"] * 100, 3),
-                        "dd":  round(ca["wtd_dd"] * 100, 3),
-                    },
-                    "substitutions": [],
-                    "dropped": [{"outlier_name": s["outlier_name"],
-                                 "reason": "|dd| would increase"}
-                                for s in substitutions if s.get("candidate")],
-                })
-            elif remaining:
-                print(f"\n  {'─' * 60}")
-                if dropped or rebalances:
-                    extras = []
-                    if dropped:
-                        extras.append(f"{len(remaining)} of "
-                                      f"{len(remaining)+len(dropped)} swaps kept")
-                    if rebalances:
-                        extras.append(f"{len(rebalances)} rebalance(s)")
-                    print(f"  {chunk_label} — Portfolio comparison "
-                          f"({', '.join(extras)}, floor {ret_floor*100:.2f}%):")
-                else:
-                    print(f"  {chunk_label} — Portfolio comparison (all swaps applied):")
-                print(f"    {'':30} {'Current':>12} {'After Swap':>12} {'Change':>12}")
-                print(f"    {'Return':30} {ca['wtd_ret']*100:>11.2f}% {h_ret*100:>11.2f}% "
-                      f"{(h_ret - ca['wtd_ret'])*100:>+11.2f}%")
-                print(f"    {'Std Dev':30} {ca['wtd_std']*100:>11.3f}% {h_std*100:>11.3f}% "
-                      f"{(h_std - ca['wtd_std'])*100:>+11.3f}%")
-                print(f"    {'|Max DD|':30} {ca['wtd_dd']*100:>11.3f}% {h_dd*100:>11.3f}% "
-                      f"{(h_dd - ca['wtd_dd'])*100:>+11.3f}%")
-                print(f"    {'Calmar':30} "
-                      f"{(ca['wtd_ret']/ca['wtd_dd'] if ca['wtd_dd']>1e-9 else 0):>11.1f}"
-                      f"  {h_cal:>11.1f}")
-
-                sub_advice.append({
-                    "chunk_label":    chunk_label,
-                    "chunk_num":      r["chunk_num"],
-                    "has_outliers":   True,
-                    "return_floor":   round(ret_floor * 100, 2),
-                    "current": {
-                        "ret": round(ca["wtd_ret"] * 100, 3),
-                        "std": round(ca["wtd_std"] * 100, 3),
-                        "dd":  round(ca["wtd_dd"] * 100, 3),
-                    },
-                    "after_swap": {
-                        "ret":    round(h_ret * 100, 3),
-                        "std":    round(h_std * 100, 3),
-                        "dd":     round(h_dd * 100, 3),
-                        "calmar": round(h_cal, 2),
-                    },
-                    "substitutions": [s for s in substitutions
-                                      if not s.get("_dropped_for_floor")],
-                    "rebalances": [{"from": rb["from"],
-                                    "to": rb["to"],
-                                    "shift_pct": round(rb["shift"] * 100, 2)}
-                                   for rb in rebalances],
-                    "dropped": [{"outlier_name": d["outlier_name"],
-                                 "reason": "return floor breach"}
-                                for d in dropped],
-                })
-            else:
-                # All swaps dropped
-                print(f"\n  ⚠ All swaps breach the {ret_floor*100:.2f}% return floor "
-                      f"— no substitutions recommended.")
-                sub_advice.append({
-                    "chunk_label":    chunk_label,
-                    "chunk_num":      r["chunk_num"],
-                    "has_outliers":   True,
-                    "return_floor":   round(ret_floor * 100, 2),
-                    "current": {
-                        "ret": round(ca["wtd_ret"] * 100, 3),
-                        "std": round(ca["wtd_std"] * 100, 3),
-                        "dd":  round(ca["wtd_dd"] * 100, 3),
-                    },
-                    "substitutions": [],
-                    "dropped": [{"outlier_name": d["outlier_name"],
-                                 "reason": "return floor breach"}
-                                for d in dropped],
-                })
-        else:
-            sub_advice.append({
-                "chunk_label":    chunk_label,
-                "chunk_num":      r["chunk_num"],
-                "has_outliers":   True,
-                "return_floor":   round(ret_floor * 100, 2),
-                "current": {
-                    "ret": round(ca["wtd_ret"] * 100, 3),
-                    "std": round(ca["wtd_std"] * 100, 3),
-                    "dd":  round(ca["wtd_dd"] * 100, 3),
-                },
-                "substitutions": substitutions,
             })
 
+        advice = {"chunk_label": label, "chunk_num": r["chunk_num"],
+                  "current": before, "substitutions": swaps, "blocked": []}
+        # What is still better but not allowed: the best one for each fund.
+        for old, new, why in blocked:
+            line = {"held": str(df.at[old, "Fund Name"]),
+                    "better": str(df.at[new, "Fund Name"]),
+                    "held_ret": round(df.at[old, "plan_ret"] * 100, 2),
+                    "better_ret": round(df.at[new, "plan_ret"] * 100, 2),
+                    "reason": why}
+            if line["held"] not in {b["held"] for b in advice["blocked"]}:
+                advice["blocked"].append(line)
+        print(f"\n  {label}")
+        if swaps:
+            after = advice["after_swap"] = _portfolio(held)
+            for s in swaps:
+                c = s["candidate"]
+                print(f"    − {s['outlier_name']}\n"
+                      f"    + {c['name']}\n"
+                      f"        weight {s['outlier_wt']:.1f}%   "
+                      f"return {s['outlier_ret']:.2f}% → {c['ret']:.2f}%   "
+                      f"volatility {s['outlier_std']:.2f}% → {c['std']:.2f}%   "
+                      f"worst fall {s['outlier_dd']:.2f}% → {c['dd']:.2f}%")
+            print("    Portfolio: " + "   ".join(
+                f"{name} {before[k]:.2f}% → {after[k]:.2f}%" for name, k in
+                (("return", "ret"), ("volatility", "std"), ("worst fall", "dd"))))
+        else:
+            print("    No swap returns more with the same or lower volatility "
+                  "within the limits.")
+        for b in advice["blocked"]:
+            print(f"    Not made: {b['held']} → {b['better']} "
+                  f"({b['held_ret']:.2f}% → {b['better_ret']:.2f}%), {b['reason']}")
+        sub_advice.append(advice)
     return sub_advice
 
 
@@ -3354,17 +3006,16 @@ C.forEach(function(c,i) {
       det+='<div class="cf"><div class="fn">'+f.name+'</div><div class="fm">Wt: '+f.wt.toFixed(1)+'% \u00b7 Ret: '+f.ret.toFixed(2)+'% \u00b7 Std: <span class="'+(sh?'hi':'')+'">'+f.std.toFixed(2)+'%</span> \u00b7 |DD|: <span class="'+(dh?'hi':'')+'">'+f.dd.toFixed(2)+'%</span></div></div>';
     });
     if(hr!==null) det+='<div class="su"><div class="st">\ud83d\udca1 For a harmonious portfolio, target \u2264 '+hr.toFixed(2)+'% return</div><div class="sd">Excluding concern funds, the safe universe yields ~'+hr.toFixed(2)+'%</div></div>';
+  } else {
+    var ms=0; c.funds.forEach(function(f){ms=Math.max(ms,f.std);});
+    det='<div class="op"><div class="ot">\u2713 Good optimal point found</div><div class="od">All '+c.n_funds+' funds within acceptable risk bounds. Max fund std: '+ms.toFixed(2)+'%</div></div>';
+  }
     // Show substitution advice if available
     var sa=SUB.find(function(s){return s.chunk_num===(i+1);});
     if(sa && sa.substitutions && sa.substitutions.length>0) {
       det+='<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--bd);">';
-      var floorStr = sa.return_floor ? ' (ret floor: '+sa.return_floor.toFixed(2)+'%)' : '';
-      det+='<div style="color:var(--a2);font-size:11px;font-weight:600;margin-bottom:8px;">\ud83d\udd04 Suggested Substitutions'+floorStr+':</div>';
+      det+='<div style="color:var(--a2);font-size:11px;font-weight:600;margin-bottom:8px;">\ud83d\udd04 Suggested Substitutions\u2014 higher return, same or lower volatility:</div>';
       sa.substitutions.forEach(function(s) {
-        if(!s.candidate) {
-          det+='<div style="color:var(--tm);font-size:10px;margin-bottom:4px;">\u2022 '+s.outlier_name+': no qualifying replacement found</div>';
-          return;
-        }
         det+='<div style="background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.15);border-radius:6px;padding:8px 10px;margin-bottom:6px;">';
         det+='<div style="font-size:10px;color:var(--wr);margin-bottom:4px;">\u2796 Remove: '+s.outlier_name+'</div>';
         det+='<div style="font-size:10px;color:var(--tm);margin-bottom:2px;">    wt='+s.outlier_wt.toFixed(1)+'% \u00b7 ret='+s.outlier_ret.toFixed(2)+'% \u00b7 std='+s.outlier_std.toFixed(2)+'% \u00b7 |dd|='+s.outlier_dd.toFixed(2)+'%</div>';
@@ -3372,18 +3023,6 @@ C.forEach(function(c,i) {
         det+='<div style="font-size:10px;color:var(--tm);">    wt='+s.outlier_wt.toFixed(1)+'% \u00b7 ret='+s.candidate.ret.toFixed(2)+'% \u00b7 std='+s.candidate.std.toFixed(2)+'% \u00b7 |dd|='+s.candidate.dd.toFixed(2)+'%</div>';
         det+='</div>';
       });
-      if(sa.dropped && sa.dropped.length>0) {
-        det+='<div style="background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.25);border-radius:6px;padding:6px 10px;margin-bottom:6px;">';
-        det+='<div style="font-size:10px;font-weight:500;color:#b45309;margin-bottom:3px;">\u26a0 Dropped:</div>';
-        sa.dropped.forEach(function(d){det+='<div style="font-size:10px;color:var(--tm);">\u2022 '+d.outlier_name+' <span style="color:#b45309;font-style:italic;">— '+d.reason+'</span></div>';});
-        det+='</div>';
-      }
-      if(sa.rebalances && sa.rebalances.length>0) {
-        det+='<div style="background:rgba(168,85,247,0.08);border:1px solid rgba(168,85,247,0.2);border-radius:6px;padding:6px 10px;margin-bottom:6px;">';
-        det+='<div style="font-size:10px;font-weight:500;color:#a855f7;margin-bottom:3px;">\u21bb Weight Rebalances:</div>';
-        sa.rebalances.forEach(function(rb){det+='<div style="font-size:10px;color:var(--tm);">\u2022 Shift '+rb.shift_pct.toFixed(1)+'% from '+rb.from+' \u2192 '+rb.to+'</div>';});
-        det+='</div>';
-      }
       if(sa.after_swap) {
         var cur=sa.current, aft=sa.after_swap;
         det+='<div style="background:rgba(96,165,250,0.1);border:1px solid rgba(96,165,250,0.2);border-radius:6px;padding:8px 10px;margin-top:6px;">';
@@ -3396,10 +3035,6 @@ C.forEach(function(c,i) {
       }
       det+='</div>';
     }
-  } else {
-    var ms=0; c.funds.forEach(function(f){ms=Math.max(ms,f.std);});
-    det='<div class="op"><div class="ot">\u2713 Good optimal point found</div><div class="od">All '+c.n_funds+' funds within acceptable risk bounds. Max fund std: '+ms.toFixed(2)+'%</div></div>';
-  }
 
   var mets=[['Ret',c.achieved_ret.toFixed(2)+'%'],['Std',c.wtd_std.toFixed(3)+'%'],['|DD|',c.wtd_dd.toFixed(3)+'%'],['Calmar',c.calmar.toFixed(1)]];
   var mhtml='';mets.forEach(function(m){mhtml+='<div><div class="ml">'+m[0]+'</div><div class="mv">'+m[1]+'</div></div>';});
@@ -5290,7 +4925,7 @@ def run_pulp_commonality_walk(
         port_dd_max  = getattr(chunk, "max_dd", 1.0)
 
         # FIX: build list of equity fund indices once per chunk using
-        # _classify_fund_type logic — the CSV stores raw AMFI strings like
+        # tax_category() logic — the CSV stores raw AMFI strings like
         # "Hybrid Scheme - Arbitrage Fund", NOT the bare string "equity".
         # Using .lower() == "equity" would always produce an empty list.
         import re as _re
@@ -5443,7 +5078,7 @@ def run_pulp_commonality_walk(
                             ) <= ma_max, f"AMC_Cap_{amc_id}"
 
                 # C9: min equity floor — FIX: was missing from run_pulp_commonality_walk
-                # Uses _equity_idx built above with proper _classify_fund_type logic.
+                # Uses _equity_idx built above with proper tax_category() logic.
                 if meq > 1e-6 and _equity_idx:
                     prob += pulp.lpSum([w[i] for i in _equity_idx]) >= meq, "Min_Equity"
 

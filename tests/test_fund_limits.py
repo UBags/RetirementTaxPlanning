@@ -52,6 +52,9 @@ def allocate(metrics, tmp_path, *chunks):
                              min_credit=0)
 
 
+LOOSE = dict(max_fund_std=0, max_fund_dd=0)
+
+
 def picked(r):
     assert r["success"], r["error"]
     return set(r["df_input"]["Fund Name"][r["weights"] > 1e-4])
@@ -90,59 +93,123 @@ def test_a_period_with_no_funds_left_says_so(metrics, tmp_path):
     assert not r["success"] and "only 0 funds" in r["error"]
 
 
-def test_a_suggested_swap_keeps_to_the_limits(metrics, tmp_path):
-    r, = allocate(metrics, tmp_path, period(1, 30, 7.0, max_fund_std=0,
-                                            max_fund_dd=0))
-    # Same portfolio, now judged as if the period had the usual limits.
-    r["chunk"].update(max_fund_std=1.0, max_fund_dd=1.0)
-    for a in A._substitution_advisor([r], 100.0):
-        for s in a["substitutions"]:
-            if s["candidate"]:
-                assert "Steady" in s["candidate"]["name"]
+# ── Apply Substitutions ───────────────────────────────────────────────────────
+BASE = [row(f"House{i} Steady", f"Debt Scheme - Kind {i}", .065, .008, .002)
+        for i in range(10)]
 
 
-def shares(r, col, swaps=()):
-    """Weight per fund type or fund house, once the swaps are made."""
-    df = r["df_input"].set_index("Fund Name")
-    w = {n: x for n, x in zip(r["df_input"]["Fund Name"], r["weights"]) if x > 0}
-    for s in swaps:
-        w[s["candidate"]["name"]] = w.pop(s["outlier_name"])
-    return pd.Series(w).groupby(df[col]).sum()
-
-
-@pytest.mark.parametrize("col, limit", [("AMC", "max_per_amc"),
-                                        ("Fund Type", "max_per_type")])
-def test_swaps_leave_house_and_type_limits_kept(tmp_path, col, limit):
-    """The best replacement belongs to a house (or type) that is already full."""
-    kinds = [f"Debt Scheme - Kind {k}" for k in "ABCDEFGHIJKLMN"]
-    full_type = col == "Fund Type"
-    rows = [row(f"House{i} Steady", kinds[i], .065, .008, .002)
-            for i in range(10)]
-    rows += [row("House0 Second", kinds[0] if full_type else kinds[10],
-                 .065, .008, .002),
-             # the tempting ones: same house or same type as the pair above
-             row("House20 Best" if full_type else "House0 Best",
-                 kinds[0] if full_type else kinds[11], .069, .009, .002),
-             row("House20 Next" if full_type else "House0 Next",
-                 kinds[0] if full_type else kinds[12], .068, .009, .002),
-             row("House21 Other", "Debt Scheme - Other One", .067, .009, .002),
-             row("House22 Other", "Debt Scheme - Other Two", .066, .009, .002),
-             row("House30 Shaky", "Debt Scheme - Credit Risk", .07, .022, .02),
-             row("House31 Shaky", "Debt Scheme - Dynamic Bond", .07, .022, .02)]
+def swaps(tmp_path, held, rows, plan=None, limits=()):
+    """{fund out: fund in} for a portfolio of `held`, all in equal parts.
+    `plan` holds returns the calculations see and the optimiser does not."""
+    table = pd.DataFrame(rows)
+    for name, ret in (plan or {}).items():
+        table.loc[table["Fund Name"] == name, "Pctile_CAGR_3Y"] = ret
     path = tmp_path / "m.csv"
-    pd.DataFrame(rows).to_csv(path, index=False)
-    r, = allocate(path, tmp_path, period(1, 30, 6.4, max_per_type=100,
-                                         max_per_amc=100, **LOOSE))
-    held = [f"House{i} Steady" for i in range(10)] + ["House0 Second",
-            "House30 Shaky", "House31 Shaky"]
-    r["weights"] = r["df_input"]["Fund Name"].map(
-        lambda n: 1 / len(held) if n in held else 0.0).to_numpy()
-    r["chunk"].update({"max_per_type": 100, "max_per_amc": 100, limit: 16})
-    assert shares(r, col).max() <= .16
-    swaps = [s for a in A._substitution_advisor([r], 100.0)
-             for s in a["substitutions"] if s["candidate"]]
-    assert {s["outlier_name"] for s in swaps} == {"House30 Shaky", "House31 Shaky"}
-    assert shares(r, col, swaps).max() <= .16
+    table.to_csv(path, index=False)
+    df = A.load_and_filter(path, 60)
+    df["AMC"] = df["Fund Name"].str.split().str[0]
+    chunk = period(1, 30, 6.0, max_per_type=100, max_per_amc=100, max_dd=90,
+                   **LOOSE) | dict(limits)
+    r = {"success": True, "chunk": chunk, "chunk_num": 1, "df_input": df,
+         "weights": df["Fund Name"].isin(held).to_numpy() / len(held)}
+    a, = A._substitution_advisor([r], 100.0)
+    for s in a["substitutions"]:
+        assert s["candidate"]["ret"] > s["outlier_ret"]
+        assert s["candidate"]["std"] <= s["outlier_std"]
+    if a["substitutions"]:
+        assert a["after_swap"]["ret"] > a["current"]["ret"]
+        assert a["after_swap"]["std"] <= a["current"]["std"]
+    return {s["outlier_name"]: s["candidate"]["name"] for s in a["substitutions"]}
+
+
+STEADY = [r["Fund Name"] for r in BASE]
+
+
+def test_a_swap_earns_more_at_no_higher_volatility(tmp_path):
+    kind = "Debt Scheme - New"
+    more = [row("New1 More Return", kind, .069, .0081, .002),      # shakier
+            row("New2 Steadier", kind, .064, .001, .001),          # earns less
+            row("New3 Same", kind, .065, .008, .002),              # no gain
+            row("New4 Calm Now", kind, .069, .007, .002, rolling=3)]
+    assert swaps(tmp_path, STEADY, BASE + more) == {}
+    good = row("New5 Better", kind, .066, .008, .002)
+    best = row("New6 Best", kind, .067, .007, .002)
+    got = swaps(tmp_path, STEADY, BASE + more + [good, best])
+    # Any fund, not only a volatile one; and the best replacement is used.
+    assert len(got) == 2 and set(got.values()) == {"New5 Better", "New6 Best"}
+
+
+def test_a_swap_earns_more_in_the_calculations_too(tmp_path):
+    new = row("New Better", "Debt Scheme - New", .067, .007, .002)
+    old = {n: .065 for n in STEADY}
+    assert swaps(tmp_path, STEADY, BASE + [new], old | {"New Better": .064}) == {}
+    assert swaps(tmp_path, STEADY, BASE + [new], old | {"New Better": .066})
+
+
+def test_a_swap_stays_in_the_same_tax_class(tmp_path):
+    arb = row("Arb Held", "Hybrid Scheme - Arbitrage Fund", .060, .009, .002)
+    new = row("New Debt", "Debt Scheme - New", .064, .007, .002)
+    held = STEADY + ["Arb Held"]
+    assert swaps(tmp_path, held, BASE + [arb, new]) == {}
+    arb2 = row("Arb New", "Hybrid Scheme - Arbitrage Fund", .061, .009, .002)
+    assert swaps(tmp_path, held, BASE + [arb, new, arb2]) == {"Arb Held": "Arb New"}
+
+
+def test_a_swap_keeps_fund_and_portfolio_limits(tmp_path):
+    new = row("New Faller", "Debt Scheme - New", .069, .007, .02)
+    rows = BASE + [new]
+    assert swaps(tmp_path, STEADY, rows)
+    assert swaps(tmp_path, STEADY, rows, limits={"max_fund_dd": 1.9}) == {}
+    assert swaps(tmp_path, STEADY, rows, limits={"max_dd": .3}) == {}
+    assert swaps(tmp_path, STEADY, rows, limits={"max_fund_std": .6}) == {}
+
+
+@pytest.mark.parametrize("by_type", [False, True])
+def test_a_swap_keeps_house_and_type_limits(tmp_path, by_type):
+    """The best replacements belong to a house (or type) that is nearly full."""
+    def new(i, ret):
+        return row(f"House{20 + i if by_type else 0} Best{i}",
+                   f"Debt Scheme - {'Kind 0' if by_type else f'New {i}'}",
+                   ret, .008, .002)
+    other = row("House30 Other", "Debt Scheme - Other", .066, .008, .002)
+    got = swaps(tmp_path, STEADY, BASE + [new(1, .069), new(2, .068), new(3, .067),
+                                          other],
+                limits={"max_per_type" if by_type else "max_per_amc": 20})
+    best = [v for v in got.values() if "Best" in v]
+    assert len(best) == 2                       # 20% is room for two of ten
+    assert "House0 Steady" in got               # which it has to make way for
+    assert "House30 Other" in got.values()
+
+
+@pytest.mark.parametrize("new_std, limit, said, title", [
+    (.007, 100, "Return 6.50% → 6.90%, volatility 0.80% → 0.70%", "Apply"),
+    (.007, 5, "over the 5% fund house limit", "No Substitutions"),
+    (.009, 100, "No fund returns more", "No Substitutions")])
+def test_the_button_shows_the_gain_or_what_stops_it(
+        qtbot, tmp_path, monkeypatch, new_std, limit, said, title):
+    import json
+
+    from swp_planner.gui import main as gui
+    advice = []
+    monkeypatch.setattr(A, "print", lambda *a: None, raising=False)
+    real = A._substitution_advisor
+    monkeypatch.setattr(A, "_substitution_advisor",
+                        lambda *a: advice.extend(real(*a)) or advice)
+    new = row("House0 New", "Debt Scheme - New", .069, new_std, .002)
+    for r in BASE:                       # rolling window = latest, to read easily
+        r.update({f"Max_Std_Dev_{w}": .008 for w in ("3Y", "5Y", "7Y", "10Y")})
+    new.update({f"Max_Std_Dev_{w}": new_std for w in ("3Y", "5Y", "7Y", "10Y")})
+    swaps(tmp_path, STEADY, BASE + [new], limits={"max_per_amc": limit})
+    (tmp_path / "portfolio_viz.html").write_text(
+        "const SUB = " + json.dumps(advice) + ";", encoding="utf-8")
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "question",
+                        lambda *a: shown.append(a[1:3]) or gui.QMessageBox.No)
+    monkeypatch.setattr(gui.QMessageBox, "information",
+                        lambda *a: shown.append(a[1:3]))
+    dialog(qtbot, tmp_path, None)._apply_substitutions()
+    (heading, text), = shown
+    assert heading.startswith(title) and said in text
 
 
 # ── the whole portfolio ──────────────────────────────────────────────────────
@@ -150,9 +217,6 @@ def risk(r):
     std, dd = A._latest_risk(r["df_input"])
     return (100 * float((r["weights"] * std).sum()),
             100 * float((r["weights"] * dd).sum()))
-
-
-LOOSE = dict(max_fund_std=0, max_fund_dd=0)
 
 
 def test_the_portfolio_limits_hold_in_every_period(metrics, tmp_path):
