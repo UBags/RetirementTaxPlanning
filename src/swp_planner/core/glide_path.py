@@ -35,6 +35,7 @@ has a state.
 
 from __future__ import annotations
 
+from math import fsum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -70,7 +71,7 @@ def _weights_from_funds(chunk) -> dict:
     Used as a fallback when the Two-Pass optimizer has not been run yet
     (target_weights is empty).  Returns {} if no funds have allocation > 0.
     """
-    total = sum(f.allocation for f in (chunk.funds or []) if f.allocation > 0)
+    total = fsum(f.allocation for f in (chunk.funds or []) if f.allocation > 0)
     if total < 1e-9:
         return {}
     return {

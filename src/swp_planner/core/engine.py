@@ -51,6 +51,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from math import fsum
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.configuration import config
@@ -192,7 +193,7 @@ class FIFOBucket:
 
     @property
     def total_units(self) -> float:
-        return sum(l.units for l in self.lots)
+        return fsum(l.units for l in self.lots)
 
     def current_value(self, nav: float) -> float:
         return self.total_units * nav
@@ -285,7 +286,7 @@ class FolioSet:
 
     @property
     def total_units(self) -> float:
-        return sum(b.total_units for b in self.folios.values())
+        return fsum(b.total_units for b in self.folios.values())
 
     def current_value(self, nav: float) -> float:
         return self.total_units * nav
@@ -679,7 +680,7 @@ def harvest(buckets: Dict[str, "FolioSet"], navs: Dict[str, float], names,
     left = {n: v for n, v in left.items() if v > 0.01}
     realised = 0.0
     while budget > 1e-5 and left:
-        total, share = sum(left.values()), budget
+        total, share = fsum(left.values()), budget
         for n in list(left):
             room = share * left[n] / total
             sold, used = _sell_ripe(buckets[n], navs[n], month, min_months,
@@ -704,12 +705,12 @@ def buy_towards(values: Dict[str, float], weights: Dict[str, float],
     money has to be spent anyway, so spending it here brings the portfolio
     back to its target with no sale of its own.
     """
-    total = sum(values.values()) + amount
+    total = fsum(values.values()) + amount
     short = {n: max(0.0, w * total - values.get(n, 0.0))
              for n, w in weights.items()}
     # The shortfalls add up to at least `amount`: everything held plus
     # `amount` is `total`, and the weights cover all of it.
-    s = sum(short.values())
+    s = fsum(short.values())
     return {n: amount * v / s for n, v in short.items() if v > 0} if s else {}
 
 
@@ -1136,7 +1137,7 @@ class Engine:
           5. Return-correction mode (original protocol, when only return drifts):
              Same as before — sort overweighted by descending expected return.
         """
-        total = sum(fund_values.values())
+        total = fsum(fund_values.values())
         if total < 1e-6 or withdrawal_amt < 1e-6:
             return {}
 
@@ -1157,13 +1158,13 @@ class Engine:
         weight_drift_triggered = max_weight_dev > self._WEIGHT_DRIFT_THRESHOLD
 
         # ── Check return drift ────────────────────────────────────────────
-        anchor_ret = sum(
+        anchor_ret = fsum(
             target_weights.get(fn, 0.0) * fund_returns.get(fn, 0.07)
             for fn in set(target_weights) | set(fund_values)
         )
         ceiling_ret = anchor_ret + max_drift
 
-        current_ret = sum(
+        current_ret = fsum(
             (v / total) * fund_returns.get(fn, 0.07)
             for fn, v in fund_values.items()
         )
@@ -1231,7 +1232,7 @@ class Engine:
                 leftover = v - result[fn]
                 if leftover > 0.01:
                     remaining_values[fn] = leftover
-            rv_total = sum(remaining_values.values())
+            rv_total = fsum(remaining_values.values())
             if rv_total > 1e-6:
                 for fn, leftover in remaining_values.items():
                     fill = remaining * (leftover / rv_total)
@@ -1280,7 +1281,7 @@ class Engine:
         conservative direction -- it under-states capacity, so the cap binds
         a little early and never lets the HUF overshoot its band.
         """
-        total = sum(b.current_value(navs.get(n, 1.0)) for n, b in buckets.items())
+        total = fsum(b.current_value(navs.get(n, 1.0)) for n, b in buckets.items())
         if total <= 0.01:
             return 0.0
         years_left = max(1, horizon - fy + 1)
@@ -1409,11 +1410,11 @@ class Engine:
         # across over-weight funds pro rata to excess, then ask each folio what
         # cash that buys -- `cash_within_gain_budget`, never
         # `budget / gain_fraction`, which overstates on a multi-lot bucket.
-        total = sum(v for v in values.values() if v > 0)
+        total = fsum(v for v in values.values() if v > 0)
         w_new = normalise(step)
         excess = {n: max(0.0, values[n] - total * w_new.get(n, 0.0))
                   for n in values}
-        e_tot = sum(excess.values())
+        e_tot = fsum(excess.values())
         if e_tot <= 0.0:
             return booked
         affordable = 0.0
@@ -1439,7 +1440,7 @@ class Engine:
         # reason about. `gain_within_cash` prices the proposed sells exactly,
         # so a few proportional corrections remove it.
         for _ in range(10):
-            realised = sum(gain_within_cash(buckets[n], navs.get(n, 1.0), v)
+            realised = fsum(gain_within_cash(buckets[n], navs.get(n, 1.0), v)
                            for n, v in sells.items() if n in buckets)
             if realised <= budget + 1e-9 or realised <= 1e-12:
                 break
@@ -1475,7 +1476,7 @@ class Engine:
                  for n, bk in buckets.items()}
         after = {n: v for n, v in after.items() if v > 0.0}
         outstanding_after = distance_to_target(after, weights)
-        total_after = sum(after.values())
+        total_after = fsum(after.values())
         w_after = normalise(weights)
         remaining_gain = 0.0
         for n, val in after.items():
@@ -1493,7 +1494,7 @@ class Engine:
             target_fy=target_fy,
             outstanding_before=outstanding,
             moved=amount,
-            gain=sum(booked.values()),
+            gain=fsum(booked.values()),
             outstanding_after=outstanding_after,
             remaining_gain=remaining_gain,
         )
@@ -1523,9 +1524,9 @@ class Engine:
         _log.debug("ENGINE RUN START")
         _log.debug(f"  allocation_chunks: {len(state.allocation_chunks)}")
         for i, ac in enumerate(state.allocation_chunks):
-            d = sum(f.allocation for f in ac.funds if f.fund_type == "debt")
-            e = sum(f.allocation for f in ac.funds if f.fund_type == "equity")
-            o = sum(f.allocation for f in ac.funds if f.fund_type == "other")
+            d = fsum(f.allocation for f in ac.funds if f.fund_type == "debt")
+            e = fsum(f.allocation for f in ac.funds if f.fund_type == "equity")
+            o = fsum(f.allocation for f in ac.funds if f.fund_type == "other")
             _log.debug(f"    chunk[{i}] yr{ac.year_from}-{ac.year_to}: "
                         f"D={d:.2f}  E={e:.2f}  O={o:.2f}  "
                         f"({len(ac.funds)} funds)")
@@ -1534,9 +1535,9 @@ class Engine:
                     _log.debug(f"      {f.name[:45]:<45s} type={f.fund_type:<6s} "
                                 f"alloc={f.allocation:.2f}  cagr5={f.cagr_5}")
         _log.debug(f"  flat state.funds: {len(state.funds)} entries")
-        fd = sum(f.allocation for f in state.funds if f.fund_type == "debt")
-        fe = sum(f.allocation for f in state.funds if f.fund_type == "equity")
-        fo = sum(f.allocation for f in state.funds if f.fund_type == "other")
+        fd = fsum(f.allocation for f in state.funds if f.fund_type == "debt")
+        fe = fsum(f.allocation for f in state.funds if f.fund_type == "equity")
+        fo = fsum(f.allocation for f in state.funds if f.fund_type == "other")
         _log.debug(f"    flat totals: D={fd:.2f}  E={fe:.2f}  O={fo:.2f}")
 
         # ── Build union of ALL funds across all allocation chunks ─────────────
@@ -1571,9 +1572,9 @@ class Engine:
         init_debt   = [f for f in init_funds if f.fund_type == "debt"]
         init_equity = [f for f in init_funds if f.fund_type == "equity"]
         init_other  = [f for f in init_funds if f.fund_type == "other"]
-        total_debt   = sum(f.allocation for f in init_debt)
-        total_equity = sum(f.allocation for f in init_equity)
-        total_other  = sum(f.allocation for f in init_other)
+        total_debt   = fsum(f.allocation for f in init_debt)
+        total_equity = fsum(f.allocation for f in init_equity)
+        total_other  = fsum(f.allocation for f in init_other)
 
         _log.debug(f"  init_funds (year-1): {len(init_funds)} funds")
         _log.debug(f"    total_debt={total_debt:.2f}  total_equity={total_equity:.2f}  "
@@ -1781,10 +1782,10 @@ class Engine:
                 rebalanced_set.add(fy)
                 new_funds = state.get_funds_for_year(fy)
                 new_active = [f for f in new_funds if f.allocation > 0]
-                new_total = sum(f.allocation for f in new_active)
+                new_total = fsum(f.allocation for f in new_active)
                 if new_total > 0:
                     # Current total corpus value
-                    curr_total_val = sum(
+                    curr_total_val = fsum(
                         p_fund_buckets[f.name].current_value(p_fund_navs[f.name])
                         for f in new_active if f.name in p_fund_buckets
                     )
@@ -1795,7 +1796,7 @@ class Engine:
                     new_active_names = {f.name for f in new_active}
                     # Funds being removed (in old but not in new)
                     retiring_names = old_active_names - new_active_names
-                    retiring_val = sum(
+                    retiring_val = fsum(
                         p_fund_buckets[n].current_value(p_fund_navs[n])
                         for n in retiring_names if n in p_fund_buckets
                     )
@@ -1865,21 +1866,21 @@ class Engine:
                         # Sync aggregate buckets with per-fund reality.
                         # Use ALL funds (not just new_active) to capture any
                         # retiring funds still holding value.
-                        agg_debt_val = sum(
+                        agg_debt_val = fsum(
                             bk.current_value(p_fund_navs[fn])
                             for fn, bk in p_fund_buckets.items()
                             if fn in p_fund_navs
                             and all_funds_map.get(fn) is not None
                             and all_funds_map[fn].fund_type == "debt"
                         )
-                        agg_eq_val = sum(
+                        agg_eq_val = fsum(
                             bk.current_value(p_fund_navs[fn])
                             for fn, bk in p_fund_buckets.items()
                             if fn in p_fund_navs
                             and all_funds_map.get(fn) is not None
                             and all_funds_map[fn].fund_type == "equity"
                         )
-                        agg_oth_val = sum(
+                        agg_oth_val = fsum(
                             bk.current_value(p_fund_navs[fn])
                             for fn, bk in p_fund_buckets.items()
                             if fn in p_fund_navs
@@ -1923,9 +1924,9 @@ class Engine:
                     fy_debt    = [f for f in fy_funds if f.fund_type == "debt"]
                     fy_equity  = [f for f in fy_funds if f.fund_type == "equity"]
                     fy_other   = [f for f in fy_funds if f.fund_type == "other"]
-                    fy_td      = sum(f.allocation for f in fy_debt)
-                    fy_te      = sum(f.allocation for f in fy_equity)
-                    fy_to      = sum(f.allocation for f in fy_other)
+                    fy_td      = fsum(f.allocation for f in fy_debt)
+                    fy_te      = fsum(f.allocation for f in fy_equity)
+                    fy_to      = fsum(f.allocation for f in fy_other)
                     fy_total   = fy_td + fy_te + fy_to
                     for f in fy_debt:
                         share = (f.allocation / fy_total) if fy_total > 0 else 0
@@ -1986,21 +1987,21 @@ class Engine:
             # months beyond a 0.1% tolerance) and snapped back each April.
             # Syncing monthly bounds the divergence to zero.
             if True:
-                _agg_sync_d = sum(
+                _agg_sync_d = fsum(
                     bk.current_value(p_fund_navs[fn])
                     for fn, bk in p_fund_buckets.items()
                     if fn in p_fund_navs
                     and all_funds_map.get(fn) is not None
                     and all_funds_map[fn].fund_type == "debt"
                 )
-                _agg_sync_e = sum(
+                _agg_sync_e = fsum(
                     bk.current_value(p_fund_navs[fn])
                     for fn, bk in p_fund_buckets.items()
                     if fn in p_fund_navs
                     and all_funds_map.get(fn) is not None
                     and all_funds_map[fn].fund_type == "equity"
                 )
-                _agg_sync_o = sum(
+                _agg_sync_o = fsum(
                     bk.current_value(p_fund_navs[fn])
                     for fn, bk in p_fund_buckets.items()
                     if fn in p_fund_navs
@@ -2072,7 +2073,7 @@ class Engine:
                     else:
                         # Derive from allocation chunk fund allocations
                         fy_funds_alloc = state.get_funds_for_year(fy)
-                        _alloc_total = sum(f.allocation for f in fy_funds_alloc
+                        _alloc_total = fsum(f.allocation for f in fy_funds_alloc
                                            if f.allocation > 0)
                         if _alloc_total > 0:
                             _tw = {f.name: f.allocation / _alloc_total
@@ -2128,9 +2129,9 @@ class Engine:
                 else:
                     # Before month 18: use static allocation ratios
                     fy_funds_alloc = state.get_funds_for_year(fy)
-                    _td = sum(f.allocation for f in fy_funds_alloc if f.fund_type == "debt")
-                    _te = sum(f.allocation for f in fy_funds_alloc if f.fund_type == "equity")
-                    _to = sum(f.allocation for f in fy_funds_alloc if f.fund_type == "other")
+                    _td = fsum(f.allocation for f in fy_funds_alloc if f.fund_type == "debt")
+                    _te = fsum(f.allocation for f in fy_funds_alloc if f.fund_type == "equity")
+                    _to = fsum(f.allocation for f in fy_funds_alloc if f.fund_type == "other")
                     _tt = _td + _te + _to
                     split_d = (_td / _tt) if _tt > 0 else state.get_split(fy)
                     split_e = (_te / _tt) if _tt > 0 else (1 - state.get_split(fy))
@@ -2141,7 +2142,7 @@ class Engine:
                     other_funds  = [f for f in _all_fy_funds if f.fund_type == "other"]
 
                     # Redeem from each debt fund pro-rata
-                    _live_debt_corpus = sum(
+                    _live_debt_corpus = fsum(
                         p_fund_buckets[f.name].current_value(p_fund_navs[f.name])
                         for f in debt_funds)
                     if debt_funds and _live_debt_corpus > 0:
@@ -2165,7 +2166,7 @@ class Engine:
                         p_debt_agg.redeem(debt_target, p_nav_d)
 
                     # Redeem from each equity fund pro-rata
-                    _live_equity_corpus = sum(
+                    _live_equity_corpus = fsum(
                         p_fund_buckets[f.name].current_value(p_fund_navs[f.name])
                         for f in equity_funds)
                     if equity_funds and _live_equity_corpus > 0:
@@ -2189,7 +2190,7 @@ class Engine:
                         p_equity_agg.redeem(eq_target, p_nav_e)
 
                     # Redeem from each 'other' fund pro-rata
-                    _live_other_corpus = sum(
+                    _live_other_corpus = fsum(
                         p_fund_buckets[f.name].current_value(p_fund_navs[f.name])
                         for f in other_funds)
                     if other_funds and _live_other_corpus > 0:
@@ -2297,7 +2298,7 @@ class Engine:
                 h_rebalanced_set.add(fy)
                 new_funds = state.get_funds_for_year(fy)
                 new_active_h = [f for f in new_funds if f.allocation > 0]
-                new_total_h  = sum(f.allocation for f in new_active_h)
+                new_total_h  = fsum(f.allocation for f in new_active_h)
                 if new_total_h > 0:
                     old_chunk_fy_h = fy - 1
                     old_funds_h    = state.get_funds_for_year(old_chunk_fy_h) if old_chunk_fy_h >= 1 else []
@@ -2305,11 +2306,11 @@ class Engine:
                     new_names_h    = {f.name for f in new_active_h}
                     retiring_h     = old_names_h - new_names_h
 
-                    curr_total_h = sum(
+                    curr_total_h = fsum(
                         h_fund_buckets[f.name].current_value(p_fund_navs[f.name])
                         for f in new_active_h if f.name in h_fund_buckets
                     )
-                    curr_total_h += sum(
+                    curr_total_h += fsum(
                         h_fund_buckets[n].current_value(p_fund_navs[n])
                         for n in retiring_h if n in h_fund_buckets
                     )
@@ -2359,19 +2360,19 @@ class Engine:
                         }
 
                         # Sync HUF aggregate buckets after rebalancing
-                        _h_agg_d = sum(
+                        _h_agg_d = fsum(
                             h_fund_buckets[fn].current_value(p_fund_navs[fn])
                             for fn in h_fund_buckets
                             if fn in p_fund_navs and all_funds_map.get(fn) is not None
                             and all_funds_map[fn].fund_type == "debt"
                         )
-                        _h_agg_e = sum(
+                        _h_agg_e = fsum(
                             h_fund_buckets[fn].current_value(p_fund_navs[fn])
                             for fn in h_fund_buckets
                             if fn in p_fund_navs and all_funds_map.get(fn) is not None
                             and all_funds_map[fn].fund_type == "equity"
                         )
-                        _h_agg_o = sum(
+                        _h_agg_o = fsum(
                             h_fund_buckets[fn].current_value(p_fund_navs[fn])
                             for fn in h_fund_buckets
                             if fn in p_fund_navs and all_funds_map.get(fn) is not None
@@ -2398,7 +2399,7 @@ class Engine:
                 # Invest at target weights (same as personal no-drift rule).
                 fy_funds_h   = state.get_funds_for_year(fy)
                 fy_alloc_h   = {f.name: f.allocation for f in fy_funds_h if f.allocation > 0}
-                fy_total_h   = sum(fy_alloc_h.values())
+                fy_total_h   = fsum(fy_alloc_h.values())
                 for fn, alloc_h in fy_alloc_h.items():
                     share_h = alloc_h / fy_total_h if fy_total_h > 0 else 0.0
                     if fn not in h_fund_buckets:
@@ -2426,19 +2427,19 @@ class Engine:
             # Re-deriving monthly bounds divergence to zero. Safe because the
             # inflow reaches h_fund_buckets above, so nothing is discarded.
             if True:
-                _h_sync_d = sum(
+                _h_sync_d = fsum(
                     h_fund_buckets[fn].current_value(p_fund_navs[fn])
                     for fn in h_fund_buckets
                     if fn in p_fund_navs and all_funds_map.get(fn) is not None
                     and all_funds_map[fn].fund_type == "debt"
                 )
-                _h_sync_e = sum(
+                _h_sync_e = fsum(
                     h_fund_buckets[fn].current_value(p_fund_navs[fn])
                     for fn in h_fund_buckets
                     if fn in p_fund_navs and all_funds_map.get(fn) is not None
                     and all_funds_map[fn].fund_type == "equity"
                 )
-                _h_sync_o = sum(
+                _h_sync_o = fsum(
                     h_fund_buckets[fn].current_value(p_fund_navs[fn])
                     for fn in h_fund_buckets
                     if fn in p_fund_navs and all_funds_map.get(fn) is not None
@@ -2484,7 +2485,7 @@ class Engine:
                             _htw = gp.weights_for_year(fy)
                         else:
                             fy_funds_tw   = state.get_funds_for_year(fy)
-                            _alloc_tw_tot = sum(f.allocation for f in fy_funds_tw
+                            _alloc_tw_tot = fsum(f.allocation for f in fy_funds_tw
                                                 if f.allocation > 0)
                             _htw = ({f.name: f.allocation / _alloc_tw_tot
                                      for f in fy_funds_tw if f.allocation > 0}
@@ -2674,7 +2675,7 @@ class Engine:
                 navs.setdefault(n, 1.0)
                 fund_types.setdefault(n, f.fund_type)
         held = {n: b.current_value(navs[n]) for n, b in buckets.items()}
-        total = sum(held.values())
+        total = fsum(held.values())
         excess = {n: v - total * weights.get(n, 0.0) for n, v in held.items()}
         # Funds taxed at a flat rate go down to their target whether or not
         # it is free: waiting for the exemption would leave the plan in equity
@@ -2703,7 +2704,7 @@ class Engine:
                     sells[n]["type"] = kind
         if not sells:
             return
-        cash = sum(d["value"] for d in sells.values())
+        cash = fsum(d["value"] for d in sells.values())
         values = {n: b.current_value(navs[n]) for n, b in buckets.items()}
         buys = buy_towards(values, weights, cash)
         for n, v in buys.items():
@@ -3031,7 +3032,7 @@ def optimize_withdrawal_split(
         """Lower is better: shortfall, then tax, then a larger corpus."""
         last = yearly[-1]
         return (round(sol.total_shortfall, 2) if sol else 0.0,
-                round(sum(y.tax_personal + y.tax_huf for y in yearly), 2),
+                round(fsum(y.tax_personal + y.tax_huf for y in yearly), 2),
                 -(last.corpus_debt_personal + last.corpus_equity_personal
                   + last.corpus_other_personal + last.corpus_debt_huf
                   + last.corpus_equity_huf + last.corpus_other_huf))

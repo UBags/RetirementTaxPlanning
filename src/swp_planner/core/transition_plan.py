@@ -64,6 +64,7 @@ same sequence `free_gain_capacity` and `cash_within_gain_budget` used.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import fsum
 from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 PURSES: Tuple[str, ...] = ("personal", "huf")
@@ -89,7 +90,7 @@ def normalise(alloc: Mapping[str, float]) -> Dict[str, float]:
     the rebalance reads. Non-positive allocations are dropped.
     """
     active = {n: float(a) for n, a in alloc.items() if a > 0}
-    total = sum(active.values())
+    total = fsum(active.values())
     if total <= 0:
         return {}
     return {n: a / total for n, a in active.items()}
@@ -109,7 +110,7 @@ def turnover_fraction(old: Mapping[str, float],
     w_old, w_new = normalise(old), normalise(new)
     if not w_old or not w_new:
         return 0.0
-    return sum(max(0.0, w_old.get(n, 0.0) - w_new.get(n, 0.0))
+    return fsum(max(0.0, w_old.get(n, 0.0) - w_new.get(n, 0.0))
                for n in sorted(set(w_old) | set(w_new)))
 
 
@@ -175,12 +176,12 @@ class TransitionPlan:
 
     def budget(self, purse: str, fy: int) -> float:
         """Gain this purse may realise on transitions in `fy`, all windows."""
-        return sum(w.instalments.get(purse, {}).get(fy, 0.0)
+        return fsum(w.instalments.get(purse, {}).get(fy, 0.0)
                    for w in self.windows)
 
     def residual_total(self, purse: str | None = None) -> float:
         purses = PURSES if purse is None else (purse,)
-        return sum(w.residual.get(p, 0.0) for w in self.windows for p in purses)
+        return fsum(w.residual.get(p, 0.0) for w in self.windows for p in purses)
 
     @property
     def complete(self) -> bool:
@@ -236,7 +237,7 @@ def build_plan(boundaries: Sequence[Boundary],
         for m in range(floor_m, horizon + 1):
             lo, hi = max(lo_cap, b.fy - m), min(hi_cap, b.fy + m)
             enough = all(
-                sum(remaining_cap[p].get(fy, 0.0) for fy in range(lo, hi + 1))
+                fsum(remaining_cap[p].get(fy, 0.0) for fy in range(lo, hi + 1))
                 >= b.need(p) * margin
                 for p in PURSES)
             if enough or (lo == lo_cap and hi == hi_cap):
@@ -491,11 +492,11 @@ def distance_to_target(values: Mapping[str, float],
     complete while the portfolio is still off target. The difference is small
     while instalments outrun growth and matters when they do not.
     """
-    total = sum(v for v in values.values() if v > 0)
+    total = fsum(v for v in values.values() if v > 0)
     if total <= 0:
         return 0.0
     w_new = normalise(new_weights)
-    return sum(max(0.0, values.get(n, 0.0) - total * w_new.get(n, 0.0))
+    return fsum(max(0.0, values.get(n, 0.0) - total * w_new.get(n, 0.0))
                for n in sorted(set(values) | set(w_new)))
 
 
@@ -519,7 +520,7 @@ def rebalance_moves(values: Mapping[str, float],
     Passing an amount at or beyond the remaining distance completes the
     transition exactly; passing more never overshoots.
     """
-    total = sum(v for v in values.values() if v > 0)
+    total = fsum(v for v in values.values() if v > 0)
     if total <= 0 or amount <= 1e-12:
         return {}, {}
 
@@ -538,11 +539,11 @@ def rebalance_moves(values: Mapping[str, float],
         elif gap < -1e-12:
             deficit[n] = -gap
 
-    move = min(amount, sum(excess.values()), sum(deficit.values()))
+    move = min(amount, fsum(excess.values()), fsum(deficit.values()))
     if move <= 1e-12:
         return {}, {}
 
-    e_tot, d_tot = sum(excess.values()), sum(deficit.values())
+    e_tot, d_tot = fsum(excess.values()), fsum(deficit.values())
     sells = {n: move * (v / e_tot) for n, v in excess.items()}
     buys = {n: move * (v / d_tot) for n, v in deficit.items()}
     return sells, buys

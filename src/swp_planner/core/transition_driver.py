@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from math import fsum
 from typing import Dict, Optional
 
 from swp_planner.config.configuration import config
@@ -151,12 +152,12 @@ def _requirement(eng: Engine, boundary: int, purse: str,
     if plan is None:
         # The hard cut books the whole turnover in the boundary year.
         booked = eng.gain_ledger[_LEDGER_KEY[purse]].get(boundary, {})
-        return sum(booked.get(k, 0.0) for k in "deo")
+        return fsum(booked.get(k, 0.0) for k in "deo")
 
     rows = eng.transition_ledger.get(purse, {}).get(boundary, {})
     if not rows:
         return 0.0
-    realised = sum(r["gain"] for r in rows.values())
+    realised = fsum(r["gain"] for r in rows.values())
     # What the window did NOT manage to move still has to be paid for.
     return realised + rows[max(rows)]["remaining_gain"]
 

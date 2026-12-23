@@ -78,6 +78,21 @@ def optional_switches_off():
         config._data.pop(key, None)
 
 
+@pytest.fixture(autouse=True)
+def configuration_restored(optional_switches_off):
+    """Undo whatever a test did to the loaded configuration.
+
+    set_value() reloads the file, which brings the switches above back on for
+    every later test in the same worker.
+    """
+    from swp_planner.config.configuration import config
+    data, before = config._data, dict(config._data)
+    yield
+    data.clear()
+    data.update(before)
+    config._data, config._loaded = data, True
+
+
 @pytest.fixture(scope="session")
 def dsn():
     if not RTP_TEST_DSN:

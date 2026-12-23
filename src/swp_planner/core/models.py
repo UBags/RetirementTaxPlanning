@@ -7,6 +7,7 @@ Data models for SWP Financial Planner
 import dataclasses
 from dataclasses import dataclass, field, fields
 from datetime import date
+from math import fsum
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHT_RANGE
@@ -207,10 +208,10 @@ class AllocationChunk:
                 return wtd_std / total_w
         # Fallback: use fund allocations (mirrors fund_dialog formula exactly)
         active = [f for f in self.funds if f.allocation > 0]
-        total = sum(f.allocation for f in active)
+        total = fsum(f.allocation for f in active)
         if total <= 0 or not active:
             return 0.0097
-        return sum((f.allocation / total) * (f.std_dev / 100.0) for f in active)
+        return fsum((f.allocation / total) * (f.std_dev / 100.0) for f in active)
 
     def category_yield(self, fund_type: str) -> Optional[float]:
         """Weighted-average CAGR for one fund_type ('debt'/'equity'/'other').
@@ -224,10 +225,10 @@ class AllocationChunk:
         return (total / weight / 100) if weight > 0 else None
 
     def debt_ratio(self) -> float:
-        total = sum(f.allocation for f in self.funds)
+        total = fsum(f.allocation for f in self.funds)
         if total == 0:
             return 0.8
-        debt = sum(f.allocation for f in self.funds if f.fund_type == "debt")
+        debt = fsum(f.allocation for f in self.funds if f.fund_type == "debt")
         return debt / total
 
 
@@ -460,7 +461,7 @@ class OtherIncome:
         This is the same shape as the seven copies of the expected-return
         metric collapsed in spec 2.5, and the same reasoning applies.
         """
-        annual = sum(self._grown(a, g, fy) for a, g in self._TAXABLE)
+        annual = fsum(self._grown(a, g, fy) for a, g in self._TAXABLE)
         return annual * (max(0, int(months)) / 12.0)
 
     # NOTE: taxable() is CASH RECEIVED from taxable streams -- the money that
@@ -497,9 +498,9 @@ class OtherIncome:
         from swp_planner.config.configuration import config
         frac = max(0, int(months)) / 12.0
 
-        salary_head = sum(self._grown(a, g, fy) for a, g in self._SALARY_HEAD) * frac
-        property_head = sum(self._grown(a, g, fy) for a, g in self._PROPERTY_HEAD) * frac
-        rest = sum(self._grown(a, g, fy) for a, g in self._TAXABLE
+        salary_head = fsum(self._grown(a, g, fy) for a, g in self._SALARY_HEAD) * frac
+        property_head = fsum(self._grown(a, g, fy) for a, g in self._PROPERTY_HEAD) * frac
+        rest = fsum(self._grown(a, g, fy) for a, g in self._TAXABLE
                    if (a, g) not in self._SALARY_HEAD
                    and (a, g) not in self._PROPERTY_HEAD) * frac
 
@@ -516,7 +517,7 @@ class OtherIncome:
 
         *months* pro-rates the result exactly as in taxable().
         """
-        annual = sum(self._grown(a, g, fy) for a, g in self._NON_TAXABLE)
+        annual = fsum(self._grown(a, g, fy) for a, g in self._NON_TAXABLE)
         return annual * (max(0, int(months)) / 12.0)
 
     def total(self, fy: int = 1, months: int = 12) -> float:
@@ -1042,15 +1043,15 @@ class AppState:
         ac = self.get_allocation_chunk(year)
         if ac is not None:
             active = [f for f in ac.funds if f.allocation > 0]
-            total = sum(f.allocation for f in active)
+            total = fsum(f.allocation for f in active)
             if total > 0:
-                debt = sum(f.allocation for f in active if f.fund_type == "debt")
+                debt = fsum(f.allocation for f in active if f.fund_type == "debt")
                 return debt / total
         # 3. Default from flat fund allocation
-        total = sum(f.allocation for f in self.funds)
+        total = fsum(f.allocation for f in self.funds)
         if total == 0:
             return 0.8
-        debt = sum(f.allocation for f in self.funds if f.fund_type == "debt")
+        debt = fsum(f.allocation for f in self.funds if f.fund_type == "debt")
         return debt / total
 
     def get_split_3way(self, year: int) -> tuple:
@@ -1061,12 +1062,12 @@ class AppState:
             active = [f for f in ac.funds if f.allocation > 0]
         else:
             active = [f for f in self.funds if f.allocation > 0]
-        total = sum(f.allocation for f in active)
+        total = fsum(f.allocation for f in active)
         if total == 0:
             return (0.8, 0.2, 0.0)
-        d = sum(f.allocation for f in active if f.fund_type == "debt") / total
-        e = sum(f.allocation for f in active if f.fund_type == "equity") / total
-        o = sum(f.allocation for f in active if f.fund_type == "other") / total
+        d = fsum(f.allocation for f in active if f.fund_type == "debt") / total
+        e = fsum(f.allocation for f in active if f.fund_type == "equity") / total
+        o = fsum(f.allocation for f in active if f.fund_type == "other") / total
         return (d, e, o)
 
     def _init_funds(self) -> List["FundEntry"]:
@@ -1074,13 +1075,13 @@ class AppState:
         return self.get_funds_for_year(1)
 
     def total_debt_allocation(self) -> float:
-        return sum(f.allocation for f in self._init_funds() if f.fund_type == "debt")
+        return fsum(f.allocation for f in self._init_funds() if f.fund_type == "debt")
 
     def total_equity_allocation(self) -> float:
-        return sum(f.allocation for f in self._init_funds() if f.fund_type == "equity")
+        return fsum(f.allocation for f in self._init_funds() if f.fund_type == "equity")
 
     def total_other_allocation(self) -> float:
-        return sum(f.allocation for f in self._init_funds() if f.fund_type == "other")
+        return fsum(f.allocation for f in self._init_funds() if f.fund_type == "other")
 
     def total_allocation(self) -> float:
         return self.total_debt_allocation() + self.total_equity_allocation() + self.total_other_allocation()
@@ -1284,7 +1285,7 @@ class AppState:
 
         for label, funds in chunks_to_eval:
             active = [f for f in funds if f.allocation > 0]
-            total_alloc = sum(f.allocation for f in active)
+            total_alloc = fsum(f.allocation for f in active)
             if total_alloc == 0:
                 continue
 
@@ -1386,11 +1387,11 @@ class AppState:
         ]
         self.funds = [_copy.deepcopy(f) for f in best_funds]
 
-        d = sum(f.allocation for f in self.allocation_chunks[0].funds
+        d = fsum(f.allocation for f in self.allocation_chunks[0].funds
                 if f.fund_type == 'debt')
-        e = sum(f.allocation for f in self.allocation_chunks[0].funds
+        e = fsum(f.allocation for f in self.allocation_chunks[0].funds
                 if f.fund_type == 'equity')
-        o = sum(f.allocation for f in self.allocation_chunks[0].funds
+        o = fsum(f.allocation for f in self.allocation_chunks[0].funds
                 if f.fund_type == 'other')
         _log.debug(f"  chunk[0] yr1-{self.horizon}: D={d:.2f} E={e:.2f} O={o:.2f}")
 
