@@ -48,7 +48,6 @@ date (--lookback for fewer), and looks at the 12 months after it (--forward for 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import pathlib
 import sys
 
@@ -62,6 +61,11 @@ if str(_ROOT / "src") not in sys.path:
 
 from swp_planner.fund_filters import fund_score as FS  # noqa: E402
 from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
+from swp_planner.ingest.fund_credit import (  # noqa: E402
+    CREDIT_DEBT_SHARE,
+    MIN_CREDIT,
+    fund_credit,
+)
 from swp_planner.ingest.nav_store import NavReader, default_dsn  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
@@ -78,8 +82,6 @@ FORWARD = 12            # months over which a backtest cohort is judged
 STEP = 3                # months between cohorts
 SAME_SCHEME = 0.9995    # correlation of monthly returns, within a fund house
 BLOW_UP = -0.05         # a debt fund's drawdown that is no rate move
-MIN_CREDIT = 65.0
-CREDIT_DEBT_SHARE = 0.15
 MIN_DRAWDOWN = 1e-3
 BOOT = 1000
 
@@ -259,27 +261,7 @@ def schemes(conn):
 
 def credit(conn):
     """code -> fund, category, credit 0-100, debt share, whether it is known."""
-    spec = importlib.util.spec_from_file_location(
-        "fund_rank", _ROOT / "scripts" / "fund_rank.py")
-    rank = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(rank)
-    rows = {}
-    for f in rank.stored_funds(conn):
-        code = f["amfi_scheme_code"]
-        if not code or (code in rows and rows[code]["as_on"] >= f["as_on"]):
-            continue
-        share = f["debt_share"]
-        rows[code] = dict(
-            as_on=f["as_on"], fund=f["amfi_name"] or f["label"],
-            category=canonical_category(f["category"]) or "Unknown",
-            # Unrated paper has no known issuers either. That is not the same
-            # as having none over the cap, so it earns nothing for it.
-            credit=0.7 * FS.credit_quality(f["bands"])
-            + 0.3 * FS.breach_penalty(f["issuer_exposures"])
-            if f["has_credit"] else 0.0,
-            debt=1.0 if share is None else min(1.0, max(0.0, share)),
-            rated=f["has_credit"])
-    return pd.DataFrame.from_dict(rows, orient="index")
+    return pd.DataFrame.from_dict(fund_credit(conn), orient="index")
 
 
 # ── today ───────────────────────────────────────────────────────────────────

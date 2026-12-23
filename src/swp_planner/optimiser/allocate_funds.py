@@ -156,8 +156,53 @@ def _counted_risk(df: pd.DataFrame, risk):
     return risk * df["risk_discount"].values
 
 
+def min_credit_score(value=None) -> float:
+    """`value` if given, else `min_credit_score` in the configuration, else 0,
+    which is off."""
+    if value is None:
+        value = config.get("min_credit_score", 0) or 0
+    value = float(value)
+    if not 0 <= value <= 100:
+        raise ValueError(f"min_credit_score must be 0 to 100, not {value:g}")
+    return value
+
+
+def drop_weak_credit(df: pd.DataFrame, min_credit: float,
+                     dsn: str = None) -> pd.DataFrame:
+    """Leave out funds whose debt scores under `min_credit`, or is unrated.
+
+    Stops rather than carry on without the check: a plan that looks filtered
+    and is not would be worse than none.
+    """
+    import psycopg2
+
+    from swp_planner.ingest.fund_credit import failing, fund_credit
+    from swp_planner.ingest.nav_store import default_dsn
+    try:
+        conn = psycopg2.connect(dsn or default_dsn(), connect_timeout=10)
+        try:
+            credit = fund_credit(conn)
+        finally:
+            conn.close()
+    except psycopg2.Error as exc:
+        raise RuntimeError(
+            f"min_credit_score is {min_credit:g}, but the holdings could not "
+            f"be read from the database: {str(exc).strip()}") from exc
+    if not credit:
+        raise RuntimeError(f"min_credit_score is {min_credit:g}, but the "
+                           "database holds no fund holdings.")
+    codes = df["AMFI Code"] if "AMFI Code" in df.columns else [None] * len(df)
+    out = failing(df["Fund Name"], codes, df["Fund Type"], credit, min_credit)
+    print(f"  Credit filter: left out {len(out)} of {len(df)} funds, for a "
+          f"score under {min_credit:g} or none")
+    for i, why in out:
+        print(f"    {why:<20}{df['Fund Name'].iloc[i]}")
+    return df.drop(df.index[[i for i, _ in out]])
+
+
 def load_and_filter(csv_path: str, min_history_months: int,
-                    category_quality: bool = False) -> pd.DataFrame:
+                    category_quality: bool = False,
+                    min_credit: float = 0.0) -> pd.DataFrame:
     """
     Load Fund_Metrics_Output.csv and return eligible funds with working columns:
       adj_ret  – Worst_Exp_Ret_% as decimal (e.g. 0.0685)
@@ -174,6 +219,8 @@ def load_and_filter(csv_path: str, min_history_months: int,
     its category (fund_score.sharpe_percentiles) instead of Combined_Ratio, and
     risk_discount lowers the risk of better funds by up to
     QUALITY_RISK_DISCOUNT in every objective that minimises risk.
+
+    min_credit: see drop_weak_credit; 0 is off.
     """
     df = pd.read_csv(csv_path)
     print(f"  Input CSV: {Path(csv_path).resolve()}")
@@ -186,6 +233,8 @@ def load_and_filter(csv_path: str, min_history_months: int,
 
     # History filter
     df = df[df["History_Months"] >= min_history_months].copy()
+    if min_credit > 0:
+        df = drop_weak_credit(df, min_credit)
 
     # Working columns: expected return = min of 10Y/5Y/3Y CAGRs (excludes 1Y as too short-term)
     _ret_cols = [c for c in ["10Y_CAGR", "5Y_CAGR", "3Y_CAGR"] if c in df.columns]
@@ -1776,6 +1825,7 @@ def allocate_chunks(
     pulp_max_portfolios: int = 0,        # candidates per chunk; 0 = auto from N
     pulp_max_std:      float = 2.5,      # stop ceiling for PuLP walk (%)
     category_quality:  bool  = None,     # None = as the configuration says
+    min_credit:        float = None,     # None = as the configuration says
 ) -> list:
     """
     Multi-chunk portfolio allocation using the generate-and-select approach:
@@ -1845,7 +1895,8 @@ def allocate_chunks(
     # ── Load universe (use strictest history requirement) ─────────────────
     min_hist_months = max(int(c["min_history"]) * 12 for c in chunks)
     df = load_and_filter(input_csv, min_hist_months,
-                         use_category_quality(category_quality))
+                         use_category_quality(category_quality),
+                         min_credit_score(min_credit))
 
     if len(df) == 0:
         msg = "No eligible funds after history filter."
@@ -5900,6 +5951,10 @@ def main():
                         help="Prefer debt and hybrid funds with a high Sharpe "
                              "for their category (default: category_quality in "
                              "the configuration, else off)")
+    parser.add_argument("--min-credit", type=float, default=None,
+                        help="Leave out funds whose debt scores under this, "
+                             "0-100; 0 is off (default: min_credit_score in "
+                             "the configuration, else off)")
     parser.add_argument("--risk-ref",           default="portfolio",
                         choices=["portfolio", "pct75"],
                         help="Risk reference method for frontier walk: "
@@ -5959,6 +6014,7 @@ def main():
             pulp_max_portfolios = args.pulp_max_portfolios,
             pulp_max_std      = args.pulp_max_std,
             category_quality  = args.category_quality,
+            min_credit        = args.min_credit,
         )
 
         n_ok   = sum(1 for r in results if r.get("success"))
@@ -5998,7 +6054,8 @@ def main():
     print(f"  Output file : {args.output}")
     print(f"  History filter: >= {params['min_history']} years ({min_hist_months} months)")
     df = load_and_filter(args.input, min_hist_months,
-                         use_category_quality(args.category_quality))
+                         use_category_quality(args.category_quality),
+                         min_credit_score(args.min_credit))
 
     if len(df) == 0:
         print("  ERROR: No eligible funds. Try reducing --min-history.")

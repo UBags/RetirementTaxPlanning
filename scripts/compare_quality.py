@@ -39,7 +39,7 @@ def newest_params(root=_ROOT):
     return max(found, key=lambda p: p.stat().st_mtime, default=None)
 
 
-def run(params, metrics, out, on):
+def run(params, metrics, out, on, min_credit=None):
     """allocate_chunks as the app calls it; its long printout goes to a log."""
     out.mkdir(parents=True, exist_ok=True)
     pulp = params.get("pulp_commonality", True)
@@ -49,7 +49,8 @@ def run(params, metrics, out, on):
             input_csv=str(metrics), chunks=params["chunks"],
             total_money=params.get("total_money", 100.0), output_dir=str(out),
             mode=params.get("mode", "coarse"), pulp_commonality=pulp,
-            frontier_walk=not pulp, category_quality=on)
+            frontier_walk=not pulp, category_quality=on,
+            min_credit=min_credit)
 
 
 def summary(result, quality):
@@ -103,6 +104,8 @@ def main(argv=None):
     ap.add_argument("--metrics", type=pathlib.Path)
     ap.add_argument("--out", type=pathlib.Path,
                     default=_ROOT / "outputs" / "quality_comparison")
+    ap.add_argument("--min-credit", type=float,
+                    help="credit filter for both runs (default: as configured)")
     a = ap.parse_args(argv)
     path = a.params or newest_params()
     if path is None or not path.exists():
@@ -122,6 +125,8 @@ def main(argv=None):
     pulp = params.get("pulp_commonality", True)
     print(f"method   {'PuLP' if pulp else 'frontier walk'}, "
           f"{params.get('mode', 'coarse')}")
+    floor = A.min_credit_score(a.min_credit)
+    print(f"credit   {f'{floor:g} or better' if floor else 'not filtered'}")
 
     m = pd.read_csv(metrics)
     m.columns = [c.strip() for c in m.columns]
@@ -129,7 +134,7 @@ def main(argv=None):
     results = []
     for label, on in (("off", False), ("on", True)):
         print(f"running with category quality {label} ...", flush=True)
-        results.append(run(params, metrics, a.out / label, on))
+        results.append(run(params, metrics, a.out / label, on, a.min_credit))
     print("\nreturn, std and drawdown are the plan's own cautious figures "
           "(lowest average\nreturn, worst volatility and drawdown). quality: "
           "Sharpe percentile within\ncategory, over the debt and hybrid part.")

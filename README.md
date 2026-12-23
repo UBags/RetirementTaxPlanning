@@ -395,6 +395,15 @@ This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 6
 
 The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Data → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
 
+Two optional lines in `config/RetirementTaxPlanning.configuration` change which funds it picks. Both are off if absent:
+
+```
+# prefer debt and hybrid funds with a high Sharpe for their category
+category_quality = true
+# leave out funds whose debt scores lower, or is unrated (needs the database)
+min_credit_score = 65
+```
+
 Optionally add AUM data:
 ```bash
 python -m swp_planner.funddata.fetch_amfi_aum

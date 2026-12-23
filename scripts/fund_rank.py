@@ -48,6 +48,7 @@ from swp_planner.fund_filters import fund_score as FS  # noqa: E402
 from swp_planner.fund_filters.maturity import has_matured, maturity  # noqa: E402
 from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.ingest import fund_store as F  # noqa: E402
+from swp_planner.ingest.fund_credit import stored_funds  # noqa: E402
 from swp_planner.lookup.api import normalise as _normalise  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
@@ -73,63 +74,6 @@ def read_metrics(path):
             if n:
                 by_name.setdefault(n, m)
     return rows, by_code, by_name
-
-
-def stored_funds(conn, as_on=None):
-    """One row per fund: category, bands and issuer exposures for a month.
-
-    The month is the LATEST that fund has, not a single date across the
-    universe -- funds report at different times and forcing one date would
-    silently drop the ones that had not published yet.
-    """
-    with conn.cursor() as cur:
-        cur.execute("""
-            SELECT f.fund_id, f.label, f.amfi_name, f.category, f.scheme_type,
-                   f.amc, f.amfi_scheme_code, s.as_on
-              FROM india.fund f
-              JOIN LATERAL (SELECT MAX(as_on) AS as_on
-                              FROM india.fund_holding h
-                             WHERE h.fund_id = f.fund_id) s ON TRUE
-             WHERE s.as_on IS NOT NULL
-        """)
-        cols = [d[0] for d in cur.description]
-        funds = [dict(zip(cols, r)) for r in cur.fetchall()]
-
-        cur.execute("""
-            SELECT fund_id, as_on, rating_band, percent
-              FROM india.fund_rating_allocation WHERE source = 'derived'
-        """)
-        bands = {}
-        for fid, on, band, pct in cur.fetchall():
-            bands.setdefault((fid, on), {})[band] = float(pct)
-
-        cur.execute("""
-            SELECT fund_id, as_on, debt_percent
-              FROM india.fund_asset_allocation
-        """)
-        debt = {(fid, on): float(pct or 0.0) / 100.0
-                for fid, on, pct in cur.fetchall()}
-
-        cur.execute("""
-            SELECT fund_id, as_on, percent, cap_exempt
-              FROM india.fund_issuer_exposure
-        """)
-        exposures = {}
-        for fid, on, pct, exempt in cur.fetchall():
-            exposures.setdefault((fid, on), []).append(
-                dict(percent=float(pct), cap_exempt=exempt))
-
-    for f in funds:
-        key = (f["fund_id"], f["as_on"])
-        f["bands"] = bands.get(key, {})
-        f["issuer_exposures"] = exposures.get(key, [])
-        # HOW MUCH OF THE FUND IS DEBT AT ALL. An equity fund has no bands
-        # because it has no bonds, and penalising it for that is wrong in any
-        # category holding both. None means unmeasured, which is treated as
-        # fully exposed rather than as a free pass.
-        f["debt_share"] = debt.get(key)
-        f["has_credit"] = bool(f["bands"])
-    return funds
 
 
 def join(funds, by_code, by_name):
