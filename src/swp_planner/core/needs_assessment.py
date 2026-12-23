@@ -20,8 +20,8 @@ Integration with main.py
 ------------------------
 1.  Add to the imports at the top of main.py:
         from needs_assessment_dialog import NeedsAssessmentDialog
-2.  Add one menu action inside the Configuration menu (shared section):
-        self._act(cm, "Financial Needs Assessment (US)...",
+2.  Add one menu action inside the My Plan menu:
+        self._act(m, "Financial Needs Assessment (US)...",
                   self._open_needs_assessment)
 3.  Add the handler method to MainWindow:
         def _open_needs_assessment(self):

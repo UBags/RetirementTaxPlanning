@@ -1,0 +1,81 @@
+# Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
+# See LICENSE in the project root for license information.
+"""Every action stays reachable, once, and the messages name real menu items."""
+import re
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("PySide6", reason="Qt not available")
+
+from swp_planner.gui import main as gui  # noqa: E402
+
+# Every handler the 0.10.0 menus could reach.
+HANDLERS = """
+_new_project _open_project _save_project _save_all_csvs close
+_fetch_scheme_names _fetch_fund_metrics _run_capital_allocation
+_run_sticky_optimization _show_glide_path_charts _show_optimization_report
+_import_fund_metrics _evaluate_best_chunk _open_plan_period _open_tax_rules
+_open_requirements _open_fd_rate_chunks _open_income _open_windfalls
+_open_huf_withdrawals _open_funds _open_return_rate _open_split
+_open_glide_path_params _open_rebal_constraints _run_sensitivity
+_run_monte_carlo _run_calculations
+""".split()
+
+
+def items(w):
+    """{menu name without number: [item labels]}"""
+    def clean(s):
+        s = s.replace("&&", "\0").replace("&", "").replace("\0", "&")
+        return re.sub(r"^\d\. ", "", s).removesuffix("...")
+    return {clean(m.text()): [clean(a.text()) for a in m.menu().actions()
+                              if not a.isSeparator()]
+            for m in w.menuBar().actions()}
+
+
+@pytest.fixture
+def window(qtbot, tmp_path, monkeypatch):
+    called = []
+    for name in HANDLERS:
+        monkeypatch.setattr(gui.MainWindow, name,
+                            lambda self, *a, n=name: called.append(n))
+    w = gui.MainWindow(output_dir=tmp_path, user_name="t")
+    qtbot.addWidget(w)
+    w.called = called
+    yield w
+    monkeypatch.undo()
+
+
+def test_every_action_is_reachable_exactly_once(window):
+    for m in window.menuBar().actions():
+        for a in m.menu().actions():
+            if not a.isSeparator():
+                before = len(window.called)
+                a.trigger()
+                assert len(window.called) == before + 1, a.text()
+    assert sorted(window.called) == sorted(HANDLERS)
+
+
+def test_run_calculations_waits_for_the_one_in_progress(window):
+    act = next(a for m in window.menuBar().actions()
+               for a in m.menu().actions() if a.text() == "Run Calculations")
+    window.btn_run.setEnabled(False)
+    act.trigger()
+    assert window.called == []
+
+
+def test_messages_name_menu_items_that_exist(window):
+    menus = items(window)
+    src = Path(gui.__file__).parent
+    seen = 0
+    for f in src.glob("*.py"):
+        text = f.read_text(encoding="utf-8").replace("\\u2192", "→")
+        assert not re.search(r"\b(Configuration|Analysis) (→|>|menu)", text), f
+        for menu, rest in re.findall(
+                r"(File|My Plan|Fund Data|Data|Allocation|Results|Advanced)"
+                r" → ([^\n]*)", text):
+            assert menu in menus, f"{f.name}: {menu} → {rest}"
+            assert any(rest.startswith(i) for i in menus[menu]), \
+                f"{f.name}: {menu} → {rest}"
+            seen += 1
+    assert seen >= 10

@@ -1281,10 +1281,10 @@ class MainWindow(QMainWindow):
                 "py_l":    "Run calculations to see annual personal summary.",
                 "hm_l":    "Run calculations to see monthly HUF detail.",
                 "ann_l":   "Run calculations to see combined annual summary.",
-                "sens_l":  "Use Analysis menu to run sensitivity analysis.",
-                "mc_l":    "Use Analysis > Run Monte Carlo Simulation...",
-                "drift_l": "Run Data → Optimize Sticky Portfolio first, then Run Calculations.",
-                "rebal_l": "Run Data → Optimize Sticky Portfolio first, then Run Calculations.",
+                "sens_l":  "Use Results → Sensitivity Analysis...",
+                "mc_l":    "Use Results → Monte Carlo Simulation...",
+                "drift_l": "Run Advanced → Optimize Sticky Portfolio first, then Run Calculations.",
+                "rebal_l": "Run Advanced → Optimize Sticky Portfolio first, then Run Calculations.",
             }
             for key, msg in placeholders.items():
                 ph = QLabel(msg)
@@ -1315,53 +1315,60 @@ class MainWindow(QMainWindow):
         self.setStatusBar(QStatusBar())
 
     def _setup_menus(self):
+        """The numbered menus are the steps of a plan, in order."""
         mb = self.menuBar()
 
-        fm = mb.addMenu("File")
-        self._act(fm, "New",                  self._new_project)
-        self._act(fm, "Open...",              self._open_project)
-        self._act(fm, "Save...",              self._save_project)
-        fm.addSeparator()
-        self._act(fm, "Save All CSVs...",     self._save_all_csvs)
-        fm.addSeparator()
-        self._act(fm, "Quit",                 self.close)
+        m = mb.addMenu("&File")
+        self._act(m, "New",                  self._new_project)
+        self._act(m, "Open...",              self._open_project)
+        self._act(m, "Save...",              self._save_project)
+        m.addSeparator()
+        self._act(m, "Save All CSVs...",     self._save_all_csvs)
+        m.addSeparator()
+        self._act(m, "Quit",                 self.close)
 
-        # ── NEW: Data menu ────────────────────────────────────────────────────
-        dm = mb.addMenu("Data")
-        self._act(dm, "Fetch Scheme and Fund Names...", self._fetch_scheme_names)
-        self._act(dm, "Fetch Fund Metrics...",  self._fetch_fund_metrics)
-        self._act(dm, "Allocate Capital...",    self._run_capital_allocation)
-        dm.addSeparator()
-        self._act(dm, "Optimize Sticky Portfolio...", self._run_sticky_optimization)
-        self._act(dm, "Show Glide Path Charts...",    self._show_glide_path_charts)
-        self._act(dm, "Show Optimization Report...", self._show_optimization_report)
-        dm.addSeparator()
-        self._act(dm, "Import Fund Metrics from CSV...", self._import_fund_metrics)
-        self._act(dm, "Evaluate & Apply Best Chunk...", self._evaluate_best_chunk)
+        m = mb.addMenu("&1. My Plan")
+        m.addSection("Shared by all four options")
+        self._act(m, "Plan Period (start && length)...", self._open_plan_period)
+        self._act(m, "Annual Withdrawals...",  self._open_requirements)
+        self._act(m, "Other Income...",        self._open_income)
+        self._act(m, "Windfalls...",           self._open_windfalls)
+        self._act(m, "HUF Withdrawals...",     self._open_huf_withdrawals)
+        m.addSeparator()
+        self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
+        self._act(m, "FD Rates (tax comparison)...", self._open_fd_rate_chunks)
 
-        cm = mb.addMenu("Configuration")
-        # ── Shared (applies to ALL scenarios) ──
-        cm.addSection("── Shared (all scenarios) ──")
-        self._act(cm, "Plan Period (start & length)...", self._open_plan_period)
-        cm.addSeparator()
-        self._act(cm, "Tax Rules (Individual & HUF)...", self._open_tax_rules)
-        self._act(cm, "Annual Withdrawal Requirements...", self._open_requirements)
-        self._act(cm, "FD Interest Rate Chunks...",        self._open_fd_rate_chunks)
-        self._act(cm, "Other Income Sources...",          self._open_income)
-        self._act(cm, "Windfall Gains...",                self._open_windfalls)
-        self._act(cm, "HUF Withdrawal Schedule...",       self._open_huf_withdrawals)
-        cm.addSeparator()
-        # ── Per-Scenario (active option tab only) ──
-        cm.addSection("── Active Scenario Only ──")
-        self._act(cm, "View Fund Selection && Allocation...",  self._open_funds)
-        self._act(cm, "Portfolio Return Rate Chunks...",  self._open_return_rate)
-        self._act(cm, "Debt:Equity Withdrawal Split...",  self._open_split)
-        self._act(cm, "Glide-Path Parameters...",             self._open_glide_path_params)
-        self._act(cm, "Rebalancing Constraints Audit...",     self._open_rebal_constraints)
+        m = mb.addMenu("&2. Fund Data")
+        self._act(m, "Fetch Scheme Names...",  self._fetch_scheme_names)
+        self._act(m, "Fetch Fund Metrics...",  self._fetch_fund_metrics)
+        m.addSeparator()
+        self._act(m, "Import Metrics from CSV...", self._import_fund_metrics)
 
-        am = mb.addMenu("Analysis")
-        self._act(am, "Run Sensitivity Analysis...", self._run_sensitivity)
-        self._act(am, "Run Monte Carlo Simulation...", self._run_monte_carlo)
+        m = mb.addMenu("&3. Allocation")
+        m.addSection("For the option on screen")
+        self._act(m, "Allocate Capital...",    self._run_capital_allocation)
+        self._act(m, "View Fund Selection...", self._open_funds)
+
+        m = mb.addMenu("&4. Results")
+        m.addSection("For the option on screen")
+        # click() does nothing while the button is disabled, so a second run
+        # cannot start on top of one in progress.
+        self._act(m, "Run Calculations", lambda: self.btn_run.click())
+        m.addSeparator()
+        self._act(m, "Monte Carlo Simulation...", self._run_monte_carlo)
+        self._act(m, "Sensitivity Analysis...",   self._run_sensitivity)
+
+        m = mb.addMenu("&Advanced")
+        m.addSection("For the option on screen")
+        self._act(m, "Optimize Sticky Portfolio...", self._run_sticky_optimization)
+        self._act(m, "Glide-Path Parameters...",     self._open_glide_path_params)
+        self._act(m, "Glide Path Charts...",         self._show_glide_path_charts)
+        self._act(m, "Optimization Report...",       self._show_optimization_report)
+        self._act(m, "Rebalancing Audit...",         self._open_rebal_constraints)
+        m.addSeparator()
+        self._act(m, "Evaluate && Apply Best Chunk...", self._evaluate_best_chunk)
+        self._act(m, "Return Rate Chunks...",        self._open_return_rate)
+        self._act(m, "Debt:Equity Split...",         self._open_split)
 
     def _act(self, menu, label, slot):
         a = QAction(label, self)
@@ -1841,7 +1848,7 @@ class MainWindow(QMainWindow):
         else:
             msg = QLabel(
                 "No glide path available.\n\n"
-                "Run Data → Optimize Sticky Portfolio to generate a glide path\n"
+                "Run Advanced → Optimize Sticky Portfolio to generate a glide path\n"
                 "in Mode B, then click Run Calculations."
             )
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1878,7 +1885,7 @@ class MainWindow(QMainWindow):
             msg2 = QLabel(
                 "No rebalancing activity detected.\n\n"
                 "Rebalancing costs appear here after running\n"
-                "Optimize Sticky Portfolio (Mode B) → Run Calculations."
+                "Advanced → Optimize Sticky Portfolio (Mode B), then Run Calculations."
             )
             msg2.setAlignment(Qt.AlignmentFlag.AlignCenter)
             msg2.setStyleSheet("color:#888;font-size:13px;")
@@ -1992,7 +1999,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "No Optimization",
                 "No glide path available.\n\n"
-                "Run Data \u2192 Optimize Sticky Portfolio first.")
+                "Run Advanced \u2192 Optimize Sticky Portfolio first.")
             return
         yearly = getattr(self, "_last_yearly", None)
         show_optimization_report(self.state, yearly_rows=yearly, parent=self)
@@ -2513,7 +2520,7 @@ class MainWindow(QMainWindow):
                                  traceback.format_exc())
             self.statusBar().showMessage("Monte Carlo display error.")
 
-    # ── Data menu actions ──────────────────────────────────────────────────────
+    # ── Fund data and allocation actions ──────────────────────────────────────────────────────
 
     def _fetch_scheme_names(self):
         """Open dialog to run get_amfi_fund_schemes_names.py."""
@@ -2558,7 +2565,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "Fund Metrics Required",
                 f"Fund_Metrics_Output.csv not found in:\n{self.output_dir}\n\n"
-                "Please run Data → Fetch Fund Metrics first."
+                "Please run Fund Data → Fetch Fund Metrics first."
             )
             return
         dlg = AllocateCapitalDialog(
@@ -2570,8 +2577,8 @@ class MainWindow(QMainWindow):
             active_scenario_idx=self._active_scenario_idx,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            # Reload fund list from the allocation result so Configuration →
-            # Fund Selection & Allocation reflects the new weights.
+            # Reload fund list from the allocation result so Allocation →
+            # View Fund Selection reflects the new weights.
             self._update_status()
             self.statusBar().showMessage(
                 "Capital allocation complete. Funds updated in state."
@@ -2610,8 +2617,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "No Glide Path",
                 "No glide path is available.\n\n"
-                "Run Data → Optimize Sticky Portfolio (Mode B) to compute one,\n"
-                "then run Data → Show Glide Path Charts."
+                "Run Advanced → Optimize Sticky Portfolio (Mode B) to compute one,\n"
+                "then run Advanced → Glide Path Charts."
             )
             return
 
@@ -2654,7 +2661,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "No Allocation Chunks",
                 "No allocation chunks found in state.\n\n"
-                "Run Data → Allocate Capital first to build per-chunk allocations."
+                "Run Allocation → Allocate Capital first to build per-chunk allocations."
             )
             return
 
@@ -3192,7 +3199,7 @@ class MainWindow(QMainWindow):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# DATA MENU DIALOG 1: Fetch Fund Metrics
+# DIALOG 1: Fetch Fund Metrics
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class _MCWorkerSignals(QObject):
@@ -3293,7 +3300,7 @@ class _SubprocessWorker(QThread):
 
 class FetchSchemeNamesDialog(QDialog):
     """
-    Dialog for  Data → Fetch Scheme and Fund Names.
+    Dialog for  Fund Data → Fetch Scheme Names.
 
     Two modes, selected by the Min AUM spinbox:
 
@@ -3321,7 +3328,7 @@ class FetchSchemeNamesDialog(QDialog):
         self._worker    = None
         self._out_path  = output_dir / self._SUBDIR / "mutual_funds.csv"
 
-        self.setWindowTitle("Data → Fetch Scheme and Fund Names")
+        self.setWindowTitle("Fetch Scheme and Fund Names")
         self.resize(760, 580)
 
         layout = QVBoxLayout(self)
@@ -3562,7 +3569,7 @@ class FetchSchemeNamesDialog(QDialog):
 
 class FetchFundMetricsDialog(QDialog):
     """
-    Dialog for  Data → Fetch Fund Metrics.
+    Dialog for  Fund Data → Fetch Fund Metrics.
 
     1. User picks an input CSV (must contain at least Fund Type and Fund Name columns).
     2. Output is written to  <output_dir>/Fund_Metrics_Output.csv.
@@ -3573,7 +3580,7 @@ class FetchFundMetricsDialog(QDialog):
     def __init__(self, output_dir: Path, parent=None):
         super().__init__(parent)
         self.output_dir = output_dir
-        self.setWindowTitle("Data → Fetch Fund Metrics")
+        self.setWindowTitle("Fetch Fund Metrics")
         self.resize(700, 560)
 
         layout = QVBoxLayout(self)
@@ -3743,12 +3750,12 @@ class FetchFundMetricsDialog(QDialog):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# DATA MENU DIALOG 2: Allocate Capital
+# DIALOG 2: Allocate Capital
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class AllocateCapitalDialog(QDialog):
     """
-    Dialog for  Data → Allocate Capital  (multi-chunk version).
+    Dialog for  Allocation → Allocate Capital  (multi-chunk version).
 
     Two modes:
       - "Coarse" (default): user specifies min_return, max/fund, min/fund, max/type.
@@ -3824,7 +3831,7 @@ class AllocateCapitalDialog(QDialog):
         self.state        = state
         self._all_scenarios = all_scenarios or []
         self._active_idx    = active_scenario_idx
-        self.setWindowTitle(f"Data → Allocate Capital (Option {active_scenario_idx+1})")
+        self.setWindowTitle(f"Allocate Capital (Option {active_scenario_idx+1})")
         self.resize(1100, 740)
 
         layout = QVBoxLayout(self)

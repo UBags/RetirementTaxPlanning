@@ -172,7 +172,7 @@ The engine computes tax annually in April (India FY end). Tax is calculated sepa
 
 <img src="docs/images/05_tax_rules.png" width="720" alt="Tax Rules dialog: time chunks with 87A limits on the left, slab table for the selected chunk on the right">
 
-*Configuration → Tax Rules (Individual & HUF): slab tables are defined per block of years (here years 1–5), separately for Personal and HUF debt and equity.*
+*My Plan → Tax Rules (Individual & HUF): slab tables are defined per block of years (here years 1–5), separately for Personal and HUF debt and equity.*
 
 <img src="docs/diagrams/07-tax-logic.png" alt="Tax computation per entity: slab tax, equity LTCG with exemption, rebalancing tax and tax saved">
 
@@ -392,7 +392,7 @@ python -m swp_planner.funddata.get_funds_data
 
 This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 60 metrics, and writes `data/funds/Fund_Metrics_Output.csv` (input: `data/funds/Fund Details.csv`). This can take **20–60 minutes** depending on network speed.
 
-The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Data → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
+The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Allocation → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
 
 Two optional lines in `config/RetirementTaxPlanning.configuration` change which funds it picks. Both are off if absent; the file as supplied sets `min_credit_score` and, below, `yearly_harvest`:
 
@@ -544,20 +544,25 @@ Key metrics computed per fund per time window (3Y, 5Y, 7Y, 10Y):
 
 The main window (`main.py → MainWindow`) has **4 scenario tabs** — each scenario is an independent `AppState`. Shared fields (tax rules, requirements, income) are synchronised across scenarios.
 
+The numbered menus follow the order in which a plan is built. **Advanced** is not needed for a normal plan. The menus as they were before this layout are at the tag `v0.10.0`.
+
 | Dialog / Section | Access | Purpose |
 |---|---|---|
-| **Edit Funds** | Toolbar button | Add/remove funds, set allocations, import from CSV |
-| **Tax Rules** | Toolbar button | Edit slab tables for debt/equity, Personal + HUF |
-| **Annual Requirements** | Toolbar button | Set SWP withdrawal targets per FY |
-| **Other Income** | Toolbar button | Salary, pension, rental, interest income |
-| **Windfalls** | Toolbar button | One-off large inflows in specific years |
-| **HUF Withdrawals** | Toolbar button | HUF scheduled withdrawal chunks |
-| **Return Assumptions** | Toolbar button | Per-period annual return overrides |
-| **Optimise Portfolio** | Toolbar button | Launch MILP+SLSQP optimiser; opens Optimisation Report |
-| **Calculate** | Toolbar button | Run engine; populates tables |
-| **Monte Carlo** | Toolbar button | Sequence-of-returns stress test; opens fan charts |
-| **Sensitivity** | Toolbar button | Multi-scenario return comparison; opens comparison chart |
-| **Optimisation Report** | Auto-opens post-optimise | Glide path, fund selection, tax attribution, robustness ranking |
+| **Plan Period** | 1. My Plan | Start month and length of the plan |
+| **Annual Withdrawals** | 1. My Plan | Set SWP withdrawal targets per FY |
+| **Other Income** | 1. My Plan | Salary, pension, rental, interest income |
+| **Windfalls** | 1. My Plan | One-off large inflows in specific years |
+| **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
+| **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
+| **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
+| **Fetch / Import** | 2. Fund Data | Download scheme names and fund metrics, or import metrics from CSV |
+| **Allocate Capital** | 3. Allocation | Choose funds and weights for each period |
+| **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
+| **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |
+| **Monte Carlo Simulation** | 4. Results | Sequence-of-returns stress test; opens fan charts |
+| **Sensitivity Analysis** | 4. Results | Multi-scenario return comparison; opens comparison chart |
+| **Sticky portfolio tools** | Advanced | Optimiser, glide-path parameters and charts, optimisation report, rebalancing audit |
+| **Overrides** | Advanced | Best chunk, return rate chunks, debt:equity split |
 | **Personal Monthly Table** | Main tab | 349-row monthly detail, Personal corpus |
 | **HUF Monthly Table** | Main tab | 349-row monthly detail, HUF corpus |
 | **Annual Summary Table** | Main tab | 30-row FY summary, both entities |
@@ -566,7 +571,7 @@ The main window (`main.py → MainWindow`) has **4 scenario tabs** — each scen
 
 ![Stacked area chart of total corpus by entity and asset class over 30 years](docs/images/03_annual_chart.png)
 
-**Configuration → View Fund Selection & Allocation** shows each allocation chunk's funds with their risk/return metrics. Weights are editable in place, and row colour marks whether a fund appears in all, some or one chunk:
+**Allocation → View Fund Selection** shows each allocation chunk's funds with their risk/return metrics. Weights are editable in place, and row colour marks whether a fund appears in all, some or one chunk:
 
 ![Fund Selection & Allocation dialog listing funds, sub-categories, allocations, weights and metrics for chunk 1](docs/images/06_fund_allocation.png)
 

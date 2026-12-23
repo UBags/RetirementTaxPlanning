@@ -1457,7 +1457,7 @@ class GlidePathParametersDialog(QDialog):
             lbl = QLabel(
                 "No glide path available yet.\n\n"
                 "Configure Mode B parameters above, run\n"
-                "Data → Optimize Sticky Portfolio, then re-open this dialog\n"
+                "Advanced → Optimize Sticky Portfolio, then re-open this dialog\n"
                 "to inspect the full year-by-year schedule."
             )
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1522,7 +1522,7 @@ class GlidePathParametersDialog(QDialog):
         note = QLabel(
             "<i>Yellow rows = transition years.  "
             "Weights shown as % of portfolio.  "
-            "Run Data → Optimize Sticky Portfolio to update.</i>"
+            "Run Advanced → Optimize Sticky Portfolio to update.</i>"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color:#666;font-size:10px;")
@@ -1592,7 +1592,7 @@ class RebalancingConstraintsDialog(QDialog):
         if not state.allocation_chunks:
             lbl = QLabel(
                 "No allocation chunks defined.\n\n"
-                "Use Data → Allocate Capital to create fund allocations per chunk."
+                "Use Allocation → Allocate Capital to create fund allocations per chunk."
             )
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet("color:#888;font-size:13px;")
