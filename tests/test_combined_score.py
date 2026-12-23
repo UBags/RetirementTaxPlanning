@@ -57,38 +57,46 @@ def test_nothing_after_the_date_is_used():
                                   C.measures(spoiled, RF, at))
 
 
-def test_one_terrible_pillar_is_not_bought_off():
-    p = pd.DataFrame({"return": [100, 65], "stability": [90, 65],
-                      "ratio": [95, 65], "loss": [2, 65]}, index=["x", "y"])
-    w = pd.DataFrame(1.0, p.index, p.columns)
-    assert p.mean(axis=1)["x"] > p.mean(axis=1)["y"]
-    s = C.combine(p, w)
-    assert s["x"] < s["y"] == pytest.approx(65)
+def _m(**kw):
+    base = dict(sharpe=.8, sortino=1.2, calmar=.9, max_dd=-.2, excess_36=.05,
+                std_36=.04, mean_24=.12, std_24=.1)
+    return pd.DataFrame([dict(base, **kw)])
 
 
-def test_credit_weighs_as_much_as_the_debt_held():
-    nav = navs(**{f"f{i}": (.006 + i * 1e-4, .01) for i in range(12)})
-    info = pd.DataFrame(dict(fund=nav.columns, category="Hybrid Scheme - X",
-                             credit=90.0, debt=1.0, rated=True),
-                        index=nav.columns)
-    full = C.score_today(nav, RF, info)["score"]
-    bad = info.copy()
-    bad.loc["f5", "credit"] = 0.0
-    assert C.score_today(nav, RF, bad)["score"]["f5"] < 0.75 * full["f5"]
-    bad.loc["f5", "debt"] = 0.0
-    a, b = (C.score_today(nav, RF, i.assign(debt=i["debt"].where(
-        i.index != "f5", 0.0)))["score"]["f5"] for i in (info, bad))
-    assert a == pytest.approx(b)
+def test_score_is_the_formula():
+    got = C.product(C.factors(_m())).iloc[0]
+    stability = (.05 / .04 ** 2) * (.12 / .1)
+    assert got == pytest.approx(.8 * 1.2 * .9 / .2 * stability)
+    assert C.stability_part(_m()).iloc[0] == pytest.approx(stability)
 
 
-def test_a_fund_that_dominates_is_first_under_any_weights():
-    nav = navs(best=(.012, .002),
-               **{f"f{i}": (.006, .01 + i / 1000) for i in range(19)})
+def test_no_drawdown_does_not_divide_by_zero():
+    a, b = (C.product(C.factors(_m(max_dd=d))).iloc[0] for d in (0.0, -.001))
+    assert np.isfinite(a) and a == pytest.approx(b)
+
+
+def test_two_negatives_do_not_make_a_good_fund():
+    m = pd.concat([_m(), _m(sharpe=-.2, sortino=-.3),
+                   _m(sharpe=-.2, sortino=-.3, excess_36=-.01)])
+    assert C.factors(m).prod(axis=1).iloc[1] > 0        # the trap
+    s = C.product(C.factors(m)).to_numpy()
+    assert s[0] > 0 > s[1] > s[2]
+
+
+def test_credit_removes_a_fund_and_leaves_the_score_alone():
+    nav = navs(**{f"f{i}": (.006 + i * 1e-4, .01) for i in range(5)})
     info = pd.DataFrame(dict(fund=nav.columns, category="Debt Scheme - X",
-                             credit=100.0, debt=1.0, rated=True),
+                             credit=[64.9, 65, 0, 0, 90],
+                             debt=[1, 1, 1, .1, 1.0],
+                             rated=[True, True, False, False, True]),
                         index=nav.columns)
-    top = C.score_today(nav, RF, info).iloc[0]
-    assert (top["fund"], top["rank"], top["top%"]) == ("best", 1, 100)
+    m = C.score_today(nav, RF, info)
+    # f3 holds 10% debt: an equity fund's cash, not credit
+    assert m["passed"].to_dict() == dict(f0=False, f1=True, f2=False, f3=True,
+                                         f4=True)
+    assert m["cat_rank"].dropna().sort_values().tolist() == [1, 2, 3]
+    pd.testing.assert_series_equal(
+        m["score"], C.score_today(nav, RF, info, 0)["score"][m.index])
 
 
 def _info(columns):
@@ -163,22 +171,6 @@ def test_one_absurd_return_does_not_move_the_fifths():
     assert (C.fifths(b, "combined")["return"] == 1).all()
 
 
-def test_worst_return_counts_for_equity_but_not_debt():
-    nav = navs(**{f"f{i}": (.006, .01) for i in range(12)})
-    m = C.measures(nav, RF, MONTHS[-1])
-    hit = m.copy()
-    hit.loc["f3", [f"worst_{w}" for w in C.WINDOWS]] = -.5
-    for kind, same in (("debt", True), ("equity", False)):
-        a, b = (C.pillars(x.assign(type=kind), pd.Series(kind, x.index))
-                ["stability"]["f3"] for x in (m, hit))
-        assert (a == pytest.approx(b)) == same
-
-
-def test_stability_has_the_highest_weight():
-    assert all(C.WEIGHTS["stability"] > w for k, w in C.WEIGHTS.items()
-               if k != "stability")
-
-
 @pytest.mark.skipif(not DSN, reason="set RTP_TEST_DSN to a PostgreSQL database")
 def test_both_modes_from_the_database(tmp_path, capsys, monkeypatch):
     import psycopg2
@@ -237,10 +229,8 @@ def test_both_modes_from_the_database(tmp_path, capsys, monkeypatch):
     got = pd.read_csv(out).set_index("code")
     assert sorted(got.index) == list(range(1, 13))
     assert got.loc[11, "credit"] == 100 and got.loc[12, "credit"] == 0
-    logs = np.log(got.loc[12, C.NAV_PILLARS].astype(float).clip(C.FLOOR))
-    four = np.exp((logs.sum() + logs["stability"]) / 5)
-    assert got.loc[12, "score"] == pytest.approx(
-        four ** (5 / 6) * C.FLOOR ** (1 / 6), rel=1e-3)
+    assert got.loc[11, "passed"] and not got.loc[12, "passed"]
+    assert pd.isna(got.loc[12, "cat_rank"])
 
     assert C.main(["--dsn", dsn, "--backtest", "--out", str(out)]) == 0
     b = pd.read_csv(out)

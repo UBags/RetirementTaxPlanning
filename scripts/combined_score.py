@@ -1,41 +1,32 @@
 #!/usr/bin/env python3
 # Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
 # See LICENSE in the project root for license information.
-"""One score for return, stability, risk-adjusted return, losses and credit.
+"""One score for return, stability and losses, after a credit filter.
 
     python3 scripts/combined_score.py              # score today's funds
     python3 scripts/combined_score.py --backtest   # did the formula work before?
 
-FIVE PILLARS, each 0-100, the first four as percentiles among funds of the same
-type (debt, equity, hybrid, other):
+    score     = Sharpe x Sortino x Calmar / |Max_DD| x stability
+    stability = (mean 36m rolling return - risk-free) / variance of the 36m
+                x  mean 24m rolling return / std of the 24m
 
-    stability   spread of rolling 24/36/60-month returns, and, except for debt
-                funds, the worst of them                         COUNTS DOUBLE
-    return      mean of those returns above risk-free
-    ratio       Sharpe and Sortino, 10 years
-    loss        Calmar and Max_DD, 10 years
-    credit      ratings (70%) and issuer concentration (30%), as in fund_score
+Sharpe, Sortino, Calmar and Max_DD cover 10 years; rolling returns are averaged
+over 10 years (24m) and 7 (36m). Drawdowns under 0.1% count as 0.1%, because
+most liquid funds have none and would divide by zero.
 
-A DEBT FUND'S WORST RETURN IS LEFT OUT OF STABILITY: it is mostly a past
-default, and credit judges the same risk from the paper held now.
+A FUND WITH ANY FACTOR AT OR BELOW ZERO RANKS UNDER ALL THE OTHERS, on its
+lowest factor. Without this rule a negative Sharpe times a negative Sortino is
+positive, and funds that lost to cash would look good.
 
-SHARPE AND SORTINO SHARE ONE VOTE, and so do Calmar and Max_DD, because they
-rank funds almost identically (Eling and Schuhmacher, 2007). As separate terms
-one opinion would be counted twice.
+ONLY THE ORDER MATTERS. The size of the score means nothing: it is a product of
+six numbers on different scales. Compare within a category.
 
-THE PILLARS ARE MULTIPLIED, NOT ADDED: the score is their weighted geometric
-mean, so a very good return cannot buy off a very bad loss record.
-
-THE WEIGHTS WERE FIXED BEFORE THE BACKTEST WAS EVER RUN on real funds. Changing
-them to suit its results would turn it from a test into a fit.
-
-CREDIT COUNTS IN PROPORTION TO THE DEBT A FUND HOLDS, and it is here because
-NAVs cannot show it. Paper that rarely trades has smooth prices, which flatters
-every ratio above until the default (Getmansky, Lo and Makarov, 2004).
-
-"top%" says how often a fund stays in the top tenth of its type when the
-weights are varied at random. A fund that needs one particular set of weights
-is not a robust choice.
+CREDIT IS A FILTER, NOT PART OF THE SCORE: 70% ratings and 30% issuer
+concentration, as in fund_score. Below --min-credit a fund is removed, and so
+is one whose debt nobody has rated. It applies to funds holding at least 15%
+debt; less than that is mostly an equity fund's cash.
+MIN_CREDIT is 65 because an all-AAA fund over the issuer cap can still reach
+70 and a well-spread all-AA one 72, so only weaker paper than that fails.
 
 THE BACKTEST scores funds every three months, from the 12 years before each
 date, and looks at the 12 months after it (--forward for another period).
@@ -74,17 +65,17 @@ from swp_planner.paths import FUNDS_DIR  # noqa: E402
 WINDOWS = {24: 120, 36: 84, 60: 60}     # window: month ends averaged
 HISTORY = 24 + 120                      # months a fund must have
 RATIO_MONTHS = 120
-NAV_PILLARS = ["return", "stability", "ratio", "loss"]
 FLOOR = 10.0            # a pillar's lowest value, so that one bad rank hurts
 #                         a great deal without making the others irrelevant
 MIN_GROUP = 10
-WEIGHTS = {"return": 1.0, "stability": 2.0, "ratio": 1.0, "loss": 1.0,
-           "credit": 1.0}
+PILLAR_WEIGHTS = {"return": 1.0, "stability": 2.0, "ratio": 1.0, "loss": 1.0}
 FORWARD = 12            # months over which a backtest cohort is judged
 STEP = 3                # months between cohorts
 SAME_SCHEME = 0.9995    # correlation of monthly returns, within a fund house
 BLOW_UP = -0.05         # a debt fund's drawdown that is no rate move
-DRAWS = 500
+MIN_CREDIT = 65.0
+CREDIT_DEBT_SHARE = 0.15
+MIN_DRAWDOWN = 1e-3
 BOOT = 1000
 
 
@@ -126,18 +117,34 @@ def ratios(nav, rf):
         "sortino": ex.mean() * 12 / down.clip(lower=1e-4),
         # Liquid funds never have a losing month; 0.1% stands in for theirs.
         "calmar": ((nav.iloc[-1] / nav.iloc[0]) ** (1 / years) - 1)
-        / dd.abs().clip(lower=1e-3),
+        / dd.abs().clip(lower=MIN_DRAWDOWN),
         "max_dd": dd})
 
 
-# ── pillars and score ───────────────────────────────────────────────────────
+# ── the score ───────────────────────────────────────────────────────────────
 
-def pillars(m, group, debt_worst=False):
-    """The four NAV pillars, as percentiles within `group`.
+def factors(m):
+    """The six numbers that are multiplied."""
+    return pd.DataFrame({
+        "sharpe": m["sharpe"], "sortino": m["sortino"], "calmar": m["calmar"],
+        "per_dd": 1 / m["max_dd"].abs().clip(lower=MIN_DRAWDOWN),
+        "excess36_var": m["excess_36"] / m["std_36"] ** 2,
+        "ret24_std": m["mean_24"] / m["std_24"]})
 
-    m["type"] says which funds are debt; `debt_worst` keeps their worst return
-    in stability, only so that the backtest can compare.
-    """
+
+def product(f):
+    """Product of the factors; the lowest one where any is not positive."""
+    low = f.min(axis=1)
+    return f.prod(axis=1).where(low > 0, low.clip(upper=0))
+
+
+def stability_part(m):
+    return product(factors(m)[["excess36_var", "ret24_std"]])
+
+
+def pillar_score(m, group):
+    """The earlier score, kept for the backtest to compare with: a weighted
+    geometric mean of four percentile pillars. Returns it and the pillars."""
     def pct(col, high=True):
         return m[col].groupby(group).rank(pct=True, ascending=high) * 100
 
@@ -145,34 +152,16 @@ def pillars(m, group, debt_worst=False):
         return sum(cols) / len(cols)
     w = list(WINDOWS)
     spread = mean(*(pct(f"std_{x}", high=False) for x in w))
-    worst = mean(*(pct(f"worst_{x}") for x in w))
-    if not debt_worst:
-        worst = worst.where(m["type"] != "debt", spread)
-    return pd.DataFrame({
+    worst = mean(*(pct(f"worst_{x}") for x in w)).where(
+        m["type"] != "debt", spread)
+    p = pd.DataFrame({
         "return": mean(*(pct(f"excess_{x}") for x in w)),
         "stability": mean(spread, worst),
         "ratio": mean(pct("sharpe"), pct("sortino")),
         "loss": mean(pct("calmar"), pct("max_dd"))})
-
-
-def weight_frame(p):
-    return pd.DataFrame({c: WEIGHTS[c] for c in p.columns}, index=p.index)
-
-
-def combine(p, weights):
-    """Weighted geometric mean. p and weights: funds x pillars, 0 weight = n/a."""
-    logs = np.log(p.clip(lower=FLOOR).fillna(FLOOR))
-    return np.exp((logs * weights).sum(axis=1) / weights.sum(axis=1))
-
-
-def robustness(p, base, group, seed=1):
-    """% of random weightings that leave a fund in the top tenth of its type."""
-    rng = np.random.default_rng(seed)
-    hits = pd.Series(0, index=p.index)
-    for draw in rng.dirichlet(np.ones(p.shape[1]), DRAWS):
-        s = combine(p, base * draw)
-        hits += s.groupby(group).rank(pct=True) > 0.9
-    return hits / DRAWS * 100
+    w = pd.Series(PILLAR_WEIGHTS)
+    logs = np.log(p.clip(lower=FLOOR))
+    return np.exp((logs * w).sum(axis=1) / w.sum()), p
 
 
 def kind_of(category):
@@ -249,48 +238,51 @@ def credit(conn):
 
 # ── today ───────────────────────────────────────────────────────────────────
 
-def score_today(nav, rf, info):
-    """Every fund in `info` with enough history, best first within its type."""
-    m = measures(nav, rf, nav.index[-1])
-    m = m.join(info, how="inner")
+def score_today(nav, rf, info, min_credit=MIN_CREDIT):
+    """Every fund in `info` with enough history, best first in its category.
+
+    Funds that fail the credit filter are kept, unranked, with passed=False.
+    """
+    m = measures(nav, rf, nav.index[-1]).join(info, how="inner")
     m["type"] = m["category"].map(kind_of)
-    p = pillars(m, m["type"])
-    p["credit"] = m["credit"]
-    weights = weight_frame(p)
-    weights["credit"] *= m["debt"]
-    m = m.drop(columns="credit").join(p)
-    m["score"] = combine(p, weights)
-    m["top%"] = robustness(p, weights, m["type"])
-    m["rank"] = m["score"].groupby(m["type"]).rank(ascending=False,
-                                                   method="min").astype(int)
-    m["cat_rank"] = m["score"].groupby(m["category"]).rank(
-        ascending=False, method="min").astype(int)
-    return m.sort_values(["type", "rank"])
+    m["stability"] = stability_part(m)
+    m["score"] = product(factors(m))
+    m["passed"] = ((m["debt"] < CREDIT_DEBT_SHARE)
+                   | (m["rated"] & (m["credit"].round(1) >= min_credit)))
+    ok = m[m["passed"]]
+    for col, by in (("rank", "type"), ("cat_rank", "category")):
+        m[col] = ok.groupby(by)["score"].rank(ascending=False, method="min")
+    return m.sort_values(["type", "category", "cat_rank", "score"],
+                         ascending=[True, True, True, False])
 
 
-def show_today(m, top):
-    print("score = geometric mean of the pillars; top% = share of random "
-          "weightings that keep the fund in the top tenth of its type\n"
-          "credit ? = holds debt we have no ratings for, scored as the worst; "
-          "- = holds almost none")
-    for kind, g in m.groupby("type"):
-        print(f"\n{kind.upper()}: {len(g)} funds with 12 years of history")
-        t = g.head(top)
-        c = [("-" if d < FS.CREDIT_MATERIAL_SHARE else "?" if not r
-              else f"{v:.0f}") for v, d, r in zip(t["credit"], t["debt"],
-                                                  t["rated"])]
-        show = pd.DataFrame({
-            "rank": t["rank"], "fund": t["fund"].str[:42],
-            "category": t["category"].str.split(" - ").str[-1].str[:20],
-            "score": t["score"].round(0), "top%": t["top%"].round(0),
-            **{k: t[k].round(0) for k in NAV_PILLARS}})
-        show[["score", "top%", *NAV_PILLARS]] = show[
-            ["score", "top%", *NAV_PILLARS]].astype(int)
-        show["credit"] = c
-        show["avg_24m"] = (t["mean_24"] * 100).round(1)
-        show["worst_24m"] = (t["worst_24"] * 100).round(1)
-        show["max_dd"] = (t["max_dd"] * 100).round(1)
-        print(show.to_string(index=False))
+def show_today(m, top, min_credit=MIN_CREDIT):
+    out = m[~m["passed"]]
+    print(f"\nREMOVED for a credit score under {min_credit:g}, or none: "
+          f"{len(out)} of {len(m)}")
+    for kind, g in out.groupby("type"):
+        print(f"\n{kind}")
+        for r in g.sort_values("credit").itertuples():
+            why = f"{r.credit:5.1f}" if r.rated else "    ?"
+            print(f"{why}  {r.fund[:50]:50}  {r.category.split(' - ')[-1]}")
+    print(f"\nBEST {top} IN EACH CATEGORY, by score. 'of' = funds left in it")
+    for kind, g in m[m["passed"]].groupby("type"):
+        g = g.assign(of=g.groupby("category")["score"].transform("size"))
+        t = g[g["cat_rank"] <= top]
+        print(f"\n{kind.upper()}\n" + pd.DataFrame({
+            "category": t["category"].str.split(" - ").str[-1].str[:22],
+            "rank": t["cat_rank"].astype(int), "of": t["of"],
+            "fund": t["fund"].str[:44],
+            "score": t["score"].map("{:.3g}".format),
+            "stability": t["stability"].map("{:.3g}".format),
+            "sharpe": t["sharpe"].round(2), "sortino": t["sortino"].round(2),
+            "calmar": t["calmar"].round(2),
+            "max_dd": (t["max_dd"] * 100).round(1),
+            "avg_24m": (t["mean_24"] * 100).round(1),
+            "worst_24m": (t["worst_24"] * 100).round(1),
+            "credit": [f"{c:.0f}" if d >= CREDIT_DEBT_SHARE else "-"
+                       for c, d in zip(t["credit"], t["debt"])]}
+        ).to_string(index=False))
 
 
 # ── backtest ────────────────────────────────────────────────────────────────
@@ -334,14 +326,11 @@ def outcome(nav, rf, at, kinds, forward=FORWARD):
 
 def add_scores(m):
     """Every predictor the backtest compares, from the measures in `m`."""
-    p = pillars(m, m["type"])
-    first = pillars(m, m["type"], debt_worst=True)
-    m = m.join(p)
-    m["combined"] = combine(p, weight_frame(p))
-    m["equal"] = combine(p, weight_frame(p) * 0 + 1)
-    m["worst_in"] = combine(first, weight_frame(first))
-    no_loss = p.drop(columns="loss")
-    m["no_loss"] = combine(no_loss, weight_frame(no_loss))
+    old, p = pillar_score(m, m["type"])
+    m = m.drop(columns=p.columns, errors="ignore").join(p)
+    m["pillars"] = old
+    m["combined"] = product(factors(m))
+    m["stability_part"] = stability_part(m)
     m["pervar"] = sum((m[f"excess_{w}"] / m[f"std_{w}"] ** 2).groupby(
         m["type"]).rank(pct=True) for w in WINDOWS)
     return m
@@ -370,10 +359,10 @@ def backtest(nav, rf, info, forward=FORWARD, step=STEP):
 
 
 SIMPLE = {"sharpe": "Sharpe", "sortino": "Sortino", "calmar": "Calmar",
-          "max_dd": "Max_DD", "stability": "stability alone",
+          "max_dd": "Max_DD", "stability": "low spread alone",
           "return": "past return alone", "pervar": "excess / variance"}
-VARIANTS = {"equal": "equal weights", "worst_in": "debt: worst kept in",
-            "no_loss": "no loss pillar"}
+VARIANTS = {"stability_part": "its stability part",
+            "pillars": "earlier pillar score"}
 PREDICTORS = {"combined": "COMBINED SCORE", **SIMPLE, **VARIANTS}
 OUTCOMES = {"fwd_sharpe": "Sharpe", "fwd_excess": "return",
             "fwd_std": "calmness", "fwd_max_dd": "Max_DD"}
@@ -538,7 +527,9 @@ def main(argv=None):
     ap.add_argument("--backtest", action="store_true")
     ap.add_argument("--forward", type=int, default=FORWARD, metavar="MONTHS",
                     help="backtest: months each date is judged on")
-    ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--top", type=int, default=3,
+                    help="funds to show in each category")
+    ap.add_argument("--min-credit", type=float, default=MIN_CREDIT)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     out = a.out or str(FUNDS_DIR / ("combined_score_backtest.csv" if a.backtest
@@ -561,8 +552,9 @@ def main(argv=None):
                        a.forward)
         show_backtest(res, a.forward)
     else:
-        res = score_today(month_navs(conn, "direct", upto), rf, credit(conn))
-        show_today(res, a.top)
+        res = score_today(month_navs(conn, "direct", upto), rf, credit(conn),
+                          a.min_credit)
+        show_today(res, a.top, a.min_credit)
     conn.close()
     res.round(4).to_csv(out, index_label="code")
     print(f"\n{len(res):,} rows written to {out}")
