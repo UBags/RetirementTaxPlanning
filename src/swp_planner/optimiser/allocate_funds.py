@@ -2344,7 +2344,7 @@ def _substitution_advisor(
          - std ≤ 1.5 × min_core_std  (reasonably close to the cleanest core)
          - |dd| ≤ max of core portfolio's fund-level |dd| values
          - not already in the chunk's portfolio
-         - Fund Type not already at 24% cap
+         - room left under the period's own fund-type and fund-house limits
          - highest return among qualifying candidates
       e) Hypothetically substitute (same weight), compute new portfolio metrics
       f) Print suggestion with before/after comparison
@@ -2395,12 +2395,6 @@ def _substitution_advisor(
             core_max_fund_dd  = dd_threshold
             core_max_fund_std = std_threshold
 
-        # Fund type weights for checking 24% cap
-        type_weights = {}
-        for _, row in df_sel.iterrows():
-            ft = row["Fund Type"]
-            type_weights[ft] = type_weights.get(ft, 0.0) + row["_w"]
-
         chunk_analysis.append({
             "result":       r,
             "df_sel":       df_sel,
@@ -2414,7 +2408,6 @@ def _substitution_advisor(
             "core_dd":      core_dd,
             "core_max_fund_std": core_max_fund_std,
             "core_max_fund_dd":  core_max_fund_dd,
-            "type_weights": type_weights,
             "std_threshold": std_threshold,
             "dd_threshold":  dd_threshold,
         })
@@ -2489,16 +2482,30 @@ def _substitution_advisor(
         print(f"\n  Searching replacements: std ≤ {cand_std_cap*100:.2f}%, "
               f"|dd| ≤ {cand_dd_cap*100:.2f}%")
 
+        # Limits a swap must leave room under: fund type and fund house. A fund
+        # that is to be swapped out still counts for the other swaps, because
+        # its own swap may yet be dropped.
+        group_limits = {"Fund Type": chunk.get("max_per_type", 24.0) / 100.0}
+        if "AMC" in df_sel.columns:
+            group_limits["AMC"] = chunk.get("max_per_amc", 16.0) / 100.0
+        swapped_in: list = []       # (candidate row, weight)
+
+        def _room(fund, leaving=None):
+            """Weight that can still go into this fund's type and house."""
+            room = 1.0
+            for col, limit in group_limits.items():
+                held = df_sel[(df_sel[col] == fund[col])
+                              & (df_sel["Fund Name"] != leaving)]["_w"].sum()
+                held += sum(w for f, w in swapped_in if f[col] == fund[col])
+                room = min(room, limit - held)
+            return room
+
         substitutions = []
         latest_std, latest_dd = _latest_risk(df_full)
 
         for _, orow in outliers.iterrows():
             outlier_name = orow["Fund Name"]
             outlier_wt   = orow["_w"]
-            outlier_type = orow["Fund Type"]
-
-            # How much room does this fund's type have?
-            type_wt_without = ca["type_weights"].get(outlier_type, 0) - outlier_wt
 
             # Find candidates from full universe. None riskier than the fund it
             # replaces, so that a swap cannot take the portfolio over a limit.
@@ -2513,19 +2520,11 @@ def _substitution_advisor(
                 _within_fund_limits(df_full, *fund_limits)
             ].copy()
 
-            # Check per-type cap: candidate's type must have room
-            # (either same type as outlier — room freed, or different type with room)
-            def _type_has_room(fund_type):
-                if fund_type == outlier_type:
-                    # We're removing outlier, so room = 24% - (current - outlier_wt)
-                    return (type_wt_without + outlier_wt) <= 0.24 + 1e-6
-                else:
-                    current_type_wt = ca["type_weights"].get(fund_type, 0.0)
-                    return (current_type_wt + outlier_wt) <= 0.24 + 1e-6
-
-            candidates = candidates[
-                candidates["Fund Type"].apply(_type_has_room)
-            ]
+            # The fund's type and its fund house must both have room for it
+            candidates = candidates[[
+                _room(f, leaving=outlier_name) + 1e-6 >= outlier_wt
+                for _, f in candidates.iterrows()
+            ]]
 
             if len(candidates) == 0:
                 print(f"\n    {outlier_name}: no qualifying replacements found.")
@@ -2593,6 +2592,7 @@ def _substitution_advisor(
 
             # Also add candidate to existing_names so next outlier doesn't pick same fund
             existing_names.add(str(best["Fund Name"]))
+            swapped_in.append((best, outlier_wt))
 
             # Print
             c = sub_info["candidate"]
@@ -2675,7 +2675,10 @@ def _substitution_advisor(
                         # Include any prior rebalance shifts already assigned to this candidate
                         prior_shift = sum(rb["shift"] for rb in rebalances
                                           if rb["to"] == cand_name)
-                        room = mf_max - (cand_wt + prior_shift)
+                        cand = next(f for f, _ in swapped_in
+                                    if f["Fund Name"] == cand_name)
+                        room = min(mf_max - (cand_wt + prior_shift),
+                                   _room(cand) - sum(rb["shift"] for rb in rebalances))
                         if room < 0.005:  # less than 0.5% room — skip
                             continue
 

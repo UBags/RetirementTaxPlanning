@@ -101,6 +101,50 @@ def test_a_suggested_swap_keeps_to_the_limits(metrics, tmp_path):
                 assert "Steady" in s["candidate"]["name"]
 
 
+def shares(r, col, swaps=()):
+    """Weight per fund type or fund house, once the swaps are made."""
+    df = r["df_input"].set_index("Fund Name")
+    w = {n: x for n, x in zip(r["df_input"]["Fund Name"], r["weights"]) if x > 0}
+    for s in swaps:
+        w[s["candidate"]["name"]] = w.pop(s["outlier_name"])
+    return pd.Series(w).groupby(df[col]).sum()
+
+
+@pytest.mark.parametrize("col, limit", [("AMC", "max_per_amc"),
+                                        ("Fund Type", "max_per_type")])
+def test_swaps_leave_house_and_type_limits_kept(tmp_path, col, limit):
+    """The best replacement belongs to a house (or type) that is already full."""
+    kinds = [f"Debt Scheme - Kind {k}" for k in "ABCDEFGHIJKLMN"]
+    full_type = col == "Fund Type"
+    rows = [row(f"House{i} Steady", kinds[i], .065, .008, .002)
+            for i in range(10)]
+    rows += [row("House0 Second", kinds[0] if full_type else kinds[10],
+                 .065, .008, .002),
+             # the tempting ones: same house or same type as the pair above
+             row("House20 Best" if full_type else "House0 Best",
+                 kinds[0] if full_type else kinds[11], .069, .009, .002),
+             row("House20 Next" if full_type else "House0 Next",
+                 kinds[0] if full_type else kinds[12], .068, .009, .002),
+             row("House21 Other", "Debt Scheme - Other One", .067, .009, .002),
+             row("House22 Other", "Debt Scheme - Other Two", .066, .009, .002),
+             row("House30 Shaky", "Debt Scheme - Credit Risk", .07, .022, .02),
+             row("House31 Shaky", "Debt Scheme - Dynamic Bond", .07, .022, .02)]
+    path = tmp_path / "m.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    r, = allocate(path, tmp_path, period(1, 30, 6.4, max_per_type=100,
+                                         max_per_amc=100, **LOOSE))
+    held = [f"House{i} Steady" for i in range(10)] + ["House0 Second",
+            "House30 Shaky", "House31 Shaky"]
+    r["weights"] = r["df_input"]["Fund Name"].map(
+        lambda n: 1 / len(held) if n in held else 0.0).to_numpy()
+    r["chunk"].update({"max_per_type": 100, "max_per_amc": 100, limit: 16})
+    assert shares(r, col).max() <= .16
+    swaps = [s for a in A._substitution_advisor([r], 100.0)
+             for s in a["substitutions"] if s["candidate"]]
+    assert {s["outlier_name"] for s in swaps} == {"House30 Shaky", "House31 Shaky"}
+    assert shares(r, col, swaps).max() <= .16
+
+
 # ── the whole portfolio ──────────────────────────────────────────────────────
 def risk(r):
     std, dd = A._latest_risk(r["df_input"])
