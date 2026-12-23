@@ -394,7 +394,7 @@ This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 6
 
 The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Data → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
 
-Two optional lines in `config/RetirementTaxPlanning.configuration` change which funds it picks. Both are off if absent:
+Two optional lines in `config/RetirementTaxPlanning.configuration` change which funds it picks. Both are off if absent; the file as supplied sets `min_credit_score` and, below, `yearly_harvest`:
 
 ```
 # prefer debt and hybrid funds with a high Sharpe for their category

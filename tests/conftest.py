@@ -65,6 +65,15 @@ def worker_dsn(dsn=None):
                     for k, v in dict(base, dbname=target).items())
 
 
+@pytest.fixture(autouse=True)
+def optional_switches_off(monkeypatch):
+    """Tests describe the program, not the switches one user's file sets."""
+    from swp_planner.config.configuration import config
+    config.get("cess_rate")                     # make sure it is loaded
+    for key in ("min_credit_score", "category_quality", "yearly_harvest"):
+        monkeypatch.delitem(config._data, key, raising=False)
+
+
 @pytest.fixture(scope="session")
 def dsn():
     if not RTP_TEST_DSN:

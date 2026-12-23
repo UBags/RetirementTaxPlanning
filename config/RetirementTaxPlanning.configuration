@@ -117,6 +117,16 @@ allocator_default_output = outputs/allocation_result.csv
 # Default CAGR fallback (%) when no CAGR data is available for a fund
 default_cagr_fallback = 7.0
 
+# ─── Optional switches ────────────────────────────────────────────────────────
+# Remove a line to switch it off. README, "Generate Fund Metrics", explains them.
+
+# Leave out funds whose debt scores lower than this, or is unrated. Allocate
+# Capital then needs the PostgreSQL database.
+min_credit_score = 65
+
+# Each March, sell and rebuy up to the tax-free limit
+yearly_harvest = true
+
 # ─── Allocation Chunk Defaults ───────────────────────────────────────
 # Risk-free rate: the yield offered by liquid funds, as a fraction.
 # Anchors the per-Option default chunk min_return (see chunk_defaults.py):
