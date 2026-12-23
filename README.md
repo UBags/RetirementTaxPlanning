@@ -445,8 +445,8 @@ python -m swp_planner.optimiser.allocate_funds \
   --max-per-fund 7.0 \
   --max-per-type 20.0 \
   --min-per-fund 1.0 \
-  --max-fund-std 1.5 \
-  --max-fund-dd 1.5 \
+  --max-fund-std 2.0 \
+  --max-fund-dd 2.25 \
   --max-per-amc 16.0 \
   --output allocation_output.csv
 ```
@@ -475,7 +475,7 @@ Where `chunks_config.json` is an array of chunk objects:
     "total": 500,
     "min_return": 6.85, "max_std_dev": 0.99, "max_dd": 0.75,
     "min_history": 5, "max_per_fund": 7.0, "max_per_type": 20.0,
-    "min_per_fund": 1.0, "max_fund_std": 1.5, "max_fund_dd": 1.5,
+    "min_per_fund": 1.0, "max_fund_std": 2.0, "max_fund_dd": 2.25,
     "max_per_amc": 16.0
   },
   {

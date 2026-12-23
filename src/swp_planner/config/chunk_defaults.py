@@ -71,6 +71,8 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
+    "MAX_FUND_DD_PCT",
+    "MAX_FUND_STD_PCT",
     "CANONICAL_HORIZON",
     "FD_BENCHMARK_CHUNKS",
     "SPREADS_PCT",
@@ -80,6 +82,11 @@ __all__ = [
 ]
 
 CANONICAL_HORIZON = 30
+
+# Limits on any one fund in an allocation, in percent: its volatility and its
+# worst fall, the larger of the latest 3, 5 and 10-year figures. 0 = no limit.
+MAX_FUND_STD_PCT = 2.0
+MAX_FUND_DD_PCT = 2.25
 
 # Chunk end-years for the canonical 30-year horizon, per Option.
 _CANONICAL_ENDS: Dict[int, Tuple[int, ...]] = {

@@ -28,8 +28,8 @@ Ten configurable inputs (all have defaults):
   8. min_per_fund_pct   – Min allocation to any selected fund (%)            [1%]
                           Funds below this are dropped iteratively (mixed-integer
                           constraint handled via iterative pruning).
-  9. max_fund_std_pct   – Exclude individual funds with std_dev >= this (%)  [1.5%]
- 10. max_fund_dd_pct    – Exclude individual funds with |max_dd| >= this (%)  [1.5%]
+  9. max_fund_std_pct   – Exclude individual funds with std_dev >= this (%)  [2.0%]
+ 10. max_fund_dd_pct    – Exclude individual funds with |max_dd| >= this (%)  [2.25%]
 
 Constraint relaxation order (outermost → innermost):
   The two per-fund eligibility filters (9, 10) are relaxed first and together,
@@ -57,8 +57,8 @@ Usage
     --max-per-fund 7 \\
     --max-per-type 20 \\
     --min-per-fund 1 \\
-    --max-fund-std 1.5 \\
-    --max-fund-dd  1.5 \\
+    --max-fund-std 2.0 \\
+    --max-fund-dd  2.25 \\
     --input Fund_Metrics_Output.csv \\
     --output allocation_result.csv
 
@@ -114,6 +114,7 @@ def extract_amc(fund_name: str) -> str:
 
 from typing import TYPE_CHECKING
 
+from swp_planner.config.chunk_defaults import MAX_FUND_DD_PCT, MAX_FUND_STD_PCT
 from swp_planner.config.configuration import config, get_project_root
 from swp_planner.fund_filters.fund_score import sharpe_percentiles
 
@@ -1626,8 +1627,10 @@ def report(
              lambda a, e: True)
 
     # Fund-filter rows — show actual max std/dd across selected funds
-    sel_std_max = result["adj_std"].max() * 100
-    sel_dd_max  = result["adj_dd"].abs().max() * 100
+    _s, _d = (_latest_risk(result) if info.get("latest_fund_risk")
+              else (result["adj_std"], result["adj_dd"].abs()))
+    sel_std_max = _s.max() * 100
+    sel_dd_max  = _d.max() * 100
     eff_fstd = final.get("eff_fund_std", 0.0)
     eff_fdd  = final.get("eff_fund_dd",  0.0)
     _row("Max fund std_dev (per fund)",
@@ -1795,8 +1798,8 @@ class _ChunkProxy:
         self.min_per_fund = d["min_per_fund"] / 100.0
         self.max_per_type = d["max_per_type"] / 100.0
         self.min_history  = int(d["min_history"])
-        self.max_fund_std = d.get("max_fund_std", 1.5) / 100.0
-        self.max_fund_dd  = d.get("max_fund_dd",  1.5) / 100.0
+        self.max_fund_std = d.get("max_fund_std", MAX_FUND_STD_PCT) / 100.0
+        self.max_fund_dd  = d.get("max_fund_dd",  MAX_FUND_DD_PCT) / 100.0
         self.max_per_amc  = d.get("max_per_amc",  16.0) / 100.0  # default 16%
         # FIX: min_equity_frac was absent — getattr always returned 0.0, silently
         # dropping the equity floor constraint from every solve.
@@ -1856,8 +1859,8 @@ def allocate_chunks(
         max_per_type (% e.g. 24.0),
         min_per_fund (% e.g. 2.0),
         min_history  (years, int e.g. 7),
-        max_fund_std (% e.g. 1.5),
-        max_fund_dd  (% e.g. 1.5),
+        max_fund_std (% e.g. 2.0),
+        max_fund_dd  (% e.g. 2.25),
 
     Returns a list of result dicts, one per chunk.
     """
@@ -1917,12 +1920,6 @@ def allocate_chunks(
         if pulp_max_portfolios <= 0:
             _pulp_auto = {1: 1, 2: 30, 3: 25, 4: 20, 5: 15}
             pulp_max_portfolios = _pulp_auto[n_chunks]  # N>5 rejected above
-
-        # PuLP uses the full universe (no per-fund std/dd filters), matching
-        # the portfolio_allocator.py reference implementation.
-        for p in proxies:
-            p.max_fund_std = 0.0
-            p.max_fund_dd  = 0.0
 
         print(f"\n─── Pass 1: PuLP Commonality Walk "
               f"({n_chunks} chunk(s), "
@@ -2053,7 +2050,9 @@ def allocate_chunks(
         print(sep)
 
         if not proxy.target_weights:
-            msg = f"Chunk {chunk_num}: no feasible portfolio found."
+            why = (_why_no_portfolio(proxy, df) if pulp_commonality
+                   else "no feasible portfolio found.")
+            msg = f"Years {chunk['year_from']}-{chunk['year_to']}: {why}"
             print(f"  ✗  {msg}")
             results.append({"chunk": chunk, "chunk_num": chunk_num,
                             "success": False, "error": msg})
@@ -2073,6 +2072,7 @@ def allocate_chunks(
         # to compare "Requested" vs "Effective" vs "Achieved".
         info = {
             "relaxations": [],   # λ-blending doesn't track relaxation steps
+            "latest_fund_risk": pulp_commonality,
             "final": {
                 "min_return":       proxy.min_return,
                 "max_std_dev":      proxy.max_std_dev,
@@ -2121,8 +2121,8 @@ def allocate_chunks(
             "max_per_fund": chunk["max_per_fund"],
             "max_per_type": chunk["max_per_type"],
             "min_per_fund": chunk["min_per_fund"],
-            "max_fund_std": chunk.get("max_fund_std", 1.5),
-            "max_fund_dd":  chunk.get("max_fund_dd",  1.5),
+            "max_fund_std": chunk.get("max_fund_std", MAX_FUND_STD_PCT),
+            "max_fund_dd":  chunk.get("max_fund_dd",  MAX_FUND_DD_PCT),
             "max_per_amc":  chunk.get("max_per_amc",  16.0),
         }
 
@@ -2464,7 +2464,9 @@ def _substitution_advisor(
         # Set of fund names already in this chunk
         existing_names = set(df_sel["Fund Name"].values)
 
-        # Candidate search criteria
+        # Candidate search criteria. A swap keeps to the period's own limits.
+        fund_limits = (chunk.get("max_fund_std", MAX_FUND_STD_PCT) / 100.0,
+                       chunk.get("max_fund_dd", MAX_FUND_DD_PCT) / 100.0)
         cand_std_cap = 1.5 * ca["core_max_fund_std"]
         cand_dd_cap  = max(ca["core_max_fund_dd"], 0.003)  # floor 0.3%
 
@@ -2486,7 +2488,8 @@ def _substitution_advisor(
                 (df_full["adj_std"] <= cand_std_cap) &
                 (df_full["adj_dd"].abs() <= cand_dd_cap) &
                 (~df_full["Fund Name"].isin(existing_names)) &
-                (df_full["adj_ret"] > 0)
+                (df_full["adj_ret"] > 0) &
+                _within_fund_limits(df_full, *fund_limits)
             ].copy()
 
             # Check per-type cap: candidate's type must have room
@@ -5013,6 +5016,65 @@ def select_best_combination(
 #   correlated with std_dev due to the minimisation objective).
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _latest_risk(df: pd.DataFrame) -> tuple:
+    """Each fund's volatility and worst fall as the app shows them: the larger
+    of the latest 3, 5 and 10-year figures, both positive. The adj_ columns
+    hold the worst of every rolling window instead, and fill any gap here."""
+    def worst(prefix, spare):
+        cols = [c for c in (f"{prefix}_{w}" for w in ("10Y", "5Y", "3Y"))
+                if c in df.columns]
+        if not cols:
+            return df[spare].abs()
+        return (df[cols].apply(pd.to_numeric, errors="coerce").abs()
+                .max(axis=1).fillna(df[spare].abs()))
+    return worst("Std_Dev", "adj_std"), worst("Max_DD", "adj_dd")
+
+
+def _within_fund_limits(df: pd.DataFrame, max_std: float, max_dd: float):
+    """Which funds are inside both limits (fractions; 0 = no limit)."""
+    std, dd = _latest_risk(df)
+    ok = pd.Series(True, index=df.index)
+    if max_std and max_std > 0:
+        ok &= std <= max_std + 1e-9
+    if max_dd and max_dd > 0:
+        ok &= dd <= max_dd + 1e-9
+    return ok
+
+
+def _why_no_portfolio(chunk, df: pd.DataFrame) -> str:
+    """Say what stops a period: the best return its limits leave room for."""
+    import pulp
+
+    ok = _within_fund_limits(df, chunk.max_fund_std, chunk.max_fund_dd)
+    d = df[ok]
+    limits = (f"funds within volatility {chunk.max_fund_std*100:g}% and "
+              f"worst fall {chunk.max_fund_dd*100:g}%")
+    prob = pulp.LpProblem("Best_Return", pulp.LpMaximize)
+    w = pulp.LpVariable.dicts("w", list(d.index), 0, chunk.max_per_fund)
+    z = pulp.LpVariable.dicts("z", list(d.index), cat="Binary")
+    prob += pulp.lpSum(w[i] * d.at[i, "adj_ret"] for i in d.index)
+    prob += pulp.lpSum(w.values()) == 1
+    for i in d.index:
+        prob += w[i] >= chunk.min_per_fund * z[i]
+        prob += w[i] <= chunk.max_per_fund * z[i]
+    for col, cap in (("Fund Type", chunk.max_per_type),
+                     ("AMC", chunk.max_per_amc)):
+        if col in d.columns and cap < 1:
+            for _, idx in d.groupby(col).groups.items():
+                prob += pulp.lpSum(w[i] for i in idx) <= cap
+    solved = len(d) and pulp.LpStatus[prob.solve(pulp.PULP_CBC_CMD(
+        msg=0, timeLimit=30, threads=1))] == "Optimal"
+    if not solved:
+        return (f"only {len(d)} {limits}, too few to share the money out. "
+                "Raise those limits, or the most allowed per fund, type or AMC.")
+    best = pulp.value(prob.objective)
+    if best < chunk.min_return:
+        return (f"{limits} can return at most {best*100:.2f}% a year; "
+                f"{chunk.min_return*100:.2f}% was asked for. Lower Min Ret%, "
+                "or raise the limits.")
+    return "no feasible portfolio found."
+
+
 def run_pulp_commonality_walk(
     chunks:           list,       # list of duck-typed chunk objects
     universe,                     # pd.DataFrame (already load_and_filter'd)
@@ -5065,8 +5127,8 @@ def run_pulp_commonality_walk(
 
     # ── Pre-compute Gemini-style metrics ──────────────────────────────────
     # Expected_Return: minimum of available CAGRs (most conservative)
-    # std_avg:         mean of available Std_Dev periods (not worst-case)
-    # max_dd_avg:      mean of available Max_DD periods (not worst-case)
+    # std_avg:         largest of the latest Std_Dev periods
+    # max_dd_avg:      largest of the latest Max_DD periods
     # sortino_avg:     mean of available Sortino ratios
     #
     # This matches the Gemini/Canvas algo exactly, rather than using the
@@ -5077,27 +5139,13 @@ def run_pulp_commonality_walk(
     # Expected Return = min of available CAGRs (same as Worst_Exp_Ret_%)
     expected_returns = df["adj_ret"].to_dict()
 
-    # std_avg = mean of Std_Dev_10Y, Std_Dev_5Y, Std_Dev_3Y
-    _std_cols = [c for c in ["Std_Dev_10Y", "Std_Dev_5Y", "Std_Dev_3Y"]
-                 if c in df.columns]
-    if _std_cols:
-        _std_df = df[_std_cols].apply(pd.to_numeric, errors="coerce")
-        df["_pulp_std_avg"] = _std_df.max(axis=1)  # worst-case, matches portfolio_allocator.py
-    else:
-        df["_pulp_std_avg"] = df["adj_std"]  # fallback
+    # The larger of the latest 3, 5 and 10-year figures, as the app shows them.
+    df["_pulp_std_avg"], df["_pulp_dd_avg"] = _latest_risk(df)
     std_avgs = df["_pulp_std_avg"].to_dict()
     # What the objective counts. The limits and floors use the real std_avgs.
     counted_std = dict(zip(funds, _counted_risk(
         df, df["_pulp_std_avg"].values)))
 
-    # max_dd_avg = mean of Max_DD_10Y, Max_DD_5Y, Max_DD_3Y (absolute values)
-    _dd_cols = [c for c in ["Max_DD_10Y", "Max_DD_5Y", "Max_DD_3Y"]
-                if c in df.columns]
-    if _dd_cols:
-        _dd_df = df[_dd_cols].apply(pd.to_numeric, errors="coerce")
-        df["_pulp_dd_avg"] = _dd_df.min(axis=1).abs().fillna(0)  # worst-case (most negative), matches portfolio_allocator.py
-    else:
-        df["_pulp_dd_avg"] = df["adj_dd"].abs()  # fallback
     dd_abs_avgs = df["_pulp_dd_avg"].to_dict()
 
     # sortino_avg = mean of available Sortino ratios (for post-solve reporting)
@@ -5130,8 +5178,18 @@ def run_pulp_commonality_walk(
             fund_amc_groups.setdefault(amc, []).append(i)
 
     all_candidates = []
+    every_fund, every_type, every_amc = funds, fund_type_groups, fund_amc_groups
 
     for chunk_idx, chunk in enumerate(chunks):
+        # Only funds inside this period's limits on a single fund.
+        fund_std = getattr(chunk, "max_fund_std", 0.0) or 0.0
+        fund_dd  = getattr(chunk, "max_fund_dd",  0.0) or 0.0
+        inside = _within_fund_limits(df, fund_std, fund_dd)
+        funds = [i for i in every_fund if inside[i]]
+        fund_type_groups = {k: [i for i in v if inside[i]]
+                            for k, v in every_type.items()}
+        fund_amc_groups  = {k: [i for i in v if inside[i]]
+                            for k, v in every_amc.items()}
         r_target = getattr(chunk, "min_return",   0.0685)
         mf_max   = max_alloc_fund if max_alloc_fund is not None else getattr(chunk, "max_per_fund", 0.08)
         mt_max   = max_alloc_sub  if max_alloc_sub  is not None else getattr(chunk, "max_per_type", 0.24)
@@ -5156,7 +5214,9 @@ def run_pulp_commonality_walk(
               f"fund: [{mf_min*100:.0f}%, {mf_max*100:.0f}%] | "
               f"type≤{mt_max*100:.0f}% | "
               f"amc≤{ma_max*100:.0f}% | "
-              f"max_rms_std≤{max_overall_std*100:.1f}%"
+              f"max_rms_std≤{max_overall_std*100:.1f}% | "
+              f"one fund: std≤{fund_std*100:g}% |dd|≤{fund_dd*100:g}% "
+              f"({len(funds)} of {len(every_fund)} funds)"
               + (f" | min_eq≥{meq*100:.0f}% ({len(_equity_idx)} eq funds)" if meq > 1e-6 else ""))
 
         # ── Calibration P0: derive per-chunk absolute fund std ceiling ────
@@ -5203,6 +5263,9 @@ def run_pulp_commonality_walk(
             _emit(f"    Calibration P0 error ({_ce}) — no hard ceiling applied")
 
         candidates = []
+        if not funds:
+            all_candidates.append(candidates)
+            continue
         previous_port_std = None
         p_idx = 1
         attempts = 0
@@ -5895,8 +5958,8 @@ def interactive_inputs() -> dict:
     max_fund = _prompt("6) Max allocation to any one fund (%)",  7.0,   float)
     max_type = _prompt("7) Max allocation to any fund type (%)", 20.0,  float)
     min_fund = _prompt("8) Min allocation to any selected fund (%, 0=no min)", 1.0, float)
-    max_fstd = _prompt("9) Max std_dev per individual fund (%, 0=no limit)", 1.5, float)
-    max_fdd  = _prompt("10) Max |max_dd| per individual fund (%, 0=no limit)", 1.5, float)
+    max_fstd = _prompt("9) Max std_dev per individual fund (%, 0=no limit)", MAX_FUND_STD_PCT, float)
+    max_fdd  = _prompt("10) Max |max_dd| per individual fund (%, 0=no limit)", MAX_FUND_DD_PCT, float)
     max_amc  = _prompt("11) Max allocation to any one AMC (%, 0=no limit)", 16.0, float)
 
     return dict(
@@ -6041,8 +6104,8 @@ def main():
             max_per_fund = (args.max_per_fund if args.max_per_fund is not None else 7.0)  / 100,
             max_per_type = (args.max_per_type if args.max_per_type is not None else 20.0) / 100,
             min_per_fund = (args.min_per_fund if args.min_per_fund is not None else 1.0)  / 100,
-            max_fund_std = (args.max_fund_std if args.max_fund_std is not None else 1.5)  / 100,
-            max_fund_dd  = (args.max_fund_dd  if args.max_fund_dd  is not None else 1.5)  / 100,
+            max_fund_std = (args.max_fund_std if args.max_fund_std is not None else MAX_FUND_STD_PCT)  / 100,
+            max_fund_dd  = (args.max_fund_dd  if args.max_fund_dd  is not None else MAX_FUND_DD_PCT)  / 100,
             max_per_amc  = (args.max_per_amc  if args.max_per_amc  is not None else 16.0) / 100,
         )
     else:

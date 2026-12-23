@@ -138,14 +138,13 @@ class OptimizationReportDialog(QDialog):
         chunks  = self.state.allocation_chunks or []
         n_trans = len(self.gp.transition_years()) if self.gp else 0
         mode    = getattr(self.state, "allocation_mode", "singular")
-        spread  = getattr(self.state, "rebalance_spread_years", 4)
 
         kpi_row.addWidget(_kpi_box("Chunks", str(len(chunks)), "allocation periods", "#2980b9"))
         kpi_row.addWidget(_kpi_box("Mode",
                                    "Singular" if mode == "singular" else "Sticky",
                                    "optimization mode", "#8e44ad"))
         kpi_row.addWidget(_kpi_box("Transition Years", str(n_trans),
-                                   f"glide spread = {spread}yr", "#27ae60"))
+                                   "years the mix changes", "#27ae60"))
         flat = self.gp.is_flat() if self.gp else True
         kpi_row.addWidget(_kpi_box("Glide Path",
                                    "Flat" if flat else "Dynamic",

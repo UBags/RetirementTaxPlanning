@@ -97,14 +97,3 @@ def test_a_saved_one_portfolio_plan_opens_in_the_only_mode_offered(
     qtbot.addWidget(w)
     w._open_project()
     assert {x.allocation_mode for x in w.scenarios} == {"chunked_sticky"}
-
-
-def test_the_glide_path_dialog_keeps_the_mode(qtbot):
-    from swp_planner.core.models import default_state
-    from swp_planner.gui.dialogs import GlidePathParametersDialog
-    s = default_state()
-    d = GlidePathParametersDialog(s)
-    qtbot.addWidget(d)
-    d.spin_spread.setValue(6)
-    d._save()
-    assert (s.allocation_mode, s.rebalance_spread_years) == ("chunked_sticky", 6)

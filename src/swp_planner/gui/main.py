@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from swp_planner.config.chunk_defaults import MAX_FUND_DD_PCT, MAX_FUND_STD_PCT
 from swp_planner.core.engine import (
     FundWithdrawalDetail,
     MonthlyRow,
@@ -1092,7 +1093,6 @@ class MainWindow(QMainWindow):
         root.addLayout(top)
 
         # ── Outer 4-scenario tab widget ───────────────────────────────────
-        from PySide6.QtWidgets import QButtonGroup, QRadioButton
         self.outer_tabs = QTabWidget()
         self.outer_tabs.currentChanged.connect(self._on_scenario_changed)
         root.addWidget(self.outer_tabs)
@@ -1118,66 +1118,6 @@ class MainWindow(QMainWindow):
             stbar.addWidget(btn_run)
 
             stbar.addSpacing(12)
-
-            from PySide6.QtWidgets import QFrame
-            # ── Optimizer method radio buttons (framed) ───────────────────
-            opt_frame = QFrame()
-            opt_frame.setFrameShape(QFrame.Shape.StyledPanel)
-            opt_frame.setStyleSheet(
-                "QFrame { background: #f0f8ee; border: 1px solid #a8d5a2;"
-                " border-radius: 4px; padding: 2px 6px; }")
-            opt_lay = QHBoxLayout(opt_frame)
-            opt_lay.setContentsMargins(6, 2, 6, 2)
-            opt_lay.setSpacing(8)
-            opt_lbl = QLabel("<b>Optimizer:</b>")
-            opt_lbl.setStyleSheet("border: none; background: transparent;")
-            opt_lay.addWidget(opt_lbl)
-
-            opt_method_group = QButtonGroup(scenario_w)
-            rb_pulp = QRadioButton("PuLP method")
-            rb_pulp.setStyleSheet("border: none; background: transparent;")
-            rb_pulp.setToolTip(
-                "<b>PuLP Commonality Walk</b><br>"
-                "Minimises portfolio std_dev via PuLP CBC MILP solver.<br>"
-                "Maximises cross-chunk fund overlap (~60% common to all chunks).<br>"
-                "Produces lower risk and better rebalancing efficiency.")
-            rb_homegrown = QRadioButton("Home-grown method")
-            rb_homegrown.setStyleSheet("border: none; background: transparent;")
-            rb_homegrown.setToolTip(
-                "<b>Home-grown α-blending / Frontier Walk</b><br>"
-                "Original method: generates candidates via λ-blending or<br>"
-                "frontier walk, scores combinations by quality-weighted overlap.")
-            opt_method_group.addButton(rb_pulp, 0)
-            opt_method_group.addButton(rb_homegrown, 1)
-            # Default to PuLP
-            _use_pulp = True
-            if self.scenarios[si].allocation_params:
-                _use_pulp = self.scenarios[si].allocation_params.get(
-                    "pulp_commonality", True)
-            if _use_pulp:
-                rb_pulp.setChecked(True)
-            else:
-                rb_homegrown.setChecked(True)
-            opt_method_group.buttonToggled.connect(self._on_opt_method_changed)
-            opt_lay.addWidget(rb_pulp)
-            opt_lay.addWidget(rb_homegrown)
-            stbar.addWidget(opt_frame)
-
-            stbar.addSpacing(6)
-            lbl_spread = QLabel("Spread:")
-            stbar.addWidget(lbl_spread)
-            spin_spread = QSpinBox()
-            spin_spread.setRange(2, 10)
-            spin_spread.setValue(self.scenarios[si].rebalance_spread_years)
-            spin_spread.setFixedWidth(50)
-            spin_spread.setToolTip(
-                "Glide-path rebalancing spread in years.\n"
-                "Rebalancing is distributed over this many years around each\n"
-                "chunk boundary, reducing tax incidence vs a cliff rebalance.")
-            spin_spread.valueChanged.connect(self._on_spread_changed)
-            stbar.addWidget(spin_spread)
-
-            stbar.addSpacing(8)
             chk_tax = QCheckBox("Minimise taxes")
             chk_tax.setChecked(False)
             chk_tax.setToolTip(
@@ -1230,9 +1170,6 @@ class MainWindow(QMainWindow):
             self._stabs[si] = tabs_dict
             self._swidgets[si] = {
                 'btn_run': btn_run,
-                'rb_pulp': rb_pulp, 'rb_homegrown': rb_homegrown,
-                'opt_method_group': opt_method_group,
-                'lbl_spread': lbl_spread, 'spin_spread': spin_spread,
                 'chk_tax_optimise': chk_tax,
                 'inner_tabs': inner_tabs,
             }
@@ -1328,11 +1265,6 @@ class MainWindow(QMainWindow):
         # Also alias per-scenario widgets so existing code works
         sw = self._swidgets[si]
         self.btn_run = sw['btn_run']
-        self.rb_pulp = sw['rb_pulp']
-        self.rb_homegrown = sw['rb_homegrown']
-        self._opt_method_group = sw['opt_method_group']
-        self.lbl_spread = sw['lbl_spread']
-        self.spin_spread = sw['spin_spread']
         self.chk_tax_optimise = sw['chk_tax_optimise']
         self.tabs = sw['inner_tabs']
 
@@ -1348,27 +1280,6 @@ class MainWindow(QMainWindow):
             self.lbl_fd_rate.setText("  " + " | ".join(parts))
         else:
             self.lbl_fd_rate.setText(f"  {self.state.fd_rate*100:.2f}%")
-
-    def _on_opt_method_changed(self, btn, checked: bool):
-        if not checked:
-            return
-        if self.state.allocation_params is None:
-            self.state.allocation_params = {}
-        # id 0 = PuLP, id 1 = home-grown
-        group = btn.group()
-        btn_id = group.id(btn) if group else -1
-        use_pulp = (btn_id == 0)
-        self.state.allocation_params["pulp_commonality"] = use_pulp
-        print(f"[OPT-DIAG] _on_opt_method_changed: "
-              f"btn_id={btn_id}, use_pulp={use_pulp}, "
-              f"btn.text()={btn.text()!r}, "
-              f"scenario_idx={self._active_scenario_idx}, "
-              f"state id={id(self.state)}, "
-              f"allocation_params={self.state.allocation_params!r}",
-              flush=True)
-
-    def _on_spread_changed(self, value: int):
-        self.state.rebalance_spread_years = value
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -1444,14 +1355,11 @@ class MainWindow(QMainWindow):
         from swp_planner.gui.dialogs import GlidePathParametersDialog
         dlg = GlidePathParametersDialog(self.state, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            # State already updated inside _save(); sync toolbar widgets too
-            self.spin_spread.setValue(self.state.rebalance_spread_years)
             # Persist BI tolerances so the next optimization picks them up
             tols = dlg.get_tolerances()
             self.state.bi_tolerances = tols
             self.statusBar().showMessage(
                 f"Glide-path parameters saved — "
-                f"spread={self.state.rebalance_spread_years}yr, "
                 f"tolerances: ret={tols['return']*100:.3f}pp "
                 f"std={tols['std_dev']*100:.3f}pp "
                 f"dd={tols['max_dd']*100:.3f}pp"
@@ -2860,7 +2768,6 @@ class MainWindow(QMainWindow):
             # Sync all per-scenario widgets to defaults
             for si in range(4):
                 sw = self._swidgets[si]
-                sw['spin_spread'].setValue(4)
                 sw['chk_tax_optimise'].setChecked(False)
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
@@ -2893,13 +2800,9 @@ class MainWindow(QMainWindow):
                 for i in range(1, 4):
                     self.scenarios[i] = _copy.deepcopy(s0)
                 self.outer_tabs.setCurrentIndex(0)
-            # Sync per-scenario widgets
-            for si in range(4):
-                sw = self._swidgets[si]
-                s = self.scenarios[si]
-                # The app no longer offers the one-portfolio mode.
+            # The app no longer offers the one-portfolio mode.
+            for s in self.scenarios:
                 s.allocation_mode = "chunked_sticky"
-                sw['spin_spread'].setValue(s.rebalance_spread_years)
             # Reset results
             self._scenario_results = [None, None, None, None]
             self._scenario_yearly  = [None, None, None, None]
@@ -3602,8 +3505,8 @@ class AllocateCapitalDialog(QDialog):
         "max_per_type":    24.0,
         "min_per_fund":    2.0,
         "min_history":     7,
-        "max_fund_std":    1.5,
-        "max_fund_dd":     1.5,
+        "max_fund_std":    MAX_FUND_STD_PCT,
+        "max_fund_dd":     MAX_FUND_DD_PCT,
         "max_per_amc":     16.0,
         "min_equity_frac": 0.0,
     })
@@ -3632,6 +3535,8 @@ class AllocateCapitalDialog(QDialog):
         ("max_per_amc",     "Max/AMC%",    "float", 1.0, 100.0,  1),
         ("min_equity_frac", "Min Eq%",     "float", 0.0, 100.0,  0),
         ("min_history",     "Min Hist Y",  "int",   1,    30,    0),
+        ("max_fund_std",    "FStd%≤",      "float", 0.0,  10.0,  2),
+        ("max_fund_dd",     "FDD%≤",       "float", 0.0,  10.0,  2),
     ]
 
     # Default values when switching to coarse mode (slightly different defaults)
@@ -3645,8 +3550,8 @@ class AllocateCapitalDialog(QDialog):
         "max_per_type":    24.0,
         "min_per_fund":    2.0,
         "min_history":     7,
-        "max_fund_std":    1.5,      # kept for JSON compat
-        "max_fund_dd":     1.5,      # kept for JSON compat
+        "max_fund_std":    MAX_FUND_STD_PCT,
+        "max_fund_dd":     MAX_FUND_DD_PCT,
         "max_per_amc":     16.0,
         "min_equity_frac": 0.0,
     })
@@ -3691,10 +3596,12 @@ class AllocateCapitalDialog(QDialog):
             "  • Min expected return (%)\n"
             "  • Max allocation per fund (%)\n"
             "  • Min allocation per fund (%)\n"
-            "  • Max allocation per AMFI sub-category (%)\n\n"
+            "  • Max allocation per AMFI sub-category (%)\n"
+            "  • Highest volatility (FStd%) and worst fall (FDD%) for any\n"
+            "    one fund, on the figures View Fund Selection shows; 0 = no limit\n\n"
             "The optimizer will automatically minimise portfolio variance\n"
             "and drawdown while meeting your return target.\n"
-            "Std dev and max drawdown limits are determined by the optimizer.")
+            "The optimizer sets the limits for the portfolio as a whole.")
         self._radio_fine.setToolTip(
             "You specify all parameters explicitly:\n"
             "  • Min return, Max std dev, Max drawdown\n"
@@ -3728,40 +3635,6 @@ class AllocateCapitalDialog(QDialog):
         )
         self.w_bonus.setFixedWidth(80)
         top.addWidget(self.w_bonus)
-
-        top.addSpacing(30)
-        from PySide6.QtWidgets import QCheckBox
-        self.chk_frontier = QCheckBox("Frontier walk")
-        self.chk_frontier.setToolTip(
-            "Use progressive risk-floor approach instead of α-blending\n"
-            "for candidate generation.  Produces more diverse portfolios\n"
-            "by forcing each candidate to have strictly higher risk than\n"
-            "the previous one."
-        )
-        self.chk_frontier.setChecked(True)
-        top.addWidget(self.chk_frontier)
-
-        # ── Risk reference radio buttons (only relevant when frontier walk on) ──
-        from PySide6.QtWidgets import QButtonGroup, QRadioButton
-        top.addSpacing(20)
-        self._risk_ref_group = QButtonGroup(self)
-        self.rb_portfolio = QRadioButton("3×std / 10×dd portfolio ref")
-        self.rb_portfolio.setToolTip(
-            "Cap per-fund std at 3× P0's portfolio weighted-avg std.\n"
-            "Cap per-fund dd at 10× (loose safety net — std is the\n"
-            "binding constraint, dd just prevents runaways)."
-        )
-        self.rb_pct75 = QRadioButton("2×std / 10×dd 75th pctl ref")
-        self.rb_pct75.setToolTip(
-            "Cap per-fund std at 2× the 75th percentile of P0's\n"
-            "selected fund stds.  Cap per-fund dd at 10× (loose).\n"
-            "Tighter std control than portfolio mode."
-        )
-        self._risk_ref_group.addButton(self.rb_portfolio, 0)
-        self._risk_ref_group.addButton(self.rb_pct75, 1)
-        self.rb_portfolio.setChecked(True)  # default
-        top.addWidget(self.rb_portfolio)
-        top.addWidget(self.rb_pct75)
 
         top.addStretch()
         layout.addLayout(top)
@@ -3970,6 +3843,18 @@ class AllocateCapitalDialog(QDialog):
                 "  ⚠  Could not read fund count from metrics CSV"
             )
 
+    @staticmethod
+    def _chunks_from(params: dict) -> list:
+        """A saved plan's periods. Coarse plans saved before the limits on a
+        single fund worked carry 1.5 for both, which nobody could see or
+        change; those take the defaults instead."""
+        chunks = [dict(c) for c in params["chunks"]]
+        if not params.get("fund_limits_set") and params.get("mode") != "fine":
+            for c in chunks:
+                c.pop("max_fund_std", None)
+                c.pop("max_fund_dd", None)
+        return chunks
+
     def _load_saved_params(self):
         """Load allocation params from state.allocation_params if available."""
         params = getattr(self.state, 'allocation_params', None)
@@ -3986,7 +3871,7 @@ class AllocateCapitalDialog(QDialog):
         else:
             self._radio_coarse.setChecked(True)
         if "chunks" in params and params["chunks"]:
-            self._rebuild_chunk_table(saved_mode, params["chunks"])
+            self._rebuild_chunk_table(saved_mode, self._chunks_from(params))
 
     def _on_copy_from(self, combo_idx):
         """Copy allocation params from another scenario into this dialog."""
@@ -4016,8 +3901,7 @@ class AllocateCapitalDialog(QDialog):
         else:
             self._radio_coarse.setChecked(True)
         if "chunks" in params:
-            import copy as _copy
-            self._rebuild_chunk_table(copied_mode, _copy.deepcopy(params["chunks"]))
+            self._rebuild_chunk_table(copied_mode, self._chunks_from(params))
         self._cmb_copy.setCurrentIndex(0)
         self._log(f"Copied allocation parameters from Option {source_idx+1}")
 
@@ -4052,13 +3936,9 @@ class AllocateCapitalDialog(QDialog):
             "commonality_bonus": round(self.w_bonus.value() / 100.0, 6),
             "chunks":            chunks,
             "mode":              mode,
+            "pulp_commonality":  True,
+            "fund_limits_set":   True,   # see _chunks_from
         }
-
-        # Carry forward optimizer method choice from current state
-        # (set by the PuLP/Home-grown radio group)
-        _cur = getattr(self.state, 'allocation_params', None) or {}
-        if "pulp_commonality" in _cur:
-            params["pulp_commonality"] = _cur["pulp_commonality"]
 
         # Persist to state so it survives project save/load
         import copy as _copy
@@ -4090,24 +3970,9 @@ class AllocateCapitalDialog(QDialog):
             "--commonality-bonus", str(round(self.w_bonus.value() / 100.0, 6)),
             "--chunks-file",       chunks_file,
             "--mode",              mode,
+            "--pulp-commonality",
         )
-        # Determine optimizer method from state (set by PuLP/Home-grown radio)
-        _ap = getattr(self.state, 'allocation_params', None) or {}
-        _use_pulp = _ap.get("pulp_commonality", True)  # default to PuLP
-
-        if _use_pulp:
-            cmd.append("--pulp-commonality")
-            self._log("[OPT-DIAG] CLI: using --pulp-commonality")
-        elif self.chk_frontier.isChecked():
-            cmd.append("--frontier-walk")
-            if self.rb_pct75.isChecked():
-                cmd.extend(["--risk-ref", "pct75"])
-            else:
-                cmd.extend(["--risk-ref", "portfolio"])
-            self._log("[OPT-DIAG] CLI: using --frontier-walk")
-        else:
-            self._log("[OPT-DIAG] CLI: using home-grown α-blending (no flag)")
-        self._log(f"[OPT-DIAG] state.allocation_params={_ap!r}")
+        self._log_start = len(self.log_area.toPlainText())
         self._log(f"\n$ {' '.join(cmd)}\n")
         self.btn_run.setEnabled(False)
         self.btn_ok.setEnabled(False)
@@ -4173,7 +4038,11 @@ class AllocateCapitalDialog(QDialog):
                 f"Use File → Save to persist the full project."
             )
         else:
-            msg = err or f"Process exited with code {returncode}"
+            said = self.log_area.toPlainText()[self._log_start:].splitlines()
+            failed = [x.split("✗", 1)[1].strip() for x in said
+                      if x.strip().startswith("✗  Years")]
+            msg = (err or "\n\n".join(failed)
+                   or f"Process exited with code {returncode}")
             self._log(f"\n✗ Error: {msg}")
             QMessageBox.critical(self, "Allocation Error", msg)
 

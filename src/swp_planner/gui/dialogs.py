@@ -1300,7 +1300,6 @@ class MonteCarloDialog(QDialog):
 class GlidePathParametersDialog(QDialog):
     """
     Configure and review the sticky-portfolio glide-path settings:
-      • Rebalance spread (years around each chunk boundary to phase turnover)
       • Backward-induction slack tolerances (return / std_dev / max_dd)
       • Live preview of the current GlidePath schedule
     """
@@ -1315,39 +1314,7 @@ class GlidePathParametersDialog(QDialog):
         tabs = QTabWidget()
         main.addWidget(tabs)
 
-        # ── Tab 1: Spread ─────────────────────────────────────────────────────
-        t1 = QWidget()
-        f1 = QVBoxLayout(t1)
-        tabs.addTab(t1, "Spread")
-
-        spread_grp = QGroupBox("Rebalance Spread")
-        sg_layout = QFormLayout(spread_grp)
-        self.spin_spread = QSpinBox()
-        self.spin_spread.setRange(1, 10)
-        self.spin_spread.setValue(state.rebalance_spread_years)
-        self.spin_spread.setSuffix(" year(s)")
-        self.spin_spread.setToolTip(
-            "Number of years over which the portfolio is gradually transitioned "
-            "at each chunk boundary.  Spreading reduces annual tax incidence:\n"
-            "  1 = cliff rebalance (all in one year)\n"
-            "  4 = 25%/yr over 4 years (default)\n"
-            " 10 = very gradual glide\n"
-            "Larger spread → smaller per-year cost but longer transition window."
-        )
-        sg_layout.addRow("Spread (years):", self.spin_spread)
-        spread_note = QLabel(
-            "<i>The glide path interpolates weights linearly from the "
-            "current chunk to the next over this many years on either side of the "
-            "chunk boundary.  The backward-induction optimizer already minimises "
-            "overall turnover; spread further reduces per-year incidence.</i>"
-        )
-        spread_note.setWordWrap(True)
-        spread_note.setStyleSheet("color:#555;font-size:10px;")
-        sg_layout.addRow("", spread_note)
-        f1.addWidget(spread_grp)
-        f1.addStretch()
-
-        # ── Tab 2: Backward-Induction Tolerances ─────────────────────────────
+        # ── Tab 1: Backward-Induction Tolerances ─────────────────────────────
         t2 = QWidget()
         f2 = QVBoxLayout(t2)
         tabs.addTab(t2, "Backward-Induction Tolerances")
@@ -1403,7 +1370,7 @@ class GlidePathParametersDialog(QDialog):
         f2.addWidget(tol_grp)
         f2.addStretch()
 
-        # ── Tab 3: Current Glide Path Preview ─────────────────────────────────
+        # ── Tab 2: Current Glide Path Preview ─────────────────────────────────
         t3 = QWidget()
         f3 = QVBoxLayout(t3)
         tabs.addTab(t3, "Current Glide Path Preview")
@@ -1496,7 +1463,6 @@ class GlidePathParametersDialog(QDialog):
         layout.addWidget(note)
 
     def _save(self):
-        self.state.rebalance_spread_years = self.spin_spread.value()
         self.state.bi_tolerances = {
             "return":  self.spin_tol_ret.value() / 100.0,
             "std_dev": self.spin_tol_std.value() / 100.0,
@@ -1537,7 +1503,6 @@ class RebalancingConstraintsDialog(QDialog):
         # ── Header ────────────────────────────────────────────────────────────
         gp = state.glide_path
         header = QLabel(
-            f"<b>Spread:</b> {state.rebalance_spread_years} yr<br>"
             f"<b>Chunks:</b> {len(state.allocation_chunks)}  "
             f"<b>Glide path:</b> "
             + ("Not computed yet" if gp is None
