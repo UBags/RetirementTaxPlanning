@@ -124,9 +124,9 @@ class FundAllocationDialog(QDialog):
         # Tooltips on the 3 "used" columns so users understand what they represent
         _used_tips = {
             "CAGR Used%": (
-                "min(Avg_CAGR_3Y/5Y/7Y/10Y)\n"
-                "Used by the allocator as the conservative expected return (adj_ret)\n"
-                "and by the engine for per-fund NAV compounding each month."
+                "The return the calculations use for this fund: the lowest of\n"
+                "its rolling 3, 5, 7 and 10-year return figures and, if it is\n"
+                "ticked in My Plan, the 36-month low-high average."
             ),
             "Std Used%":  (
                 "max(Std_Dev_10Y/5Y/3Y) — worst-case rolling std dev.\n"
@@ -220,16 +220,10 @@ class FundAllocationDialog(QDialog):
                 amfi_sub = amfi_sub.split(" - ", 1)[1]
 
             # ── "Used" values: what the allocator and engine actually use ──────
-            # CAGR Used = min(avg_cagr_3/5/7/10): the conservative return the
-            #   allocator maximises against (adj_ret) and the engine uses for
-            #   per-fund NAV compounding.  Same basis as the Yield% in the header.
-            _avg_cagrs = [c for c in (
-                getattr(fund, "avg_cagr_3",  None),
-                getattr(fund, "avg_cagr_5",  None),
-                getattr(fund, "avg_cagr_7",  None),
-                getattr(fund, "avg_cagr_10", None),
-            ) if c is not None and c > 0]
-            _cagr_used_str = f"{min(_avg_cagrs):.2f}%" if _avg_cagrs else "–"
+            # CAGR Used: what the engine compounds this fund at, and the basis
+            #   of the Yield% in the header.
+            _used = fund.expected_return()
+            _cagr_used_str = f"{_used:.2f}%" if _used else "–"
             # Std Used = fund.std_dev = max(Std_Dev_10Y/5Y/3Y) loaded at import:
             #   worst-case rolling std dev; used as adj_std in portfolio constraint
             #   and as per-fund sigma in Monte Carlo.

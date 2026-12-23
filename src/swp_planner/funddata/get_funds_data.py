@@ -93,6 +93,7 @@ from tqdm import tqdm
 
 from swp_planner.funddata import nav_adjust
 from swp_planner.funddata.amfi_format import split_nav_line
+from swp_planner.funddata.fund_list import rows_from_db
 from swp_planner.ingest.nav_store import NavReader, default_dsn
 from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
 
@@ -1755,6 +1756,8 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
         "min_cagr":     float(np.min(cagrs)),
         "pctile_cagr":  _pctile,
         "pctile_used":  _pct,
+        "trough_peak":  (trough_peak_average(cagrs)
+                         if len(cagrs) >= _floor else None),
         # Window end dates, aligned 1:1 with _cagrs below.
         "_cagr_dates":  [str(d.date()) if hasattr(d, "date") else str(d)
                          for d in cagr_dates],
@@ -1766,6 +1769,34 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
         "_stds":  stds_pct,
         "_dds":   dds_pct,
     }
+
+
+def trough_peak_average(cagrs: list) -> Optional[float]:
+    """Average of the first major low of a rolling-return series and the
+    highest value from that low onwards. None for an empty series.
+
+    A low is MAJOR when the series fell at least half of its own range to get
+    there and then won back at least half of it, which passes over the
+    month-to-month wobbles. A series with no such fall uses its lowest value:
+    a young fund whose first reading is the low. One that has fallen and not
+    yet recovered uses the lowest since the fall.
+    """
+    if not cagrs:
+        return None
+    major = (max(cagrs) - min(cagrs)) / 2
+    high, low = cagrs[0], None
+    for i, v in enumerate(cagrs):
+        if low is None:
+            high = max(high, v)
+            if high - v >= major > 0:
+                low = i
+        elif v < cagrs[low]:
+            low = i
+        elif v - cagrs[low] >= major:
+            break
+    if low is None:
+        low = int(np.argmin(cagrs))
+    return float((cagrs[low] + max(cagrs[low:])) / 2)
 
 
 def _max_drawdown(nav: pd.Series) -> float:
@@ -2007,6 +2038,8 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         out[f"Max_Std_Dev_{label}"]  = _r(r.get("max_std_dev"))
         out[f"Worst_Max_DD_{label}"] = _r(r.get("worst_max_dd"))
 
+    out["Trough_Peak_CAGR_3Y"] = _r(rolling["3Y"].get("trough_peak"))
+
     # Side-channel: raw rolling series for chart popup.
     # Stored under "_rolling_series" key — stripped before CSV export.
     out["_rolling_series"] = {
@@ -2205,9 +2238,41 @@ def _write_risk_free_rate(results: list, df_out) -> None:
             "chunk rate = its rung + fd_benchmark_spread")
 
 
+def _load_fund_list(source: str, dsn: str) -> pd.DataFrame:
+    """The funds to analyse, from a CSV or, for "db", from the database.
+
+    Without a usable database, "db" falls back to INPUT_FILE if there is one.
+    """
+    if source != "db":
+        log.info("Fund list: %s", source)
+        return pd.read_csv(source)
+    try:
+        import psycopg2
+        conn = psycopg2.connect(dsn)
+        try:
+            rows = rows_from_db(conn)
+        finally:
+            conn.close()
+        problem = None if rows else (
+            "it holds no funds yet; run scripts/fund_batch.py")
+    except Exception as exc:
+        problem = str(exc).strip()
+    if not problem:
+        log.info("Fund list: the database (%d funds)", len(rows))
+        return pd.DataFrame(rows)
+    if Path(INPUT_FILE).exists():
+        log.warning("Cannot read the fund list from the database: %s. Using "
+                    "%s instead.", problem, INPUT_FILE)
+        return pd.read_csv(INPUT_FILE)
+    log.error("Cannot read the fund list from the database: %s", problem)
+    sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Indian MF Fund Metrics Analyser v4")
-    parser.add_argument("--input",          default=INPUT_FILE,    help="Input CSV")
+    parser.add_argument("--input",          default=INPUT_FILE,
+                        help="CSV of the funds to analyse, or db for every "
+                             "fund in the database that has holdings")
     parser.add_argument("--output",         default=OUTPUT_FILE,   help="Output CSV")
     parser.add_argument("--amfi-map",       default=AMFI_MAP_FILE, help="Pre-built AMFI code map CSV")
     parser.add_argument("--workers",        default=4, type=int,   help="Parallel threads")
@@ -2234,7 +2299,8 @@ def main():
     output_path.parent.mkdir(parents=True, exist_ok=True)
     error_file  = str(output_path.parent / "Fund_Metrics_Errors.csv")
 
-    if not Path(args.input).exists():
+    if ((args.input != "db" or args.build_map_only)
+            and not Path(args.input).exists()):
         log.error("Input file not found: %s", args.input)
         sys.exit(1)
 
@@ -2258,13 +2324,13 @@ def main():
         log.info("No AMFI map file found (%s) – will auto-resolve codes", args.amfi_map)
 
     # ── Load input ────────────────────────────────────────────────────────────
-    raw = pd.read_csv(args.input)
+    raw = _load_fund_list(args.input, args.dsn)
     for col in ("Fund Size", "AMFI Code"):
         if col not in raw.columns:
             raw[col] = np.nan
 
     funds = raw[["Fund Type", "Fund Name", "Fund Size", "AMFI Code"]].copy()
-    log.info("Loaded %d funds from %s", len(funds), args.input)
+    log.info("Loaded %d funds", len(funds))
 
     # ── Drop legacy non-SEBI fund types ───────────────────────────────────────
     # AMFI still carries a handful of entries under pre-2018 scheme categories
@@ -2335,6 +2401,7 @@ def main():
         "Avg_Std_Dev_5Y",
         "Max_Std_Dev_5Y",  "Worst_Max_DD_5Y",
         "Avg_CAGR_3Y",     "Min_CAGR_3Y",     "Pctile_CAGR_3Y",
+        "Trough_Peak_CAGR_3Y",
         "Avg_Std_Dev_3Y",
         "Max_Std_Dev_3Y",  "Worst_Max_DD_3Y",
         "Combined_Ratio_10Y", "Combined_Ratio_7Y",

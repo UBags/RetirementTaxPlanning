@@ -200,4 +200,5 @@ def _state_with_distinctive_values() -> AppState:
         selected_robustness_rank=2,
         bi_tolerances={"return": 0.003},
         allocation_params={"total_money": 1500.0},
+        conservative_36m=True,
     )

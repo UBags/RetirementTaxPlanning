@@ -41,39 +41,10 @@ _ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-from swp_planner.fund_filters.maturity import has_matured  # noqa: E402
-from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
+from swp_planner.funddata.fund_list import COLUMNS, rows_from_db  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 DEFAULT_DSN = "dbname=RetirementPlanning"
-COLUMNS = ("Fund Type", "Fund Name", "Fund Size", "AMFI Code")
-
-
-def rows_from_db(conn, require_holdings=True, require_code=True):
-    """One row per fund, in category then name order.
-
-    `require_holdings` keeps the metrics list aligned with what has a credit
-    picture; without it the ranker gains funds it can score on performance but
-    not on paper, which is the weaker half of the answer.
-    """
-    where = []
-    if require_code:
-        where.append("f.amfi_scheme_code IS NOT NULL")
-    clause = (" WHERE " + " AND ".join(where)) if where else ""
-    join = ("JOIN LATERAL (SELECT 1 FROM india.fund_holding h "
-            "WHERE h.fund_id = f.fund_id LIMIT 1) x ON TRUE"
-            if require_holdings else "")
-    with conn.cursor() as cur:
-        cur.execute(f"""
-            SELECT COALESCE(f.category, ''), COALESCE(f.amfi_name, f.label),
-                   f.amfi_scheme_code
-              FROM india.fund f {join}{clause}
-             ORDER BY 1, 2
-        """)
-        rows = [dict(zip(COLUMNS, (canonical_category(cat), name, "", code)))
-                for cat, name, code in cur.fetchall()
-                if not has_matured(name)]
-    return sorted(rows, key=lambda r: (r["Fund Type"], r["Fund Name"]))
 
 
 def write(rows, path, backup=True):

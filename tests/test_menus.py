@@ -21,7 +21,7 @@ _evaluate_best_chunk _open_plan_period _open_tax_rules
 _open_requirements _open_fd_rate_chunks _open_income _open_windfalls
 _open_huf_withdrawals _open_funds _open_return_rate _open_split
 _open_glide_path_params _open_rebal_constraints _run_sensitivity
-_run_monte_carlo _run_calculations
+_run_monte_carlo _run_calculations _set_conservative
 """.split()
 
 

@@ -1206,6 +1206,13 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
         self._act(m, "FD Rates (tax comparison)...", self._open_fd_rate_chunks)
+        m.addSeparator()
+        self.act_conservative = QAction(
+            "Use conservative returns derived from 36-month rolling window",
+            self, checkable=True)
+        # triggered, not toggled: opening a project ticks it without asking.
+        self.act_conservative.triggered.connect(self._set_conservative)
+        m.addAction(self.act_conservative)
 
         m = mb.addMenu("&2. Fund Data")
         self._act(m, "Fetch Scheme Names...",  self._fetch_scheme_names)
@@ -2280,6 +2287,52 @@ class MainWindow(QMainWindow):
                                      on_done=self._offer_refresh)
         dlg.exec()
 
+    def _set_conservative(self, on: bool):
+        """My Plan's checkbox, for all four options at once."""
+        import copy as _copy
+        old = [_copy.deepcopy(s) for s in self.scenarios]
+        for s in self.scenarios:
+            s.set_conservative_36m(on)
+        held = set().union(*(s.held_funds() for s in self.scenarios))
+        if not held:
+            return
+        have = {f.name for s in self.scenarios for f in s._every_fund()
+                if f.trough_peak_cagr is not None}
+        without = sorted(held - have)
+        if on and len(without) == len(held):
+            QMessageBox.information(
+                self, "Conservative Returns",
+                "Ticked, but nothing has changed yet: your funds' figures "
+                "were fetched before this one existed.\n\n"
+                "Run Fund Data → Fetch Fund Metrics and choose Yes when it "
+                "offers to update your funds.")
+            return
+        text = self._yields_before_and_after(old, self.scenarios)
+        if on and without:
+            text += ("\n\nNo 36-month figure, so these keep their usual "
+                     "return:\n" + "\n".join(without))
+        text += ("\n\nPress Run Calculations on each option to see the "
+                 "effect.\n\nThe funds themselves were chosen without this "
+                 "change. Allocate Capital will take it into account."
+                 if on else
+                 "\n\nPress Run Calculations on each option to see the "
+                 "effect.")
+        QMessageBox.information(self, "Conservative Returns", text)
+
+    @staticmethod
+    def _yields_before_and_after(old, new) -> str:
+        lines = []
+        for i, (a, b) in enumerate(zip(old, new), 1):
+            for x, y in zip(a.allocation_chunks or [a],
+                            b.allocation_chunks or [b]):
+                years = (f"years {x.year_from}–{x.year_to}"
+                         if a.allocation_chunks else "all years")
+                lines.append(f"Option {i}, {years}: "
+                             f"{x.portfolio_yield()*100:.2f}% → "
+                             f"{y.portfolio_yield()*100:.2f}%")
+        return ("Expected return a year, before and after:\n\n"
+                + "\n".join(lines))
+
     def _offer_refresh(self, metrics: Path, parent=None):
         """After a fetch: bring the funds already chosen up to date, keeping
         the funds and the amounts. For a plan that is already invested."""
@@ -2310,18 +2363,8 @@ class MainWindow(QMainWindow):
                                  f"Nothing was changed.\n\n{exc}")
             return
 
-        lines = []
-        for i, (a, b) in enumerate(zip(self.scenarios, new), 1):
-            for x, y in zip(a.allocation_chunks or [a],
-                            b.allocation_chunks or [b]):
-                years = (f"years {x.year_from}–{x.year_to}"
-                         if a.allocation_chunks else "all years")
-                lines.append(f"Option {i}, {years}: "
-                             f"{x.portfolio_yield()*100:.2f}% → "
-                             f"{y.portfolio_yield()*100:.2f}%")
+        text = self._yields_before_and_after(self.scenarios, new)
         self.scenarios[:] = new
-        text = ("Expected return a year, before and after:\n\n"
-                + "\n".join(lines))
         if old_names:
             text += ("\n\nNot in the new file, so these keep their old "
                      "figures:\n" + "\n".join(sorted(old_names)))
@@ -2548,7 +2591,9 @@ class MainWindow(QMainWindow):
                                              "treynor", "max_dd", "beta",
                                              "combined_ratio", "cagr_1", "cagr_3",
                                              "cagr_5", "cagr_10", "worst_exp_ret",
-                                             "amfi_fund_type"):
+                                             "amfi_fund_type",
+                                             "trough_peak_cagr",
+                                             "use_trough_peak"):
                                     setattr(new_f, attr, getattr(uf, attr))
                                 break
                         ac.funds.append(new_f)
@@ -2800,6 +2845,7 @@ class MainWindow(QMainWindow):
                 sw['chk_tax_optimise'].setChecked(False)
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
+            self.act_conservative.setChecked(self.state.conservative_36m)
 
     def _open_project(self):
         start_dir = str(self.output_dir)
@@ -2840,6 +2886,11 @@ class MainWindow(QMainWindow):
                 self.output_dir = project_dir
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
+            # One setting for all four, whatever a hand-edited file says.
+            on = self.state.conservative_36m
+            for s in self.scenarios:
+                s.set_conservative_36m(on)
+            self.act_conservative.setChecked(on)
             inv = self.state.investment_date
             self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
             self.statusBar().showMessage(f"Loaded: {path}")
@@ -3327,7 +3378,7 @@ class FetchFundMetricsDialog(QDialog):
     """
     Dialog for  Fund Data → Fetch Fund Metrics.
 
-    1. User picks an input CSV (must contain at least Fund Type and Fund Name columns).
+    1. The funds are the ones in the database (get_funds_data --input db).
     2. Output is written to  <output_dir>/Fund_Metrics_Output.csv.
     3. get_funds_data.py is invoked as a subprocess; live log is shown in a text area.
     4. Optional: number of worker threads (default 4).
@@ -3343,20 +3394,8 @@ class FetchFundMetricsDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        # ── Input file row ────────────────────────────────────────────────────
         layout.addWidget(QLabel(
-            "Select the input CSV file listing funds to analyse.\n"
-            "Required columns: <b>Fund Type</b>, <b>Fund Name</b>  "
-            "(optional: Fund Size, AMFI Code).",
-        ))
-        row1 = QHBoxLayout()
-        self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Path to input CSV…")
-        row1.addWidget(self.input_edit)
-        btn_browse = QPushButton("Browse…")
-        btn_browse.clicked.connect(self._browse_input)
-        row1.addWidget(btn_browse)
-        layout.addLayout(row1)
+            "Works out the figures for every fund in your database."))
 
         # ── Workers spinner ───────────────────────────────────────────────────
         row2 = QHBoxLayout()
@@ -3397,61 +3436,19 @@ class FetchFundMetricsDialog(QDialog):
 
         self._worker = None
 
-    def _browse_input(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Fund Input CSV", "",
-            "CSV files (*.csv);;All Files (*)")
-        if path:
-            self.input_edit.setText(path)
-            self._validate_input(path)
-
-    def _validate_input(self, path: str) -> bool:
-        """Check that the file has the required columns; show warning if not."""
-        try:
-            import csv as _csv
-            with open(path, newline="", encoding="utf-8-sig") as f:
-                reader = _csv.reader(f)
-                headers = [h.strip() for h in next(reader)]
-            required = {"Fund Type", "Fund Name"}
-            missing  = required - set(headers)
-            if missing:
-                QMessageBox.warning(
-                    self, "Missing Columns",
-                    f"The selected file is missing required column(s):\n"
-                    f"  {', '.join(sorted(missing))}\n\n"
-                    f"Found columns: {', '.join(headers)}"
-                )
-                return False
-            self._log(f"✓ Input validated: {len(headers)} columns found.")
-            return True
-        except Exception as exc:
-            QMessageBox.warning(self, "Validation Error", str(exc))
-            return False
-
     def _log(self, text: str):
         self.log_area.append(text)
         sb = self.log_area.verticalScrollBar()
         sb.setValue(sb.maximum())
 
     def _run(self):
-        input_path = self.input_edit.text().strip()
-        if not input_path:
-            QMessageBox.warning(self, "No Input", "Please select an input CSV file.")
-            return
-        if not Path(input_path).exists():
-            QMessageBox.warning(self, "Not Found",
-                                f"File not found:\n{input_path}")
-            return
-        if not self._validate_input(input_path):
-            return
-
         output_path = str(self.output_dir / "Fund_Metrics_Output.csv")
         error_path  = str(self.output_dir / "Fund_Metrics_Errors.csv")
 
         # Build command: run get_funds_data as a module under the same interpreter
         cmd = module_command(
             "swp_planner.funddata.get_funds_data",
-            "--input",   input_path,
+            "--input",   "db",
             "--output",  output_path,
             "--workers", str(self.workers_spin.value()),
         )
@@ -3880,6 +3877,7 @@ class AllocateCapitalDialog(QDialog):
             "--chunks-file",       chunks_file,
             "--mode",              "coarse",
             "--pulp-commonality",
+            *(["--conservative-36m"] if self.state.conservative_36m else []),
         )
         self._log_start = len(self.log_area.toPlainText())
         self._log(f"\n$ {' '.join(cmd)}\n")

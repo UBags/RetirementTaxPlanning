@@ -203,7 +203,8 @@ def drop_weak_credit(df: pd.DataFrame, min_credit: float,
 
 def load_and_filter(csv_path: str, min_history_months: int,
                     category_quality: bool = False,
-                    min_credit: float = 0.0) -> pd.DataFrame:
+                    min_credit: float = 0.0,
+                    conservative_36m: bool = False) -> pd.DataFrame:
     """
     Load Fund_Metrics_Output.csv and return eligible funds with working columns:
       adj_ret  – Worst_Exp_Ret_% as decimal (e.g. 0.0685)
@@ -222,6 +223,8 @@ def load_and_filter(csv_path: str, min_history_months: int,
     QUALITY_RISK_DISCOUNT in every objective that minimises risk.
 
     min_credit: see drop_weak_credit; 0 is off.
+
+    conservative_36m: Trough_Peak_CAGR_3Y also counts towards adj_ret.
     """
     df = pd.read_csv(csv_path)
     print(f"  Input CSV: {Path(csv_path).resolve()}")
@@ -250,6 +253,15 @@ def load_and_filter(csv_path: str, min_history_months: int,
         for c in _ret_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df["adj_ret"] = df[_ret_cols].min(axis=1)
+    if conservative_36m:
+        if "Trough_Peak_CAGR_3Y" not in df.columns:
+            raise RuntimeError(
+                "Conservative 36-month returns are on, but this metrics file "
+                "was made before that figure existed. Run Fetch Fund Metrics "
+                "again.")
+        _tp = pd.to_numeric(df["Trough_Peak_CAGR_3Y"], errors="coerce")
+        df["adj_ret"] = pd.concat([df["adj_ret"], _tp], axis=1).min(axis=1)
+        print("  Returns: the 36-month low-high average also counts")
 
     # adj_std: worst-case std dev = max of Max_Std_Dev rolling columns (3Y/5Y/7Y/10Y).
     # Max_Std_Dev_XY is the highest std dev seen in any rolling XY window,
@@ -1828,6 +1840,7 @@ def allocate_chunks(
     pulp_max_std:      float = 2.5,      # stop ceiling for PuLP walk (%)
     category_quality:  bool  = None,     # None = as the configuration says
     min_credit:        float = None,     # None = as the configuration says
+    conservative_36m:  bool  = False,    # see load_and_filter
 ) -> list:
     """
     Multi-chunk portfolio allocation using the generate-and-select approach:
@@ -1898,7 +1911,7 @@ def allocate_chunks(
     min_hist_months = max(int(c["min_history"]) * 12 for c in chunks)
     df = load_and_filter(input_csv, min_hist_months,
                          use_category_quality(category_quality),
-                         min_credit_score(min_credit))
+                         min_credit_score(min_credit), conservative_36m)
 
     if len(df) == 0:
         msg = "No eligible funds after history filter."
@@ -3517,6 +3530,7 @@ def _fund_list_to_df(funds: list) -> pd.DataFrame:
                       if c is not None and c > 0]
             cagr = min(_cagrs) if _cagrs else 7.0
             ret  = cagr / 100.0
+        ret = f.cautious(ret * 100.0) / 100.0
 
         # FundEntry holds std_dev as a %, max_dd as a fraction
         std = f.std_dev / 100.0 if f.std_dev > 0 else 0.01
@@ -6014,6 +6028,10 @@ def main():
                         help="Leave out funds whose debt scores under this, "
                              "0-100; 0 is off (default: min_credit_score in "
                              "the configuration, else off)")
+    parser.add_argument("--conservative-36m", action="store_true",
+                        help="Count the average of the 36-month rolling "
+                             "return's first major low and the high after it "
+                             "among each fund's return candidates")
     parser.add_argument("--risk-ref",           default="portfolio",
                         choices=["portfolio", "pct75"],
                         help="Risk reference method for frontier walk: "
@@ -6072,6 +6090,7 @@ def main():
             pulp_max_std      = args.pulp_max_std,
             category_quality  = args.category_quality,
             min_credit        = args.min_credit,
+            conservative_36m  = args.conservative_36m,
         )
 
         n_ok   = sum(1 for r in results if r.get("success"))
@@ -6112,7 +6131,8 @@ def main():
     print(f"  History filter: >= {params['min_history']} years ({min_hist_months} months)")
     df = load_and_filter(args.input, min_hist_months,
                          use_category_quality(args.category_quality),
-                         min_credit_score(args.min_credit))
+                         min_credit_score(args.min_credit),
+                         args.conservative_36m)
 
     if len(df) == 0:
         print("  ERROR: No eligible funds. Try reducing --min-history.")

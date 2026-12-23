@@ -262,6 +262,12 @@ class FundEntry:
     pctile_cagr_5: Optional[float] = None
     pctile_cagr_7: Optional[float] = None
     pctile_cagr_10: Optional[float] = None
+    # Average of the first major low of the 36-month rolling return and the
+    # high after it, in percent (get_funds_data.trough_peak_average).
+    trough_peak_cagr: Optional[float] = None
+    # Whether that figure is a candidate. AppState.set_conservative_36m()
+    # sets it on every fund of the plan.
+    use_trough_peak: bool = False
     # Conservative-mode return: Worst_Exp_Ret_% from fund analyser
     # = min historical rolling CAGR minus STT adjustment (annualised %).
     # None when fund metrics haven't been imported yet.
@@ -296,6 +302,9 @@ class FundEntry:
              rolling columns entirely.
           4. `default`.
 
+        The 36-month low-high average, when in use, then lowers that figure
+        if it is smaller: see cautious().
+
         Returns None rather than guessing when nothing is available and no
         default is given; callers that need a number pass one.
         """
@@ -308,8 +317,15 @@ class FundEntry:
         ):
             usable = [c for c in tier if c is not None and c > 0]
             if usable:
-                return min(usable)
-        return default
+                return self.cautious(min(usable))
+        return self.cautious(default)
+
+    def cautious(self, pct: Optional[float]) -> Optional[float]:
+        """`pct`, or the 36-month low-high average if in use and smaller."""
+        extra = self.trough_peak_cagr
+        if not self.use_trough_peak or extra is None or extra <= 0:
+            return pct
+        return extra if pct is None else min(pct, extra)
 
 @dataclass
 class OtherIncome:
@@ -581,6 +597,10 @@ class AppState:
     #                    induction minimises turnover between adjacent chunks.
     allocation_mode: str = "chunked_sticky"
 
+    # My Plan → Use conservative returns derived from 36-month rolling window.
+    # Change it with set_conservative_36m().
+    conservative_36m: bool = False
+
     # Number of years centred on each chunk boundary over which the glide-path
     # interpolation spreads the rebalance.  Only used in Mode B.
     rebalance_spread_years: int = 4
@@ -811,7 +831,7 @@ class AppState:
             "huf_annual_requirements",
             "allocation_mode", "rebalance_spread_years",
             "selected_robustness_rank", "bi_tolerances",
-            "allocation_params",
+            "allocation_params", "conservative_36m",
         }
         d = {k: v for k, v in d.items() if k in known_keys}
 
@@ -843,6 +863,7 @@ class AppState:
             selected_robustness_rank=int(d.get("selected_robustness_rank", 0)),
             bi_tolerances=d.get("bi_tolerances", None),
             allocation_params=d.get("allocation_params", None),
+            conservative_36m=bool(d.get("conservative_36m", False)),
         )
         # ── Migration: populate missing chunks from older save files ─────
         # These span the whole plan, so they are keyed to the horizon rather
@@ -1058,6 +1079,7 @@ class AppState:
             pc5  = _f("Pctile_CAGR_5Y");  fund.pctile_cagr_5  = (pc5  * 100) if pc5  is not None else None
             pc7  = _f("Pctile_CAGR_7Y");  fund.pctile_cagr_7  = (pc7  * 100) if pc7  is not None else None
             pc10 = _f("Pctile_CAGR_10Y"); fund.pctile_cagr_10 = (pc10 * 100) if pc10 is not None else None
+            tp3 = _f("Trough_Peak_CAGR_3Y"); fund.trough_peak_cagr = (tp3 * 100) if tp3 is not None else None
             # The AMFI regulatory sub-category. Present in column 1 of the CSV
             # since the beginning and never read until now, so amfi_fund_type
             # was always None -- which is why liquid funds had to be
@@ -1081,7 +1103,37 @@ class AppState:
             for f in ac.funds:
                 if _update_fund(f):
                     updated_names.add(f.name)
+        for f in self._every_fund():
+            f.use_trough_peak = self.conservative_36m
         return len(updated_names)
+
+    def _every_fund(self) -> List["FundEntry"]:
+        return [f for fs in [self.funds] + [ac.funds for ac in
+                self.allocation_chunks] for f in fs]
+
+    def _rates_from_funds(self) -> list:
+        """(return rate row, the yield function it came from), for the rows
+        that follow the funds rather than a rate someone typed in."""
+        auto = []
+        periods = self.allocation_chunks
+        for r in self.return_chunks if periods else ():
+            ac = next((c for c in periods
+                       if c.year_from <= r.year_from <= c.year_to), periods[-1])
+            source = next((y for y in (ac.optimized_yield, ac.portfolio_yield)
+                           if abs(y() - r.annual_return) < 5e-5), None)
+            if source:
+                auto.append((r, source))
+        return auto
+
+    def set_conservative_36m(self, on: bool) -> None:
+        """Add the 36-month low-high average to every fund's return
+        candidates, or take it out. Rates that came from the funds follow."""
+        auto = self._rates_from_funds()
+        self.conservative_36m = bool(on)
+        for f in self._every_fund():
+            f.use_trough_peak = self.conservative_36m
+        for r, source in auto:
+            r.annual_return = source()
 
     def held_funds(self) -> set:
         """Names of the funds with money in them, in any period."""
@@ -1103,19 +1155,8 @@ class AppState:
                             for kind in ("Pctile", "Avg")
                             for w in ("3Y", "5Y", "7Y", "10Y"))}
 
-        auto = []       # (rate row, the yield function it came from)
-        periods = self.allocation_chunks
-        for r in self.return_chunks if periods else ():
-            ac = next((c for c in periods
-                       if c.year_from <= r.year_from <= c.year_to), periods[-1])
-            source = next((y for y in (ac.optimized_yield, ac.portfolio_yield)
-                           if abs(y() - r.annual_return) < 5e-5), None)
-            if source:
-                auto.append((r, source))
-
-        every = [f for fs in [self.funds] + [ac.funds for ac in
-                 self.allocation_chunks] for f in fs]
-        kept = [(f, dict(vars(f))) for f in every
+        auto = self._rates_from_funds()
+        kept = [(f, dict(vars(f))) for f in self._every_fund()
                 if f.name.strip().lower() not in fresh]
         self.import_fund_metrics(csv_path)
         for f, old in kept:

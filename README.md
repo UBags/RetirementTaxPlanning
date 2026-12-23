@@ -390,7 +390,7 @@ python -c "import PySide6, matplotlib, pandas, numpy, scipy, pulp; print('OK')"
 python -m swp_planner.funddata.get_funds_data
 ```
 
-This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 60 metrics, and writes `data/funds/Fund_Metrics_Output.csv` (input: `data/funds/Fund Details.csv`). This can take **20–60 minutes** depending on network speed.
+This fetches NAV history from mfapi.in for all AMFI-listed funds, computes all 60 metrics, and writes `data/funds/Fund_Metrics_Output.csv` (input: `data/funds/Fund Details.csv`, or every fund in the database with `--input db`, which is what the app does). This can take **20–60 minutes** depending on network speed.
 
 The app plans from its own copy, `outputs/<user>/Fund_Metrics_Output.csv`. **Allocation → Allocate Capital** shows that copy's date and offers the `data/funds` file when it is newer.
 
@@ -554,7 +554,8 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
-| **Fetch** | 2. Fund Data | Download scheme names and fund metrics. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
+| **Use conservative returns derived from 36-month rolling window** | 1. My Plan | A checkbox. Adds one more candidate to each fund's expected return, which is always the lowest candidate: the average of the first major low of its 36-month rolling return and the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too |
+| **Fetch** | 2. Fund Data | Download scheme names; work out the metrics of every fund in the database. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period |
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |
