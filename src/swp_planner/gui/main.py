@@ -997,7 +997,6 @@ class MainWindow(QMainWindow):
 
         self._setup_ui()
         self._setup_menus()
-        self._update_status()
 
     # ── Active-scenario property ──────────────────────────────────────────────
     # Provides backward compatibility: existing code that uses self.state
@@ -1091,10 +1090,6 @@ class MainWindow(QMainWindow):
 
         top.addStretch()
         root.addLayout(top)
-
-        self.lbl_summary = QLabel("  Configure inputs via menus, then click Run Calculations")
-        self.lbl_summary.setStyleSheet("background:#ecf0f1;padding:4px;border-radius:4px;")
-        root.addWidget(self.lbl_summary)
 
         # ── Outer 4-scenario tab widget ───────────────────────────────────
         from PySide6.QtWidgets import QButtonGroup, QRadioButton
@@ -1382,7 +1377,6 @@ class MainWindow(QMainWindow):
         self._active_scenario_idx = idx
         self._update_active_tab_aliases()
         self._update_spread_visibility()
-        self._update_status()
 
     def _update_active_tab_aliases(self):
         """
@@ -1414,38 +1408,6 @@ class MainWindow(QMainWindow):
     def _on_date_changed(self, qd: QDate):
         self.state.investment_date = date(qd.year(), qd.month(), qd.day())
         self._propagate_shared_fields()
-
-    def _update_status(self):
-        import logging
-        import os
-        log_path = os.environ.get("SWP_DEBUG_LOG")
-        _log = logging.getLogger("main.debug")
-        if log_path and not _log.handlers:
-            _fh = logging.FileHandler(log_path, mode="a", encoding="utf-8")
-            _fh.setFormatter(logging.Formatter("%(message)s"))
-            _log.addHandler(_fh)
-            _log.setLevel(logging.DEBUG)
-
-        t = self.state.total_allocation()
-        d = self.state.total_debt_allocation()
-        e = self.state.total_equity_allocation()
-        o = self.state.total_other_allocation()
-
-        _log.debug(f"\n_update_status: T={t:.2f} D={d:.2f} E={e:.2f} O={o:.2f}")
-        _log.debug(f"  chunks: {len(self.state.allocation_chunks)}")
-        _log.debug(f"  state.funds: {len(self.state.funds)} entries")
-
-        # Show FD rate range from chunks
-        if self.state.fd_rate_chunks:
-            rates = [c.fd_rate for c in self.state.fd_rate_chunks]
-            fd_str = f"FD: {min(rates)*100:.2f}–{max(rates)*100:.2f}%"
-        else:
-            fd_str = f"FD: {self.state.fd_rate*100:.2f}%"
-        parts = f"  Total: Rs {t:.1f}L  |  Debt: Rs {d:.1f}L  |  Equity: Rs {e:.1f}L"
-        if o > 0:
-            parts += f"  |  Other: Rs {o:.1f}L"
-        parts += f"  |  {fd_str}  |  Investment Date: {self.state.investment_date}"
-        self.lbl_summary.setText(parts)
 
     def _update_fd_rate_label(self):
         if self.state.fd_rate_chunks:
@@ -1559,7 +1521,6 @@ class MainWindow(QMainWindow):
                     if f.allocation > 0:
                         _log.debug(f"      {f.name[:45]:<45s} type={f.fund_type:<6s} alloc={f.allocation:.2f}")
             self._update_fd_rate_label()
-            self._update_status()
         else:
             _log.debug("  Fund Dialog CANCELLED")
     def _open_requirements(self):
@@ -1622,7 +1583,6 @@ class MainWindow(QMainWindow):
         self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
         self.date_edit.blockSignals(False)
         self._propagate_shared_fields()
-        self._update_status()
         extended = getattr(dlg, "extended", [])
         if extended:
             lines = "\n".join(f"  \u2022 {label}: FY{old} \u2192 FY{new}"
@@ -1641,7 +1601,6 @@ class MainWindow(QMainWindow):
         if FDRateChunksDialog(self.state, self).exec():
             self._propagate_shared_fields()
             self._update_fd_rate_label()
-            self._update_status()
 
     # ── Calculations ───────────────────────────────────────────────────────────
     def _run_calculations(self):
@@ -2579,7 +2538,6 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             # Reload fund list from the allocation result so Allocation →
             # View Fund Selection reflects the new weights.
-            self._update_status()
             self.statusBar().showMessage(
                 "Capital allocation complete. Funds updated in state."
             )
@@ -2601,7 +2559,6 @@ class MainWindow(QMainWindow):
                 "Scores (Sharpe, Sortino, Calmar, Alpha, Beta, etc.) "
                 "are now populated in the Fund Selection & Allocation dialog."
             )
-            self._update_status()
             self.statusBar().showMessage(f"Imported fund metrics from: {path}")
         except Exception as e:
             QMessageBox.critical(self, "Import Error", str(e))
@@ -2995,7 +2952,6 @@ class MainWindow(QMainWindow):
         if result:
             _log.debug(f"  apply_ranked_chunk({selected_rank}) result: {result['label']}")
             self._update_fd_rate_label()
-            self._update_status()
             QMessageBox.information(
                 self, "Applied",
                 f"Rank #{selected_rank + 1} applied: {result['label']}\n"
@@ -3032,7 +2988,6 @@ class MainWindow(QMainWindow):
                 sw['btn_mode'].setChecked(False)
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
-            self._update_status()
 
     def _open_project(self):
         import copy as _copy
@@ -3085,7 +3040,6 @@ class MainWindow(QMainWindow):
             self._update_fd_rate_label()
             inv = self.state.investment_date
             self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
-            self._update_status()
             self.statusBar().showMessage(f"Loaded: {path}")
         except Exception as e:
             QMessageBox.critical(self, "Load Error", str(e))
