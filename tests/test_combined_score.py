@@ -151,6 +151,33 @@ def test_a_scheme_that_closed_earns_the_median_from_then_on():
         1.002 ** 6 * 1.01 ** 6 - free)
 
 
+def test_a_shorter_lookback_starts_judging_earlier():
+    assert C.spans() == (144, {24: 120, 36: 84, 60: 60}, 120)
+    assert C.spans(7) == (84, {24: 60, 36: 48, 60: 24}, 60)
+    nav = _noise(np.random.default_rng(2), 20)
+    b = C.backtest(nav, RF, _info(nav.columns), lookback=7)
+    assert str(b["cohort"].iloc[0]) == "2013-02-28"
+    # nothing older than seven years is used
+    spoiled = nav.copy()
+    spoiled.loc[:"2019-10-31"] = np.nan
+    assert len(C.measures(spoiled, RF, MONTHS[-1], 7)) == 20
+    assert C.measures(spoiled, RF, MONTHS[-1]).empty
+
+
+def test_market_split_sees_through_a_rising_market():
+    """Calm funds lag when prices rise and lead when they fall."""
+    beta = np.linspace(.5, 1.5, 40)
+    rng = np.random.default_rng(4)
+    up = np.where(np.arange(len(MONTHS)) // 36 % 2, .02, -.012)
+    r = (.004 + up[:, None] * beta + rng.normal(0, .03, len(MONTHS))[:, None]
+         * beta + rng.normal(0, .004, (len(MONTHS), 40)))
+    nav = pd.DataFrame(10 * np.cumprod(1 + r, axis=0), index=MONTHS,
+                       columns=[f"b{i}" for i in range(40)])
+    info = _info(nav.columns).assign(category="Equity Scheme - X")
+    t = C.by_market(C.backtest(nav, RF, info))["Max_DD"]
+    assert t[("equity", "rose")] < -.5 and t[("equity", "fell")] > .5
+
+
 def test_plans_of_one_scheme_count_once():
     ret = _noise(np.random.default_rng(0), 3).pct_change().iloc[1:]
     ret["n1"] = ret["n0"] + 5e-4                # same paper, lower fee

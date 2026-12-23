@@ -29,7 +29,7 @@ MIN_CREDIT is 65 because an all-AAA fund over the issuer cap can still reach
 70 and a well-spread all-AA one 72, so only weaker paper than that fails.
 
 THE BACKTEST scores funds every three months, from the 12 years before each
-date, and looks at the 12 months after it (--forward for another period).
+date (--lookback for fewer), and looks at the 12 months after it (--forward for another period).
   - Regular plans, whose NAVs go back to 2006, including schemes that closed.
     Money from one that closes within the period earns the median of its type
     from then on, so no fund is dropped for what happened to it.
@@ -63,7 +63,7 @@ from swp_planner.ingest.nav_store import NavReader, default_dsn  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
 
 WINDOWS = {24: 120, 36: 84, 60: 60}     # window: month ends averaged
-HISTORY = 24 + 120                      # months a fund must have
+LOOKBACK = 12           # years of history a fund must have
 RATIO_MONTHS = 120
 FLOOR = 10.0            # a pillar's lowest value, so that one bad rank hurts
 #                         a great deal without making the others irrelevant
@@ -81,27 +81,38 @@ BOOT = 1000
 
 # ── measures, all from month-end NAVs ───────────────────────────────────────
 
-def measures(nav, rf, at):
+def spans(lookback=LOOKBACK):
+    """months of history, {window: month ends averaged}, months for ratios.
+
+    A shorter look-back shortens every span to what fits.
+    """
+    h = 12 * lookback
+    return h, {w: min(n, h - w) for w, n in WINDOWS.items()}, min(
+        RATIO_MONTHS, h - 24)
+
+
+def measures(nav, rf, at, lookback=LOOKBACK):
     """One row per fund, using nothing later than `at`.
 
     nav: month ends x schemes. rf: monthly risk-free returns, same index.
-    A fund with any month missing in the last HISTORY months is left out.
+    A fund with any month missing in the look-back is left out.
     """
-    past = nav.loc[:at].iloc[-(HISTORY + 1):]
-    if len(past) < HISTORY + 1:
+    history, windows, months = spans(lookback)
+    past = nav.loc[:at].iloc[-(history + 1):]
+    if len(past) < history + 1:
         return pd.DataFrame()
     past = past.dropna(axis=1)
     r = rf.reindex(past.index)
     level = (1 + r).cumprod()
     out = pd.DataFrame(index=past.columns)
-    for w, ends in WINDOWS.items():
+    for w, ends in windows.items():
         roll = ((past / past.shift(w)) ** (12 / w) - 1).iloc[-ends:]
         free = ((level / level.shift(w)) ** (12 / w) - 1).iloc[-ends:]
         out[f"mean_{w}"] = roll.mean()
         out[f"excess_{w}"] = roll.mean() - free.mean()
         out[f"std_{w}"] = roll.std()
         out[f"worst_{w}"] = roll.min()
-    out = out.join(ratios(past.iloc[-(RATIO_MONTHS + 1):], r))
+    out = out.join(ratios(past.iloc[-(months + 1):], r))
     return out
 
 
@@ -175,7 +186,7 @@ def kind_of(category):
 
 # ── reading ─────────────────────────────────────────────────────────────────
 
-def month_navs(conn, kind, upto):
+def month_navs(conn, kind, upto, lookback=LOOKBACK):
     """Month-end NAVs of growth plans: months x scheme codes."""
     with conn.cursor() as cur:
         cur.execute("""
@@ -189,13 +200,13 @@ def month_navs(conn, kind, upto):
                        AND concat_ws(' ', s.option, s.alt_name, s.plan, s.name)
                            ~* 'growth|cumulative|appreciation|etf'
                        AND concat_ws(' ', s.option, s.alt_name) !~* 'bonus'
-                       AND s.last_date - s.first_date > 4000
+                       AND s.last_date - s.first_date > %s
                      GROUP BY 1, 2) x
               JOIN india.nav_adjusted a ON a.scheme_code = x.scheme_code
                AND a.nav_date = x.d AND a.kind = %s
              WHERE x.m + interval '1 month' - interval '1 day' <= %s
                AND x.d >= x.m + interval '1 month' - interval '8 days'
-            """, (kind, kind, upto))
+            """, (kind, 365 * (lookback - 1), kind, upto))
         df = pd.DataFrame(cur.fetchall(), columns=["code", "m", "nav"])
     wide = df.pivot(index="m", columns="code", values="nav")
     wide.index = pd.to_datetime(wide.index) + pd.offsets.MonthEnd(0)
@@ -238,7 +249,7 @@ def credit(conn):
 
 # ── today ───────────────────────────────────────────────────────────────────
 
-def score_today(nav, rf, info, min_credit=MIN_CREDIT):
+def score_today(nav, rf, info, min_credit=MIN_CREDIT, by="score"):
     """Every fund in `info` with enough history, best first in its category.
 
     Funds that fail the credit filter are kept, unranked, with passed=False.
@@ -250,13 +261,13 @@ def score_today(nav, rf, info, min_credit=MIN_CREDIT):
     m["passed"] = ((m["debt"] < CREDIT_DEBT_SHARE)
                    | (m["rated"] & (m["credit"].round(1) >= min_credit)))
     ok = m[m["passed"]]
-    for col, by in (("rank", "type"), ("cat_rank", "category")):
-        m[col] = ok.groupby(by)["score"].rank(ascending=False, method="min")
-    return m.sort_values(["type", "category", "cat_rank", "score"],
+    for col, group in (("rank", "type"), ("cat_rank", "category")):
+        m[col] = ok.groupby(group)[by].rank(ascending=False, method="min")
+    return m.sort_values(["type", "category", "cat_rank", by],
                          ascending=[True, True, True, False])
 
 
-def show_today(m, top, min_credit=MIN_CREDIT):
+def show_today(m, top, min_credit=MIN_CREDIT, by="score"):
     out = m[~m["passed"]]
     print(f"\nREMOVED for a credit score under {min_credit:g}, or none: "
           f"{len(out)} of {len(m)}")
@@ -265,7 +276,7 @@ def show_today(m, top, min_credit=MIN_CREDIT):
         for r in g.sort_values("credit").itertuples():
             why = f"{r.credit:5.1f}" if r.rated else "    ?"
             print(f"{why}  {r.fund[:50]:50}  {r.category.split(' - ')[-1]}")
-    print(f"\nBEST {top} IN EACH CATEGORY, by score. 'of' = funds left in it")
+    print(f"\nBEST {top} IN EACH CATEGORY, by {by}. 'of' = funds left in it")
     for kind, g in m[m["passed"]].groupby("type"):
         g = g.assign(of=g.groupby("category")["score"].transform("size"))
         t = g[g["cat_rank"] <= top]
@@ -336,16 +347,17 @@ def add_scores(m):
     return m
 
 
-def backtest(nav, rf, info, forward=FORWARD, step=STEP):
+def backtest(nav, rf, info, forward=FORWARD, step=STEP, lookback=LOOKBACK):
     """One row per fund and cohort: predictors known then, and what followed."""
     out = []
-    for i in range(len(nav.index) - 1 - forward, HISTORY - 1, -step):
+    history, _, months = spans(lookback)
+    for i in range(len(nav.index) - 1 - forward, history - 1, -step):
         at = nav.index[i]
-        m = measures(nav, rf, at)
+        m = measures(nav, rf, at, lookback)
         if m.empty:
             continue
         m = m.join(info, how="inner")
-        past = nav.loc[:at, m.index].iloc[-(RATIO_MONTHS + 1):].pct_change()
+        past = nav.loc[:at, m.index].iloc[-(months + 1):].pct_change()
         m = m.loc[one_per_scheme(past.iloc[1:], m)]
         m["type"] = m["category"].map(kind_of)
         m = m[m.groupby("type")["fund"].transform("size") >= MIN_GROUP]
@@ -364,6 +376,7 @@ SIMPLE = {"sharpe": "Sharpe", "sortino": "Sortino", "calmar": "Calmar",
 VARIANTS = {"stability_part": "its stability part",
             "pillars": "earlier pillar score"}
 PREDICTORS = {"combined": "COMBINED SCORE", **SIMPLE, **VARIANTS}
+MARKET = ("combined", "stability_part", "sharpe", "return", "max_dd")
 OUTCOMES = {"fwd_sharpe": "Sharpe", "fwd_excess": "return",
             "fwd_std": "calmness", "fwd_max_dd": "Max_DD"}
 
@@ -433,10 +446,11 @@ def _corr(rk, w):
 
 
 def _table(ic, boots):
-    """Every predictor's correlations, and the combined score's lead over it."""
+    """Every predictor's correlations, and its lead over plain Sharpe."""
     names = list(PREDICTORS)
+    base = names.index("sharpe")
     lo, hi = np.nanpercentile(boots, [5, 95], axis=0)
-    lead = boots[:, [0], 0] - boots[:, :, 0]
+    lead = boots[:, :, 0] - boots[:, [base], 0]
     llo, lhi = np.nanpercentile(lead, [5, 95], axis=0)
     mean = np.nanmean(ic, axis=0)
     rows = {}
@@ -445,9 +459,32 @@ def _table(ic, boots):
                "dates>0": f"{np.nanmean(ic[:, i, 0] > 0) * 100:.0f}%"}
         for j, o in list(enumerate(OUTCOMES.values()))[1:]:
             row[o] = f"{mean[i, j]:+.2f}"
-        row["score's lead on Sharpe"] = "" if i == 0 else (
-            f"{mean[0, 0] - mean[i, 0]:+.2f} [{llo[i]:+.2f},{lhi[i]:+.2f}]")
+        row["lead over Sharpe"] = "" if i == base else (
+            f"{mean[i, 0] - mean[base, 0]:+.2f} [{llo[i]:+.2f},{lhi[i]:+.2f}]")
         rows[PREDICTORS[n]] = row
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def by_market(b):
+    """Mean rank correlation with the following return, for dates followed by
+    a period in which the median fund of the type beat cash, and the others.
+
+    A rising market lifts risky funds most, so a measure that prefers calm
+    ones can look bad for no fault of its own.
+    """
+    rows = {}
+    for kind, (ic, _) in rank_correlations(b, ["type", "category"],
+                                           boot=2).items():
+        g = b[b["type"] == kind]
+        size = g.groupby(["cohort", "category"])["fund"].transform("size")
+        dates = sorted(g.loc[size >= 5, "cohort"].unique())
+        rose = (g.groupby("cohort")["fwd_excess"].median() > 0).reindex(dates)
+        for label, pick in (("rose", rose), ("fell", ~rose)):
+            if pick.any():
+                got = np.nanmean(ic[pick.to_numpy()], axis=0)
+                rows[(kind, label)] = {"dates": int(pick.sum()), **{
+                    PREDICTORS[p]: round(got[i, 1], 2)
+                    for i, p in enumerate(PREDICTORS) if p in MARKET}}
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
@@ -469,14 +506,14 @@ def verdict(ic, boots):
                                              "the simple measures")
 
 
-def show_backtest(b, forward=FORWARD, step=STEP):
+def show_backtest(b, forward=FORWARD, step=STEP, lookback=LOOKBACK):
     if b.empty:
         print("no cohort has enough history")
         return
     dates = sorted(b["cohort"].unique())
     apart = separate(len(dates), forward, step)
     print(f"{len(dates)} dates from {dates[0]} to {dates[-1]}, each scored on "
-          f"the 12 years before it and judged on the {forward} months after.\n"
+          f"the {lookback} years before it and judged on the {forward} months after.\n"
           f"Only {apart} of those periods do not overlap: that is how much "
           "independent evidence there is.")
     if apart < 6:
@@ -496,10 +533,14 @@ def show_backtest(b, forward=FORWARD, step=STEP):
             print(f"\n{kind.upper()}, {title}\n{_table(ic, boots).to_string()}")
             if len(by) == 2:
                 print("=> " + verdict(ic, boots))
+    print("\nBY MARKET: rank correlation with the following RETURN, within a "
+          "category,\nwhen the median fund of the type beat cash (rose) or did "
+          "not (fell)")
+    print(by_market(b).to_string())
     print(f"\nBY FIFTH of the measure within its category, 5 = best: median of "
           f"what followed, % a year\nblow-ups: % of funds that fell more than "
           f"{-BLOW_UP:.0%} (debt only)")
-    for col in ("combined", "sharpe"):
+    for col in ("combined", "stability_part", "sharpe"):
         print(f"\nby {PREDICTORS[col]}\n{fifths(b, col).to_string()}")
 
 
@@ -529,10 +570,18 @@ def main(argv=None):
                     help="backtest: months each date is judged on")
     ap.add_argument("--top", type=int, default=3,
                     help="funds to show in each category")
+    ap.add_argument("--rank-by", default="score",
+                    choices=["score", "stability", "sharpe"])
+    ap.add_argument("--lookback", type=int, default=LOOKBACK, metavar="YEARS",
+                    help="backtest: history used, 7 to 12. A shorter one lets "
+                    "it start judging earlier: 7 starts in 2013")
     ap.add_argument("--min-credit", type=float, default=MIN_CREDIT)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
-    out = a.out or str(FUNDS_DIR / ("combined_score_backtest.csv" if a.backtest
+    if not 7 <= a.lookback <= LOOKBACK:
+        ap.error("--lookback must be 7 to 12")
+    out = a.out or str(FUNDS_DIR / (f"combined_score_backtest_{a.lookback}y.csv"
+                                    if a.backtest
                                     else "combined_score.csv"))
 
     import psycopg2
@@ -548,13 +597,13 @@ def main(argv=None):
     conn = psycopg2.connect(a.dsn)
     print(f"NAVs up to {upto}; reading month ends ...")
     if a.backtest:
-        res = backtest(month_navs(conn, "regular", upto), rf, schemes(conn),
-                       a.forward)
-        show_backtest(res, a.forward)
+        res = backtest(month_navs(conn, "regular", upto, a.lookback), rf,
+                       schemes(conn), a.forward, lookback=a.lookback)
+        show_backtest(res, a.forward, lookback=a.lookback)
     else:
         res = score_today(month_navs(conn, "direct", upto), rf, credit(conn),
-                          a.min_credit)
-        show_today(res, a.top, a.min_credit)
+                          a.min_credit, a.rank_by)
+        show_today(res, a.top, a.min_credit, a.rank_by)
     conn.close()
     res.round(4).to_csv(out, index_label="code")
     print(f"\n{len(res):,} rows written to {out}")
