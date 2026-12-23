@@ -24,8 +24,10 @@ Debt Scheme funds. The roll-up is recorded per row in `peer_group`, because a
 fund ranked against a broader field is not comparable to one ranked against its
 own, and a reader must be able to tell which happened.
 
-WHAT IS SCORED AND WHAT IS NOT. The composite is performance and volatility,
-multiplied down by credit. A fund with no stored holdings has no credit
+WHAT IS SCORED AND WHAT IS NOT. The composite is performance, multiplied down
+by credit. Performance is mostly the Sharpe ratio for debt and hybrid funds,
+and a mix of Sortino, Calmar and volatility for the rest; fund_score.py says
+why. --compare shows what that changed. A fund with no stored holdings has no credit
 picture, so it is scored on performance alone and flagged -- not given a credit
 multiplier of 1.0, which would rank it above funds whose paper was actually
 checked.
@@ -178,12 +180,23 @@ def peer_groups(funds, min_peers=FS.MIN_PEERS):
     return groups
 
 
-def score_all(funds, min_peers=FS.MIN_PEERS):
+def weights_for(group):
+    """The performance weights a peer group is scored with.
+
+    Only what was tested: target-maturity funds are too young to have been.
+    """
+    if group.split(" - ")[0] in ("Debt Scheme", "Hybrid Scheme"):
+        return FS.SHARPE_WEIGHTS
+    return FS.WEIGHTS
+
+
+def score_all(funds, min_peers=FS.MIN_PEERS, weights_for=weights_for):
     """Every peer group, scored. Groups still too small come back unranked."""
     ranked, unranked = [], []
     for group, members in sorted(peer_groups(funds, min_peers).items()):
         try:
-            out = FS.score_category(members, min_peers=min_peers)
+            out = FS.score_category(members, min_peers=min_peers,
+                                    weights=weights_for(group))
         except FS.ScoreError:
             for f in members:
                 unranked.append(dict(f, peer_group=group,
@@ -193,6 +206,27 @@ def score_all(funds, min_peers=FS.MIN_PEERS):
             d["peer_group"] = group
         ranked.extend(out)
     return ranked, unranked
+
+
+def show_changes(ranked, joined, top=5):
+    """The leaders of each group scored on Sharpe, and where the older mix of
+    Sortino, Calmar and volatility puts them on the same metrics."""
+    before, _ = score_all(joined, weights_for=lambda group: FS.WEIGHTS)
+    old = {d["fund_id"]: d["rank"] for d in before}
+    print(f"\nTOP {top} NOW, and the rank each had under the older weights")
+    for group in sorted({d["peer_group"] for d in ranked}):
+        if weights_for(group) is FS.WEIGHTS:
+            continue
+        members = [d for d in ranked if d["peer_group"] == group]
+        print(f"\n  {group}  ({len(members)} funds)")
+        for d in members[:top]:
+            new = "  NEW" if old[d["fund_id"]] > top else ""
+            print(f"  {d['rank']:>3}  was {old[d['fund_id']]:>3}  "
+                  f"{d['label'][:44]:<45}{d['composite']:>6.1f}{new}")
+        out = [d for d in members[top:] if old[d["fund_id"]] <= top]
+        for d in out:
+            print(f"       out: {d['label'][:44]}, was {old[d['fund_id']]}, "
+                  f"now {d['rank']}")
 
 
 def store(conn, ranked, today=None):
@@ -243,6 +277,9 @@ def main(argv=None):
     ap.add_argument("--category", default=None,
                     help="print this peer group in full and exit")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--compare", action="store_true",
+                    help="show debt and hybrid leaders beside their rank "
+                    "under the older weights")
     ap.add_argument("--top", type=int, default=10)
     a = ap.parse_args(argv)
 
@@ -289,6 +326,10 @@ def main(argv=None):
     # the table stayed empty.
     if not a.dry_run:
         print(f"stored    {store(conn, ranked):,} scores\n")
+
+    if a.compare:
+        show_changes(ranked, joined)
+        return 0
 
     if a.category:
         members = [d for d in ranked if d["peer_group"] == a.category]

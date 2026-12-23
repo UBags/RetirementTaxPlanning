@@ -709,3 +709,53 @@ def test_target_maturity_funds_are_ranked_among_themselves():
     groups = RK.peer_groups(funds)
     assert {g: len(m) for g, m in groups.items()} == {
         cat: 6, RK.TARGET_MATURITY: 6}
+
+
+# ── Sharpe for debt and hybrid funds ────────────────────────────────────────
+
+def _disagreeing(cat):
+    """Six funds whose Sharpe order is the reverse of every other measure."""
+    return [dict(_fund(i, cat, sortino=float(i)), calmar=float(i),
+                 volatility=10.0 - i, sharpe=10.0 - i) for i in range(6)]
+
+
+@pytest.mark.parametrize("cat, first", [
+    ("Debt Scheme - Liquid Fund", 0),
+    ("Hybrid Scheme - Arbitrage Fund", 0),
+    ("Equity Scheme - Mid Cap Fund", 5),
+    ("Other Scheme - Index Funds", 5),
+])
+def test_debt_and_hybrid_rank_on_sharpe_and_the_rest_do_not(cat, first):
+    ranked, _ = RK.score_all(_disagreeing(cat))
+    assert ranked[0]["fund_id"] == first
+
+
+def test_a_small_debt_category_still_uses_sharpe_after_rolling_up():
+    funds = [dict(f, category=f"Debt Scheme - Tiny {f['fund_id'] % 3}")
+             for f in _disagreeing("x")]
+    ranked, _ = RK.score_all(funds)
+    assert ranked[0]["peer_group"] == "Debt Scheme"
+    assert ranked[0]["fund_id"] == 0
+
+
+def test_credit_and_history_still_count_under_sharpe():
+    funds = _disagreeing("Debt Scheme - Liquid Fund")
+    funds[0]["bands"] = {"Unrated": 100.0}
+    assert RK.score_all(funds)[0][0]["fund_id"] == 1
+    old, young = (FS.score_category(
+        [dict(f, history_years=y) for f in funds],
+        weights=FS.SHARPE_WEIGHTS)[0]["base_score"] for y in (10, 2))
+    assert old - young == pytest.approx(8)
+    for w in (FS.WEIGHTS, FS.SHARPE_WEIGHTS):
+        assert sum(w.values()) == pytest.approx(1)
+
+
+def test_compare_lists_who_came_in_and_who_went_out(capsys):
+    funds = _disagreeing("Debt Scheme - Liquid Fund")
+    funds += [dict(f, fund_id=100 + f["fund_id"]) for f in
+              _disagreeing("Equity Scheme - Mid Cap Fund")]
+    ranked, _ = RK.score_all(funds)
+    RK.show_changes(ranked, funds, top=2)
+    out = capsys.readouterr().out
+    assert "Equity" not in out
+    assert out.count("NEW") == 2 and "out: F5, was 1, now 6" in out

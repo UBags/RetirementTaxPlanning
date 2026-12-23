@@ -18,7 +18,7 @@ do not appear in the volatility series, so a fund holding them looks calm right
 up until it does not. Franklin Templeton's six debt schemes had unremarkable
 volatility the month before they froze.
 
-So: performance and volatility produce a base score, and credit multiplies it
+So: performance produces a base score, and credit multiplies it
 down. A fund cannot reach the top of its category on returns alone.
 
 MISSING DATA SCORES AS BAD, NOT AS AVERAGE. A fund whose holdings are 40%
@@ -54,8 +54,16 @@ WINDOW_PREFERENCE = ("5Y", "10Y", "7Y", "3Y", "SI")
 
 # Composite weights. They sum to 1 and they are a JUDGEMENT, not a result --
 # stated here so they can be moved in one place and the effect measured.
-WEIGHTS = dict(risk_adjusted=0.45, drawdown=0.25, volatility=0.20,
+WEIGHTS = dict(sharpe=0.0, risk_adjusted=0.45, drawdown=0.25, volatility=0.20,
                history=0.10)
+
+# Debt and hybrid funds: Sharpe instead of Sortino, Calmar and volatility. This
+# one IS a result. In scripts/combined_score.py --backtest, on funds judged
+# over the following year at 51 dates from 2013 to 2025, Sharpe ranked both
+# better than the mix above did. Nothing tested ranked equity funds usefully;
+# they keep the mix because it leans towards the calmer ones.
+SHARPE_WEIGHTS = dict(sharpe=0.90, risk_adjusted=0.0, drawdown=0.0,
+                      volatility=0.0, history=0.10)
 
 # How far credit can pull a fund down. 1.0 leaves it untouched; the floor is
 # what a fund with the worst credit in its category keeps. Not zero, because a
@@ -290,6 +298,7 @@ def score_category(funds, cap=ISSUER_CAP, weights=None, min_peers=MIN_PEERS):
             f"number from nothing")
     w = dict(WEIGHTS, **(weights or {}))
 
+    sharpes = [f.get("sharpe") for f in funds]
     sortinos = [f.get("sortino") for f in funds]
     calmars = [f.get("calmar") for f in funds]
     vols = [f.get("volatility") for f in funds]
@@ -305,10 +314,9 @@ def score_category(funds, cap=ISSUER_CAP, weights=None, min_peers=MIN_PEERS):
         share = f.get("debt_share")
         mult = credit_multiplier(quality, breach, debt_share=share)
 
-        # Sortino over Sharpe as the risk-adjusted term: upside deviation is
-        # not risk to a retiree drawing down, and Sharpe punishes it.
         base = (
-            w["risk_adjusted"] * _pct_rank(f.get("sortino"), sortinos)
+            w["sharpe"] * _pct_rank(f.get("sharpe"), sharpes)
+            + w["risk_adjusted"] * _pct_rank(f.get("sortino"), sortinos)
             + w["drawdown"] * _pct_rank(f.get("calmar"), calmars)
             + w["volatility"] * _pct_rank(f.get("volatility"), vols,
                                           higher_is_better=False)

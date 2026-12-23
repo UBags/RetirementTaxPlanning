@@ -195,7 +195,8 @@ def pillar_score(m, group):
 
 
 def app_score(m):
-    """The score the app uses (fund_rank.py), without its credit multiplier.
+    """The mix fund_rank.py used for every fund until Dec 2026, and still uses
+    for equity, without its credit multiplier.
 
     Its history term is the same for every fund here, so it is left out.
     """
@@ -414,7 +415,7 @@ SIMPLE = {"sharpe": "Sharpe", "sortino": "Sortino", "calmar": "Calmar",
 VARIANTS = {"stability_part": "stability, 24m & 36m",
             "stability12": "stability, 12m",
             "pillars": "earlier pillar score",
-            "app": "app's fund_rank score"}
+            "app": "older fund_rank mix"}
 RATIOS = {f"{k}_{w}": f"{k.capitalize()} {w}m"
           for k in ("sharpe", "sortino", "calmar") for w in RATIO_WINDOWS}
 PREDICTORS = {"combined": "COMBINED SCORE", **SIMPLE, **VARIANTS}
