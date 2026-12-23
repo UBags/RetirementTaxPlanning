@@ -272,21 +272,3 @@ def test_worst_exp_ret_docstring_describes_the_actual_computation(project_root):
     assert corrected, (
         "the corrected Worst_Exp_Ret_% description is not in the module header"
     )
-
-
-def test_mode_toggle_tooltip_no_longer_claims_5y_cagr(project_root):
-    """The scenario-tab tooltip is the only place a user is told what the
-    modes mean. §2.1 made its first sentence false."""
-    src = (PACKAGE_DIR / "gui" / "main.py").read_text(encoding="utf-8")
-
-    claims_cagr_5 = "per-fund returns use 5Y CAGR" in src
-    assert not claims_cagr_5, (
-        "main.py's mode-toggle tooltip still tells the user Historical mode "
-        "uses the 5Y CAGR."
-    )
-    claims_stress_test = "stress-tested lower-bound for corpus survival" in src
-    assert not claims_stress_test, (
-        "main.py still describes Conservative mode as a stress-tested "
-        "lower bound. Post-§2.1 it differs from Historical only by the 0.40% "
-        "STT charge."
-    )

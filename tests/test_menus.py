@@ -1,6 +1,7 @@
 # Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
 # See LICENSE in the project root for license information.
 """Every action stays reachable, once, and the messages name real menu items."""
+import json
 import re
 from pathlib import Path
 
@@ -79,3 +80,31 @@ def test_messages_name_menu_items_that_exist(window):
                 f"{f.name}: {menu} → {rest}"
             seen += 1
     assert seen >= 10
+
+
+def test_a_saved_one_portfolio_plan_opens_in_the_only_mode_offered(
+        qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from swp_planner.core.models import default_state
+    s = default_state()
+    s.allocation_mode = "singular"
+    f = tmp_path / "old.swp.json"
+    f.write_text(json.dumps({"scenarios": [s.to_dict()] * 4}), encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (str(f), ""))
+    w = gui.MainWindow(output_dir=tmp_path, user_name="t")
+    qtbot.addWidget(w)
+    w._open_project()
+    assert {x.allocation_mode for x in w.scenarios} == {"chunked_sticky"}
+
+
+def test_the_glide_path_dialog_keeps_the_mode(qtbot):
+    from swp_planner.core.models import default_state
+    from swp_planner.gui.dialogs import GlidePathParametersDialog
+    s = default_state()
+    d = GlidePathParametersDialog(s)
+    qtbot.addWidget(d)
+    d.spin_spread.setValue(6)
+    d._save()
+    assert (s.allocation_mode, s.rebalance_spread_years) == ("chunked_sticky", 6)

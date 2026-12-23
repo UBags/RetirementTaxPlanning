@@ -1300,7 +1300,6 @@ class MonteCarloDialog(QDialog):
 class GlidePathParametersDialog(QDialog):
     """
     Configure and review the sticky-portfolio glide-path settings:
-      • Mode A (singular) vs Mode B (chunk-by-chunk with backward induction)
       • Rebalance spread (years around each chunk boundary to phase turnover)
       • Backward-induction slack tolerances (return / std_dev / max_dd)
       • Live preview of the current GlidePath schedule
@@ -1316,37 +1315,12 @@ class GlidePathParametersDialog(QDialog):
         tabs = QTabWidget()
         main.addWidget(tabs)
 
-        # ── Tab 1: Mode & Spread ──────────────────────────────────────────────
+        # ── Tab 1: Spread ─────────────────────────────────────────────────────
         t1 = QWidget()
         f1 = QVBoxLayout(t1)
-        tabs.addTab(t1, "Mode & Spread")
+        tabs.addTab(t1, "Spread")
 
-        mode_grp = QGroupBox("Allocation Mode")
-        mg_layout = QVBoxLayout(mode_grp)
-
-        from PySide6.QtWidgets import QRadioButton
-        self.rb_mode_a = QRadioButton(
-            "Mode A — Singular Lifetime Allocation  "
-            "(one optimised portfolio held throughout, no rebalancing)")
-        self.rb_mode_b = QRadioButton(
-            "Mode B — Chunked Sticky Portfolio  "
-            "(separate allocation per chunk, glide-path rebalancing at boundaries)")
-        self.rb_mode_a.setChecked(state.allocation_mode == "singular")
-        self.rb_mode_b.setChecked(state.allocation_mode != "singular")
-        mg_layout.addWidget(self.rb_mode_a)
-        mg_layout.addWidget(self.rb_mode_b)
-        mode_note = QLabel(
-            "<i>Mode A: tax-efficient, no switching costs — suitable when you want a "
-            "set-and-forget portfolio.<br>"
-            "Mode B: adapts portfolio risk over time — introduces some switching "
-            "tax at each chunk boundary but reduces risk in later years.</i>"
-        )
-        mode_note.setWordWrap(True)
-        mode_note.setStyleSheet("color:#555;font-size:10px;")
-        mg_layout.addWidget(mode_note)
-        f1.addWidget(mode_grp)
-
-        spread_grp = QGroupBox("Rebalance Spread (Mode B only)")
+        spread_grp = QGroupBox("Rebalance Spread")
         sg_layout = QFormLayout(spread_grp)
         self.spin_spread = QSpinBox()
         self.spin_spread.setRange(1, 10)
@@ -1372,13 +1346,6 @@ class GlidePathParametersDialog(QDialog):
         sg_layout.addRow("", spread_note)
         f1.addWidget(spread_grp)
         f1.addStretch()
-
-        # Disable spread when Mode A is active
-        def _toggle_spread():
-            self.spin_spread.setEnabled(self.rb_mode_b.isChecked())
-        self.rb_mode_a.toggled.connect(_toggle_spread)
-        self.rb_mode_b.toggled.connect(_toggle_spread)
-        _toggle_spread()
 
         # ── Tab 2: Backward-Induction Tolerances ─────────────────────────────
         t2 = QWidget()
@@ -1456,7 +1423,7 @@ class GlidePathParametersDialog(QDialog):
         if gp is None:
             lbl = QLabel(
                 "No glide path available yet.\n\n"
-                "Configure Mode B parameters above, run\n"
+                "Set the parameters in this dialog, run\n"
                 "Advanced → Optimize Sticky Portfolio, then re-open this dialog\n"
                 "to inspect the full year-by-year schedule."
             )
@@ -1468,7 +1435,7 @@ class GlidePathParametersDialog(QDialog):
         trans = gp.transition_years()
         summary = QLabel(
             f"<b>Glide path loaded</b> — "
-            f"{'Flat (Mode A)' if gp.is_flat() else f'{len(trans)} transition year(s) (Mode B)'}<br>"
+            f"{'Flat' if gp.is_flat() else f'{len(trans)} transition year(s)'}<br>"
             f"Transition years: {list(sorted(trans)) if trans else '(none)'}"
         )
         summary.setWordWrap(True)
@@ -1529,9 +1496,6 @@ class GlidePathParametersDialog(QDialog):
         layout.addWidget(note)
 
     def _save(self):
-        self.state.allocation_mode = (
-            "singular" if self.rb_mode_a.isChecked() else "chunked_sticky"
-        )
         self.state.rebalance_spread_years = self.spin_spread.value()
         self.state.bi_tolerances = {
             "return":  self.spin_tol_ret.value() / 100.0,
@@ -1572,17 +1536,12 @@ class RebalancingConstraintsDialog(QDialog):
 
         # ── Header ────────────────────────────────────────────────────────────
         gp = state.glide_path
-        mode_label = (
-            "Mode A — Singular (no rebalancing)"
-            if state.allocation_mode == "singular"
-            else f"Mode B — Chunked Sticky  |  spread = {state.rebalance_spread_years} yr"
-        )
         header = QLabel(
-            f"<b>Allocation mode:</b> {mode_label}<br>"
+            f"<b>Spread:</b> {state.rebalance_spread_years} yr<br>"
             f"<b>Chunks:</b> {len(state.allocation_chunks)}  "
             f"<b>Glide path:</b> "
             + ("Not computed yet" if gp is None
-               else ("Flat (Mode A)" if gp.is_flat()
+               else ("Flat" if gp.is_flat()
                      else f"{len(gp.transition_years())} transition year(s)"))
         )
         header.setWordWrap(True)

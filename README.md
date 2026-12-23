@@ -114,7 +114,7 @@ Paths are relative to `src/swp_planner/`.
 
 ## Portfolio Optimisation Logic
 
-The optimiser lives in `optimiser/allocate_funds.py`. Two top-level modes are supported:
+The optimiser lives in `optimiser/allocate_funds.py`. The app always uses Mode B. Mode A remains in the code but is no longer offered in the app.
 
 ### Mode A — Singular (Buy-and-Hold)
 

@@ -1117,69 +1117,9 @@ class MainWindow(QMainWindow):
             btn_run.clicked.connect(self._run_calculations)
             stbar.addWidget(btn_run)
 
-            # Conservative / Historical mode toggle
-            btn_mode = QPushButton("Mode: Historical")
-            btn_mode.setCheckable(True)
-            btn_mode.setChecked(False)
-            btn_mode.setToolTip(
-                "<b>Historical Mode</b> (default): per-fund returns use<br>"
-                "min(Avg_CAGR_3Y/5Y/7Y/10Y) — the worst of the four<br>"
-                "rolling-average windows, and the same figure shown in<br>"
-                "View Fund Selection &amp; Allocation.<br><br>"
-                "<b>Conservative Mode</b>: per-fund returns use<br>"
-                "Worst_Exp_Ret_%, which is that same minimum less a 0.40%<br>"
-                "STT charge on arbitrage / tax-efficient-income funds.<br><br>"
-                "<i>The two modes differ only by that STT charge. Neither is<br>"
-                "a worst-case stress test — Avg_CAGR is the mean of all<br>"
-                "rolling windows, not the worst one.</i>")
-            btn_mode.toggled.connect(self._on_mode_toggled)
-            btn_mode.setStyleSheet(
-                "background:#95a5a6;color:white;font-weight:bold;"
-                "padding:6px 12px;border-radius:4px;")
-            stbar.addWidget(btn_mode)
-
             stbar.addSpacing(12)
 
-            # ── Mode A / Mode B radio buttons (framed) ────────────────────
             from PySide6.QtWidgets import QFrame
-            mode_frame = QFrame()
-            mode_frame.setFrameShape(QFrame.Shape.StyledPanel)
-            mode_frame.setStyleSheet(
-                "QFrame { background: #eef3ff; border: 1px solid #b0c4de;"
-                " border-radius: 4px; padding: 2px 6px; }")
-            mode_lay = QHBoxLayout(mode_frame)
-            mode_lay.setContentsMargins(6, 2, 6, 2)
-            mode_lay.setSpacing(8)
-            mode_lbl = QLabel("<b>Allocation:</b>")
-            mode_lbl.setStyleSheet("border: none; background: transparent;")
-            mode_lay.addWidget(mode_lbl)
-
-            alloc_group = QButtonGroup(scenario_w)
-            rb_a = QRadioButton("Mode A: Singular")
-            rb_a.setStyleSheet("border: none; background: transparent;")
-            rb_a.setToolTip(
-                "<b>Mode A: Singular Lifetime Allocation</b><br>"
-                "One portfolio held for the whole plan — buy and hold, no rebalancing.<br>"
-                "Merges chunk constraints (strictest wins) into one allocation.")
-            rb_b = QRadioButton("Mode B: Optimized Turnover")
-            rb_b.setStyleSheet("border: none; background: transparent;")
-            rb_b.setToolTip(
-                "<b>Mode B: Chunk-by-Chunk Sticky Portfolio</b><br>"
-                "Separate allocation per chunk, backward-induction minimizes turnover.<br>"
-                "Glide-path interpolation spreads rebalancing over N years.")
-            alloc_group.addButton(rb_a, 0)
-            alloc_group.addButton(rb_b, 1)
-            if self.scenarios[si].allocation_mode == "singular":
-                rb_a.setChecked(True)
-            else:
-                rb_b.setChecked(True)
-            alloc_group.buttonToggled.connect(self._on_alloc_mode_changed)
-            mode_lay.addWidget(rb_a)
-            mode_lay.addWidget(rb_b)
-            stbar.addWidget(mode_frame)
-
-            stbar.addSpacing(8)
-
             # ── Optimizer method radio buttons (framed) ───────────────────
             opt_frame = QFrame()
             opt_frame.setFrameShape(QFrame.Shape.StyledPanel)
@@ -1231,7 +1171,7 @@ class MainWindow(QMainWindow):
             spin_spread.setValue(self.scenarios[si].rebalance_spread_years)
             spin_spread.setFixedWidth(50)
             spin_spread.setToolTip(
-                "Glide-path rebalancing spread in years (Mode B only).\n"
+                "Glide-path rebalancing spread in years.\n"
                 "Rebalancing is distributed over this many years around each\n"
                 "chunk boundary, reducing tax incidence vs a cliff rebalance.")
             spin_spread.valueChanged.connect(self._on_spread_changed)
@@ -1289,9 +1229,7 @@ class MainWindow(QMainWindow):
 
             self._stabs[si] = tabs_dict
             self._swidgets[si] = {
-                'btn_run': btn_run, 'btn_mode': btn_mode,
-                'rb_mode_a': rb_a, 'rb_mode_b': rb_b,
-                'alloc_group': alloc_group,
+                'btn_run': btn_run,
                 'rb_pulp': rb_pulp, 'rb_homegrown': rb_homegrown,
                 'opt_method_group': opt_method_group,
                 'lbl_spread': lbl_spread, 'spin_spread': spin_spread,
@@ -1305,7 +1243,6 @@ class MainWindow(QMainWindow):
         # These are resolved dynamically via properties so that existing
         # code (e.g. _populate_tabs) still works unchanged.
         self._update_active_tab_aliases()
-        self._update_spread_visibility()
 
         self.setStatusBar(QStatusBar())
 
@@ -1376,7 +1313,6 @@ class MainWindow(QMainWindow):
         """Called when the user switches outer tabs."""
         self._active_scenario_idx = idx
         self._update_active_tab_aliases()
-        self._update_spread_visibility()
 
     def _update_active_tab_aliases(self):
         """
@@ -1392,10 +1328,6 @@ class MainWindow(QMainWindow):
         # Also alias per-scenario widgets so existing code works
         sw = self._swidgets[si]
         self.btn_run = sw['btn_run']
-        self.btn_mode = sw['btn_mode']
-        self.rb_mode_a = sw['rb_mode_a']
-        self.rb_mode_b = sw['rb_mode_b']
-        self._alloc_mode_group = sw['alloc_group']
         self.rb_pulp = sw['rb_pulp']
         self.rb_homegrown = sw['rb_homegrown']
         self._opt_method_group = sw['opt_method_group']
@@ -1417,31 +1349,6 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_fd_rate.setText(f"  {self.state.fd_rate*100:.2f}%")
 
-    def _on_mode_toggled(self, checked: bool):
-        # Find which scenario's button sent the signal
-        sender = self.sender()
-        if sender is None:
-            sender = self.btn_mode
-        if checked:
-            sender.setText("Mode: Conservative ⚠")
-            sender.setStyleSheet(
-                "background:#e67e22;color:white;font-weight:bold;"
-                "padding:6px 12px;border-radius:4px;")
-        else:
-            sender.setText("Mode: Historical")
-            sender.setStyleSheet(
-                "background:#95a5a6;color:white;font-weight:bold;"
-                "padding:6px 12px;border-radius:4px;")
-
-    def _on_alloc_mode_changed(self, btn, checked: bool):
-        if not checked:
-            return
-        if self._alloc_mode_group.id(btn) == 0:
-            self.state.allocation_mode = "singular"
-        else:
-            self.state.allocation_mode = "chunked_sticky"
-        self._update_spread_visibility()
-
     def _on_opt_method_changed(self, btn, checked: bool):
         if not checked:
             return
@@ -1462,11 +1369,6 @@ class MainWindow(QMainWindow):
 
     def _on_spread_changed(self, value: int):
         self.state.rebalance_spread_years = value
-
-    def _update_spread_visibility(self):
-        mode_b = (self.state.allocation_mode == "chunked_sticky")
-        self.lbl_spread.setVisible(mode_b)
-        self.spin_spread.setVisible(mode_b)
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -1543,18 +1445,12 @@ class MainWindow(QMainWindow):
         dlg = GlidePathParametersDialog(self.state, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             # State already updated inside _save(); sync toolbar widgets too
-            if self.state.allocation_mode == "singular":
-                self.rb_mode_a.setChecked(True)
-            else:
-                self.rb_mode_b.setChecked(True)
             self.spin_spread.setValue(self.state.rebalance_spread_years)
-            self._update_spread_visibility()
             # Persist BI tolerances so the next optimization picks them up
             tols = dlg.get_tolerances()
             self.state.bi_tolerances = tols
             self.statusBar().showMessage(
                 f"Glide-path parameters saved — "
-                f"mode={'A' if self.state.allocation_mode=='singular' else 'B'}, "
                 f"spread={self.state.rebalance_spread_years}yr, "
                 f"tolerances: ret={tols['return']*100:.3f}pp "
                 f"std={tols['std_dev']*100:.3f}pp "
@@ -1637,7 +1533,6 @@ class MainWindow(QMainWindow):
             _log.debug(f"    flat: D={fd:.2f} E={fe:.2f} O={fo:.2f}")
             _log.debug(f"  return_chunks: {[(c.year_from, c.year_to, c.annual_return) for c in self.state.return_chunks]}")
 
-        conservative = self.btn_mode.isChecked()
 
         # ── Diagnostic logging before engine run ──────────────────────────
         import logging as _clo
@@ -1685,7 +1580,6 @@ class MainWindow(QMainWindow):
             huf_draws = {}
             p_monthly, p_yearly, h_monthly, _, solution = project_plan(
                 self.state,
-                conservative_mode=conservative,
                 glide_path=self.state.glide_path,
             )
             # ── Tax-optimal HUF–Personal withdrawal split ─────────────────
@@ -1698,7 +1592,6 @@ class MainWindow(QMainWindow):
                             self.state,
                             p_monthly, h_monthly, p_yearly, solution,
                             user_cap=7.5,
-                            conservative_mode=conservative,
                             glide_path=self.state.glide_path,
                         )
                     )
@@ -1718,10 +1611,9 @@ class MainWindow(QMainWindow):
             self._last_yearly  = p_yearly
             self._last_results = (p_monthly, p_yearly, h_monthly, p_yearly)
             self._last_yearly_rows = p_yearly
-            self._populate_tabs(p_monthly, p_yearly, h_monthly, conservative)
-            mode_str = "Conservative" if conservative else "Historical"
+            self._populate_tabs(p_monthly, p_yearly, h_monthly)
             self.statusBar().showMessage(
-                f"Done [{mode_str} mode]. "
+                f"Done. "
                 f"{len(p_monthly)} personal months, {len(h_monthly)} HUF months.")
             if solution.shortfalls:
                 worst = solution.worst_year()
@@ -1736,8 +1628,7 @@ class MainWindow(QMainWindow):
         finally:
             self.btn_run.setEnabled(True)
 
-    def _populate_tabs(self, p_monthly, p_yearly, h_monthly,
-                       conservative: bool = False):
+    def _populate_tabs(self, p_monthly, p_yearly, h_monthly):
         for l in (self.tab_pm_l, self.tab_py_l, self.tab_hm_l, self.tab_ann_l,
                   self.tab_drift_l, self.tab_rebal_l):
             self._clear_layout(l)
@@ -1785,7 +1676,7 @@ class MainWindow(QMainWindow):
         hdr4_w = QWidget(); hdr4_w.setLayout(hdr4)
         self.tab_ann_l.addWidget(hdr4_w)
         self.tab_ann_l.addWidget(build_yearly_table(p_yearly))
-        self._add_kpi_strip(p_yearly, conservative=conservative)
+        self._add_kpi_strip(p_yearly)
 
         # ── Allocation Glide Path tab ──
         gp = self.state.glide_path
@@ -1807,8 +1698,8 @@ class MainWindow(QMainWindow):
         else:
             msg = QLabel(
                 "No glide path available.\n\n"
-                "Run Advanced → Optimize Sticky Portfolio to generate a glide path\n"
-                "in Mode B, then click Run Calculations."
+                "Run Advanced → Optimize Sticky Portfolio to generate a glide path,\n"
+                "then click Run Calculations."
             )
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
             msg.setStyleSheet("color:#888;font-size:13px;")
@@ -1844,25 +1735,17 @@ class MainWindow(QMainWindow):
             msg2 = QLabel(
                 "No rebalancing activity detected.\n\n"
                 "Rebalancing costs appear here after running\n"
-                "Advanced → Optimize Sticky Portfolio (Mode B), then Run Calculations."
+                "Advanced → Optimize Sticky Portfolio, then Run Calculations."
             )
             msg2.setAlignment(Qt.AlignmentFlag.AlignCenter)
             msg2.setStyleSheet("color:#888;font-size:13px;")
             self.tab_rebal_l.addWidget(msg2)
 
-    def _add_kpi_strip(self, yearly, conservative: bool = False):
+    def _add_kpi_strip(self, yearly):
         if not yearly:
             return
         last = yearly[-1]
-        mode_label = "  [Conservative Mode]" if conservative else ""
-        strip = QGroupBox(f"30-Year End Summary{mode_label}")
-        if conservative:
-            strip.setStyleSheet(
-                "QGroupBox { font-weight:bold; color:#e67e22; "
-                "border:2px solid #e67e22; border-radius:5px; "
-                "margin-top:8px; padding-top:6px; }"
-                "QGroupBox::title { subcontrol-origin:margin; left:10px; "
-                "padding:0 4px; }")
+        strip = QGroupBox("30-Year End Summary")
         sl = QHBoxLayout(strip)
 
         def kpi(lbl, val, colour, tooltip=""):
@@ -2234,7 +2117,6 @@ class MainWindow(QMainWindow):
             try:
                 results = run_sensitivity(
                     self._planned_state(), scenarios,
-                    conservative_mode=self.btn_mode.isChecked(),
                     glide_path=self.state.glide_path)
             finally:
                 QApplication.restoreOverrideCursor()
@@ -2574,7 +2456,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "No Glide Path",
                 "No glide path is available.\n\n"
-                "Run Advanced → Optimize Sticky Portfolio (Mode B) to compute one,\n"
+                "Run Advanced → Optimize Sticky Portfolio to compute one,\n"
                 "then run Advanced → Glide Path Charts."
             )
             return
@@ -2608,7 +2490,7 @@ class MainWindow(QMainWindow):
 
     def _run_sticky_optimization(self):
         """
-        Run optimize_sticky_portfolio (Mode A or Mode B) using the current
+        Run optimize_sticky_portfolio using the current
         state.allocation_chunks and all known funds from the metrics CSV.
 
         On completion, stores state.glide_path so it's used by the next
@@ -2633,12 +2515,9 @@ class MainWindow(QMainWindow):
                 fund_map[f.name] = f
         all_funds_deduped = list(fund_map.values())
 
-        mode_label = "Mode A (Singular)" if self.state.allocation_mode == "singular" \
-                     else f"Mode B (Sticky, spread={self.state.rebalance_spread_years}yr)"
         reply = QMessageBox.question(
             self, "Optimize Sticky Portfolio",
             f"Run sticky portfolio optimization?\n\n"
-            f"Mode: {mode_label}\n"
             f"Chunks: {len(self.state.allocation_chunks)}\n"
             f"Fund universe: {len(all_funds_deduped)} seed funds + up to 50 similar\n\n"
             "This may take 30–120 seconds depending on universe size.",
@@ -2817,8 +2696,7 @@ class MainWindow(QMainWindow):
             reply2 = QMessageBox.question(
                 self, "Optimization Complete",
                 f"Glide path computed.\n\n"
-                f"Mode: {mode_label}\n"
-                f"Flat portfolio: {'Yes (Mode A)' if flat else 'No'}\n"
+                f"Flat portfolio: {'Yes' if flat else 'No'}\n"
                 f"Transition years: {trans if trans else '(none)'}\n\n"
                 + (f"Asset class ratios per chunk:\n{chunk_summary}\n" if chunk_summary else "")
                 + "Open Optimization Report for full details?",
@@ -2831,7 +2709,7 @@ class MainWindow(QMainWindow):
                 # a "Run Calculations first" placeholder on those tabs.
                 show_optimization_report(self.state, yearly_rows=None, parent=self)
             self.statusBar().showMessage(
-                f"Sticky optimization done [{mode_label}]. "
+                f"Sticky optimization done. "
                 f"{len(trans)} transition years. Click Run Calculations."
             )
 
@@ -2982,10 +2860,8 @@ class MainWindow(QMainWindow):
             # Sync all per-scenario widgets to defaults
             for si in range(4):
                 sw = self._swidgets[si]
-                sw['rb_mode_a'].setChecked(True)
                 sw['spin_spread'].setValue(4)
                 sw['chk_tax_optimise'].setChecked(False)
-                sw['btn_mode'].setChecked(False)
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
 
@@ -3021,10 +2897,8 @@ class MainWindow(QMainWindow):
             for si in range(4):
                 sw = self._swidgets[si]
                 s = self.scenarios[si]
-                if s.allocation_mode == "singular":
-                    sw['rb_mode_a'].setChecked(True)
-                else:
-                    sw['rb_mode_b'].setChecked(True)
+                # The app no longer offers the one-portfolio mode.
+                s.allocation_mode = "chunked_sticky"
                 sw['spin_spread'].setValue(s.rebalance_spread_years)
             # Reset results
             self._scenario_results = [None, None, None, None]
