@@ -305,3 +305,28 @@ def test_fetching_metrics_asks_for_no_file(window, qtbot, tmp_path, monkeypatch)
     d.btn_run.click()
     cmd, = started
     assert cmd[cmd.index("--input") + 1] == "db"
+
+
+@pytest.mark.parametrize("low_high, weight, runs", [
+    ({"Trough_Peak_CAGR_3Y": .06}, .65, False),
+    ({"Trough_Peak_CAGR_3Y": .06}, .5, True),
+    (LOW_HIGH, .65, True)])
+def test_allocate_capital_says_when_a_fetch_is_needed(
+        qtbot, tmp_path, monkeypatch, low_high, weight, runs):
+    pytest.importorskip("PySide6", reason="Qt not available")
+    from pathlib import Path
+
+    from swp_planner.gui import main as gui
+    said, started = [], []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(gui._SubprocessWorker, "start",
+                        lambda self: started.append(self._cmd))
+    s = plan(fund())
+    s.set_conservative_36m(True, weight)
+    d = gui.AllocateCapitalDialog(
+        Path(metrics(tmp_path / "m.csv", low_high)), tmp_path, s)
+    qtbot.addWidget(d)
+    d._run()
+    assert (len(started), len(said)) == ((1, 0) if runs else (0, 1))
+    if not runs:
+        assert "0.65" in said[0] and "Fetch Fund Metrics" in said[0]

@@ -74,7 +74,7 @@ from swp_planner.core.engine import (
 )
 from swp_planner.core.models import AppState, default_state
 from swp_planner.gui.fund_dialog import FundAllocationDialog
-from swp_planner.gui.metrics_file import describe, newer_metrics, use_metrics
+from swp_planner.gui.metrics_file import describe, lacks_low_and_high, newer_metrics, use_metrics
 from swp_planner.gui.tax_dialog import TaxRulesDialog
 from swp_planner.paths import child_env, module_command
 
@@ -3896,6 +3896,18 @@ class AllocateCapitalDialog(QDialog):
                 QMessageBox.warning(self, "Invalid Chunk",
                     f"Chunk {i+1}: Year From > Year To.")
                 return
+
+        weight = self.state.trough_weight
+        if (self.state.conservative_36m and abs(weight - TROUGH_WEIGHT) > 1e-9
+                and lacks_low_and_high(self.metrics_path)):
+            QMessageBox.warning(
+                self, "Fetch Fund Metrics First",
+                f"The weightage of {weight:.2f} for minima needs newer fund "
+                f"metrics than these:\n{self.metrics_path}\n"
+                f"({describe(self.metrics_path)})\n\n"
+                "Close this window, run Fund Data → Fetch Fund Metrics and "
+                "wait for its Complete message. Then come back here.")
+            return
 
         params = {
             "total_money":       self.w_total.value(),

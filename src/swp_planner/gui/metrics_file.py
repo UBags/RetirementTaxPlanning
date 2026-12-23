@@ -28,6 +28,13 @@ def describe(path: Path) -> str:
     return f"saved {when:%d %b %Y %H:%M}, {rows:,} funds"
 
 
+def lacks_low_and_high(path: Path) -> bool:
+    """True for a file made before the 36-month low and high were separate."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        columns = {c.strip() for c in next(csv.reader(f), [])}
+    return not {"Trough_CAGR_3Y", "Peak_CAGR_3Y"} <= columns
+
+
 def newer_metrics(current: Path, shared: Path | None = None) -> Path | None:
     """The data/funds file if it is newer than `current`, or `current` is
     missing; else None."""
