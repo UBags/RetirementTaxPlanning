@@ -51,6 +51,7 @@ AMFI and not on a retail platform. The batch runner counts them.
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 import urllib.request
 
@@ -147,6 +148,36 @@ def fetch_nav_text(url=NAV_URL, timeout=TIMEOUT, opener=None):
         return resp.read().decode("utf-8", errors="replace")
 
 
+def _nav_date(text):
+    try:
+        return dt.datetime.strptime(str(text).strip(), "%d-%b-%Y").date()
+    except ValueError:
+        return None
+
+
+# The file keeps schemes that stopped reporting years ago.
+DEAD_AFTER_DAYS = 30
+
+
+def live_rows(rows):
+    """Rows whose NAV is recent, judged against the newest in the file.
+
+    A DEAD ROW CAN CARRY A LIVE FUND'S NAME. Nippon India Ultra Short Term
+    Fund, Direct, Growth is listed twice: 143494, and 147675, a side-pocket
+    last priced in 2022 that used to say "Segregated Portfolio" in its name.
+    The side-pocket's history was being scored as the fund's.
+
+    A row without a readable date is kept; there is nothing to judge it by.
+    """
+    newest = max((r["nav_date"] for r in rows if r.get("nav_date")),
+                 default=None)
+    if newest is None:
+        return rows
+    oldest = newest - dt.timedelta(days=DEAD_AFTER_DAYS)
+    return [r for r in rows
+            if r.get("nav_date") is None or r["nav_date"] >= oldest]
+
+
 def parse_nav_text(text):
     """Rows from NAVAll.txt, each carrying the section it appeared under.
 
@@ -169,7 +200,8 @@ def parse_nav_text(text):
         if parts is None:
             continue
         out.append(dict(scheme_code=int(parts[0]), isin=parts[1] or None,
-                        name=parts[3], nav=parts[4], amc=amc,
+                        name=parts[3], nav=parts[4],
+                        nav_date=_nav_date(parts[5]), amc=amc,
                         scheme_type=scheme_type, category=category))
     return out
 
@@ -409,7 +441,7 @@ def load(url=NAV_URL, opener=None, timeout=TIMEOUT,
     nothing is a broken feed, not a quiet day.
     """
     text = fetch_nav_text(url, timeout=timeout, opener=opener)
-    rows = parse_nav_text(text)
+    rows = live_rows(parse_nav_text(text))
     funds = fund_names(rows, scheme_types=scheme_types)
     if len(funds) < min_funds:
         header = next((ln.strip() for ln in text.splitlines()

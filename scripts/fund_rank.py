@@ -43,11 +43,16 @@ if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
 from swp_planner.fund_filters import fund_score as FS  # noqa: E402
-from swp_planner.fund_filters.maturity import has_matured  # noqa: E402
+from swp_planner.fund_filters.maturity import has_matured, maturity  # noqa: E402
 from swp_planner.funddata.amfi_format import canonical_category  # noqa: E402
 from swp_planner.ingest import fund_store as F  # noqa: E402
 from swp_planner.lookup.api import normalise as _normalise  # noqa: E402
 from swp_planner.paths import FUNDS_DIR  # noqa: E402
+
+# Bond funds that wind up on a fixed date. AMFI files them under index funds
+# and funds of funds, beside equity ones: being far steadier they came first
+# there, which says what they are and not how good they are.
+TARGET_MATURITY = "Target Maturity Funds"
 
 DEFAULT_DSN = "dbname=RetirementPlanning"
 DEFAULT_METRICS = str(FUNDS_DIR / "Fund_Metrics_Output.csv")
@@ -157,6 +162,8 @@ def peer_groups(funds, min_peers=FS.MIN_PEERS):
         # renamed the categories are still stored under whichever name they had.
         cat = canonical_category(
             f.get("category") or f.get("metrics_category")) or "(uncategorised)"
+        if maturity(f.get("amfi_name") or f.get("label")):
+            cat = TARGET_MATURITY
         by_cat.setdefault(cat, []).append(f)
 
     groups, rolled = {}, {}

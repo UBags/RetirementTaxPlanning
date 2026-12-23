@@ -74,3 +74,12 @@ def test_jump_free_ranking_drops_a_fund_that_lived_on_one_recovery(
     assert M.main(["--metrics", str(src), "--out", str(out)]) == 0
     text = capsys.readouterr().out
     assert "F9" in text.split("ONLY BECAUSE OF JUMPS")[1]
+
+
+def test_a_fund_that_only_qualifies_with_its_losses_left_out_does_not():
+    cols = [*METRICS.columns, *M.CLEAN]
+    rows = [["Debt Scheme - C", f"F{i}", *[i / 100] * 6] for i in range(1, 10)]
+    rows[0][5:] = [.5] * 3                  # worst fund, best without its loss
+    df = M.compare(pd.DataFrame(rows, columns=cols)).set_index("Fund Name")
+    assert df.loc["F1", "7Y_clean_rank"] == 100
+    assert not df.loc["F1", "top_third_no_jumps"]

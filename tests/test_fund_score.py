@@ -695,3 +695,17 @@ def test_the_explanation_says_when_credit_does_not_apply():
     out = FS.score_category(funds)
     assert "(no debt)" in FS.explain(out[0])
     assert "(no debt)" not in FS.explain(out[-1])
+
+
+def test_target_maturity_funds_are_ranked_among_themselves():
+    """A bond fund held to maturity is steadier than any equity index fund, so
+    in one list it wins on what it is."""
+    cat = "Other Scheme - Index Funds"
+    funds = [dict(_fund(i, cat), amfi_name=f"X Nifty {i} Index Fund")
+             for i in range(6)]
+    funds += [dict(_fund(50 + i, cat),
+                   amfi_name=f"X Nifty SDL Dec 20{30 + i} Index Fund")
+              for i in range(6)]
+    groups = RK.peer_groups(funds)
+    assert {g: len(m) for g, m in groups.items()} == {
+        cat: 6, RK.TARGET_MATURITY: 6}

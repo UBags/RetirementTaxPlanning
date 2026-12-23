@@ -183,3 +183,23 @@ def test_behind_attempts_only_the_late_ones(conn, dsn, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "1 stored funds are behind 2026-11-30" in out
     assert "Motilal Oswal Large Cap Fund" in out
+
+
+def test_a_dead_side_pocket_does_not_take_the_funds_place():
+    """Real lines, AMFI file of 22 December 2026."""
+    rows = A.parse_nav_text("""
+Open Ended Schemes(Debt Scheme - Ultra Short Duration Fund)
+
+Nippon India Mutual Fund
+147675;-;INF204KB10H2;Nippon India Ultra Short Term Fund;Direct Plan;Growth Option;0.0000;10-Mar-2022
+143494;INF204K01YH3;-;Nippon India Ultra Short Term Fund;Direct Plan;Growth Option;4899.6032;22-Dec-2026
+""")
+    fund, = A.fund_names(A.live_rows(rows))
+    assert fund["scheme_codes"] == [143494]
+
+
+def test_rows_without_a_date_are_kept():
+    rows = [dict(scheme_code=1, nav_date=None),
+            dict(scheme_code=2, nav_date=TODAY),
+            dict(scheme_code=3, nav_date=dt.date(2024, 1, 1))]
+    assert [r["scheme_code"] for r in A.live_rows(rows)] == [1, 2]

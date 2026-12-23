@@ -92,3 +92,11 @@ def test_process_fund_carries_the_new_columns(monkeypatch):
     assert err is None
     assert row["5Y_CAGR"] > row["5Y_CAGR_No_Jumps"] > 0.05
     assert row["NAV_Flags"] == "2022-03-31 rose 15.0%"
+
+
+def test_a_fund_that_stopped_reporting_gets_no_returns(monkeypatch):
+    feed(monkeypatch, series(end="2021-03-12"))
+    monkeypatch.setattr(G, "_navs_reach", pd.Timestamp("2026-12-23"))
+    _, err = G.process_fund(
+        {"Fund Type": DEBT, "Fund Name": "X", "AMFI Code": "147675"}, {})
+    assert err.startswith("last NAV is 2021-03-12") and "147675" in err

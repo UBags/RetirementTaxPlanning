@@ -20,6 +20,8 @@ the best third of their category over 1, 5 AND 7 years.
 A THIRD TABLE, DEBT FUNDS ONLY, RANKS RETURNS WITHOUT ONE-DAY JUMPS. A bond
 written off and later recovered can put years of return into one day. Those
 returns are right but will not repeat; get_funds_data.py measures both.
+Leaving jumps out also leaves out real losses, so a fund must be in the top
+third on its actual returns as well.
 
 TARGET-MATURITY FUNDS ARE LEFT OUT. They wind down into cash, so their last
 year describes the calendar and not the fund.
@@ -75,8 +77,8 @@ def compare(metrics):
     # A fund without seven years of history has no 7Y rank and cannot qualify.
     df["top_third_all"] = ((df[RANKS] >= TOP_THIRD).all(axis=1)
                            & (df["peers"] >= MIN_PEERS))
-    df["top_third_no_jumps"] = ((df[CLEAN_RANKS] >= TOP_THIRD).all(axis=1)
-                                & (df["peers"] >= MIN_PEERS))
+    df["top_third_no_jumps"] = (df["top_third_all"]
+                                & (df[CLEAN_RANKS] >= TOP_THIRD).all(axis=1))
     return df.sort_values(["Fund Type", "keeping_up", "5Y_CAGR"],
                           ascending=[True, False, False])[COLUMNS]
 
@@ -127,7 +129,7 @@ def main(argv=None):
 
     clean = df[df.top_third_no_jumps].sort_values(
         ["Fund Type", CLEAN[1]], ascending=[True, False])
-    print(f"\n\nDEBT FUNDS, TOP THIRD WITHOUT ONE-DAY JUMPS: {len(clean):,} "
+    print(f"\n\nDEBT FUNDS, TOP THIRD WITH AND WITHOUT ONE-DAY JUMPS: {len(clean):,} "
           f"funds (top {a.top} each)")
     if df[CLEAN[0]].isna().all():
         print("no such returns in this metrics file; run get_funds_data.py")

@@ -703,6 +703,19 @@ class NavMissing(requests.RequestException):
 # main() sets this. Without it every NAV comes from mfapi.in.
 _nav_db: Optional[NavReader] = None
 
+# main() sets this to the date the NAVs should reach. A fund whose last NAV is
+# well short of it has closed, or has the wrong AMFI code; either way its
+# "1Y return" would describe some other year.
+_navs_reach: Optional[pd.Timestamp] = None
+DEAD_AFTER_DAYS = 30
+
+
+def _refuse_dead(daily: pd.DataFrame, amfi_code) -> None:
+    last = daily["date"].iloc[-1]
+    if _navs_reach is not None and (_navs_reach - last).days > DEAD_AFTER_DAYS:
+        raise ValueError(f"last NAV is {last.date()}: closed, or the wrong "
+                         f"AMFI code ({amfi_code})")
+
 
 def _scheme_json(amfi_code) -> dict:
     """One scheme's NAVs as published: from the database, else mfapi.in."""
@@ -2081,6 +2094,7 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
     try:
         debt    = nav_adjust.is_debt(fund_type)
         daily   = _nav_history_frame(str(amfi_code), debt=debt)
+        _refuse_dead(daily, amfi_code)
         metrics = compute_metrics(_month_ends(daily), fund_type)
         metrics.update(trailing_returns(daily, debt))
         metrics["NAV_Flags"] = nav_flags(daily, debt)
@@ -2216,8 +2230,10 @@ def main():
     parser.add_argument("--dsn", default=default_dsn())
     args = parser.parse_args()
 
-    global _nav_db
+    global _nav_db, _navs_reach
     _nav_db = _open_nav_db(args.navs, args.dsn)
+    _navs_reach = (pd.Timestamp(_nav_db.loaded_to()) if _nav_db
+                   else pd.Timestamp.today().normalize())
 
     # ── Ensure output directory exists ────────────────────────────────────────
     # The --output path is supplied by main.py as an absolute path inside the
