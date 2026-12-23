@@ -296,14 +296,17 @@ def show_today(m, top):
 # ── backtest ────────────────────────────────────────────────────────────────
 
 def one_per_scheme(ret, info):
-    """Codes to keep: the oldest of each set of plans that move as one."""
+    """Codes to keep: the oldest of each set of plans of one scheme, which
+    share its name or move as one."""
     keep = []
     for _, g in info.groupby("amc"):
-        codes = list(g.sort_values("first").index)
+        g = g.sort_values("first")
+        codes, name = list(g.index), list(g["fund"].str.lower().str.strip())
         c = np.atleast_2d(np.corrcoef(ret[codes].to_numpy().T))
         kept = []
         for i in range(len(codes)):
-            if not any(c[i, j] > SAME_SCHEME for j in kept):
+            if not any(c[i, j] > SAME_SCHEME or name[i] == name[j]
+                       for j in kept):
                 kept.append(i)
         keep += [codes[i] for i in kept]
     return keep
@@ -329,6 +332,21 @@ def outcome(nav, rf, at, kinds, forward=FORWARD):
         "fwd_max_dd": k["max_dd"], "closed": gone.any()})
 
 
+def add_scores(m):
+    """Every predictor the backtest compares, from the measures in `m`."""
+    p = pillars(m, m["type"])
+    first = pillars(m, m["type"], debt_worst=True)
+    m = m.join(p)
+    m["combined"] = combine(p, weight_frame(p))
+    m["equal"] = combine(p, weight_frame(p) * 0 + 1)
+    m["worst_in"] = combine(first, weight_frame(first))
+    no_loss = p.drop(columns="loss")
+    m["no_loss"] = combine(no_loss, weight_frame(no_loss))
+    m["pervar"] = sum((m[f"excess_{w}"] / m[f"std_{w}"] ** 2).groupby(
+        m["type"]).rank(pct=True) for w in WINDOWS)
+    return m
+
+
 def backtest(nav, rf, info, forward=FORWARD, step=STEP):
     """One row per fund and cohort: predictors known then, and what followed."""
     out = []
@@ -344,16 +362,7 @@ def backtest(nav, rf, info, forward=FORWARD, step=STEP):
         m = m[m.groupby("type")["fund"].transform("size") >= MIN_GROUP]
         if m.empty:
             continue
-        p = pillars(m, m["type"])
-        first = pillars(m, m["type"], debt_worst=True)
-        m = m.join(p)
-        m["combined"] = combine(p, weight_frame(p))
-        m["equal"] = combine(p, weight_frame(p) * 0 + 1)
-        m["worst_in"] = combine(first, weight_frame(first))
-        no_loss = p.drop(columns="loss")
-        m["no_loss"] = combine(no_loss, weight_frame(no_loss))
-        m["pervar"] = sum((m[f"excess_{w}"] / m[f"std_{w}"] ** 2).groupby(
-            m["type"]).rank(pct=True) for w in WINDOWS)
+        m = add_scores(m)
         res = m.join(outcome(nav, rf, at, m["type"], forward))
         res["cohort"] = at.date()
         out.append(res)
@@ -483,11 +492,11 @@ def show_backtest(b, forward=FORWARD, step=STEP):
           "independent evidence there is.")
     if apart < 6:
         print("TOO FEW for a verdict that can be relied on.")
-    n = b.groupby(["type", "cohort"]).agg(funds=("fund", "size"),
-                                          closed=("closed", "sum"))
-    print("\nfunds per date (min-max), and how many closed within a period")
-    print(n.groupby("type").agg(fewest=("funds", "min"), most=("funds", "max"),
-                                closed=("closed", "sum")).to_string())
+    n = b.groupby(["type", "cohort"]).agg(funds=("fund", "size"))
+    print("\nfunds per date (min-max), and how many different ones closed")
+    n = n.groupby("type").agg(fewest=("funds", "min"), most=("funds", "max"))
+    n["closed"] = b[b["closed"].astype(bool)].groupby("type")["fund"].nunique()
+    print(n.fillna(0).astype(int).to_string())
     print("\nRANK CORRELATION with what followed: 1 perfect, 0 useless, "
           "negative misleading.\nBrackets: 90% interval. The main test is the "
           "following Sharpe, within each category.")
@@ -498,7 +507,7 @@ def show_backtest(b, forward=FORWARD, step=STEP):
             print(f"\n{kind.upper()}, {title}\n{_table(ic, boots).to_string()}")
             if len(by) == 2:
                 print("=> " + verdict(ic, boots))
-    print(f"\nBY FIFTH of the measure within its category, 5 = best: mean of "
+    print(f"\nBY FIFTH of the measure within its category, 5 = best: median of "
           f"what followed, % a year\nblow-ups: % of funds that fell more than "
           f"{-BLOW_UP:.0%} (debt only)")
     for col in ("combined", "sharpe"):
@@ -515,8 +524,10 @@ def fifths(b, col):
         "Max_DD": b["fwd_max_dd"] * 100,
         "blow-ups": (b["fwd_max_dd"] < BLOW_UP).where(b["type"] == "debt")
         * 100.0})
-    # each date counts once, however many funds it has
-    t = d.groupby(["type", "fifth", "cohort"]).mean().groupby(
+    # Medians, since one wound-up fund's repayment can show as +200%. Each
+    # date counts once, however many funds it has.
+    g = d.groupby(["type", "fifth", "cohort"])
+    t = g[["return", "std", "Max_DD"]].median().assign(**{"blow-ups": g["blow-ups"].mean()}).groupby(
         ["type", "fifth"]).mean()
     return t.round(2)
 

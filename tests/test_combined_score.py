@@ -150,6 +150,17 @@ def test_plans_of_one_scheme_count_once():
     assert C.one_per_scheme(ret, info) == ["n1", "n2"]
     info["amc"] = ["H", "J", "J"]               # different houses: both stay
     assert len(C.one_per_scheme(ret, info)) == 3
+    info["fund"] = ["a", "B Fund", "b fund"]    # one scheme, whatever it did
+    assert C.one_per_scheme(ret, info) == ["n0", "n1"]
+
+
+def test_one_absurd_return_does_not_move_the_fifths():
+    n = 50
+    b = pd.DataFrame(dict(cohort=1, type="debt", category="X", fund="f",
+                          combined=range(n), fwd_excess=.01, fwd_std=.01,
+                          fwd_max_dd=-.01))
+    b.loc[0, "fwd_excess"] = 2.0
+    assert (C.fifths(b, "combined")["return"] == 1).all()
 
 
 def test_worst_return_counts_for_equity_but_not_debt():
