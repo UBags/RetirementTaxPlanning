@@ -201,4 +201,5 @@ def _state_with_distinctive_values() -> AppState:
         bi_tolerances={"return": 0.003},
         allocation_params={"total_money": 1500.0},
         conservative_36m=True,
+        trough_weight=0.7,
     )

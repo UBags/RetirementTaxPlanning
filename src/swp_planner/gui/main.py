@@ -56,9 +56,15 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
-from swp_planner.config.chunk_defaults import MAX_FUND_DD_PCT, MAX_FUND_STD_PCT
+from swp_planner.config.chunk_defaults import (
+    MAX_FUND_DD_PCT,
+    MAX_FUND_STD_PCT,
+    TROUGH_WEIGHT,
+    TROUGH_WEIGHT_RANGE,
+)
 from swp_planner.core.engine import (
     FundWithdrawalDetail,
     MonthlyRow,
@@ -1207,12 +1213,10 @@ class MainWindow(QMainWindow):
         self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
         self._act(m, "FD Rates (tax comparison)...", self._open_fd_rate_chunks)
         m.addSeparator()
-        self.act_conservative = QAction(
-            "Use conservative returns derived from 36-month rolling window",
-            self, checkable=True)
-        # triggered, not toggled: opening a project ticks it without asking.
-        self.act_conservative.triggered.connect(self._set_conservative)
-        m.addAction(self.act_conservative)
+        m.addAction(self._conservative_item())
+        # The tick and the weightage take effect together, once, on leaving
+        # the menu: it stays open while the two are being set.
+        m.aboutToHide.connect(self._set_conservative, Qt.QueuedConnection)
 
         m = mb.addMenu("&2. Fund Data")
         self._act(m, "Fetch Scheme Names...",  self._fetch_scheme_names)
@@ -2287,17 +2291,56 @@ class MainWindow(QMainWindow):
                                      on_done=self._offer_refresh)
         dlg.exec()
 
-    def _set_conservative(self, on: bool):
-        """My Plan's checkbox, for all four options at once."""
+    def _conservative_item(self) -> QWidgetAction:
+        """My Plan's last line: a checkbox with a weightage inside it."""
+        self.chk_conservative = QCheckBox(
+            "Use conservative returns derived from 36-month rolling window with")
+        self.spn_trough = QDoubleSpinBox()
+        self.spn_trough.setRange(*TROUGH_WEIGHT_RANGE)
+        self.spn_trough.setSingleStep(0.05)
+        self.spn_trough.setDecimals(2)
+        self.spn_trough.setValue(TROUGH_WEIGHT)
+        self.spn_trough.setEnabled(False)
+        self.chk_conservative.toggled.connect(self.spn_trough.setEnabled)
+        box = QWidget()
+        box.setToolTip(
+            "Adds one more candidate to each fund's expected return, which is "
+            "always the lowest one:\nweightage × minima + (1 − weightage) × "
+            "maxima\nof its 36-month rolling return.")
+        row = QHBoxLayout(box)
+        row.setContentsMargins(10, 3, 14, 3)
+        row.addWidget(self.chk_conservative)
+        row.addWidget(self.spn_trough)
+        row.addWidget(QLabel("weightage for minima."))
+        row.addStretch()
+        item = QWidgetAction(self)
+        item.setText(self.chk_conservative.text())
+        item.setDefaultWidget(box)
+        return item
+
+    def _show_conservative(self):
+        """Put the project's setting into the menu."""
+        self.chk_conservative.setChecked(self.state.conservative_36m)
+        self.spn_trough.setValue(self.state.trough_weight)
+
+    def _set_conservative(self):
+        """Take over the menu's checkbox and weightage, for all four options
+        at once. Does nothing if neither has changed."""
         import copy as _copy
+        on, weight = self.chk_conservative.isChecked(), self.spn_trough.value()
+        if (on == self.state.conservative_36m
+                and (not on or abs(weight - self.state.trough_weight) < 1e-9)):
+            return
         old = [_copy.deepcopy(s) for s in self.scenarios]
         for s in self.scenarios:
-            s.set_conservative_36m(on)
+            s.set_conservative_36m(on, weight)
         held = set().union(*(s.held_funds() for s in self.scenarios))
         if not held:
             return
         have = {f.name for s in self.scenarios for f in s._every_fund()
-                if f.trough_peak_cagr is not None}
+                if f.low_high_return() is not None}
+        only_average = any(f.trough_cagr is None and f.name in held & have
+                           for s in self.scenarios for f in s._every_fund())
         without = sorted(held - have)
         if on and len(without) == len(held):
             QMessageBox.information(
@@ -2311,6 +2354,12 @@ class MainWindow(QMainWindow):
         if on and without:
             text += ("\n\nNo 36-month figure, so these keep their usual "
                      "return:\n" + "\n".join(without))
+        if on and only_average and abs(weight - TROUGH_WEIGHT) > 1e-9:
+            text += (f"\n\nThe weightage of {weight:.2f} is not in use yet for "
+                     "some or all of your funds: they hold only the plain "
+                     "average of minima and maxima.\n\n"
+                     "Run Fund Data → Fetch Fund Metrics and choose Yes when it offers to update "
+                     "your funds.")
         text += ("\n\nPress Run Calculations on each option to see the "
                  "effect.\n\nThe funds themselves were chosen without this "
                  "change. Allocate Capital will take it into account."
@@ -2592,8 +2641,10 @@ class MainWindow(QMainWindow):
                                              "combined_ratio", "cagr_1", "cagr_3",
                                              "cagr_5", "cagr_10", "worst_exp_ret",
                                              "amfi_fund_type",
+                                             "trough_cagr", "peak_cagr",
                                              "trough_peak_cagr",
-                                             "use_trough_peak"):
+                                             "use_trough_peak",
+                                             "trough_weight"):
                                     setattr(new_f, attr, getattr(uf, attr))
                                 break
                         ac.funds.append(new_f)
@@ -2845,7 +2896,7 @@ class MainWindow(QMainWindow):
                 sw['chk_tax_optimise'].setChecked(False)
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
-            self.act_conservative.setChecked(self.state.conservative_36m)
+            self._show_conservative()
 
     def _open_project(self):
         start_dir = str(self.output_dir)
@@ -2887,10 +2938,10 @@ class MainWindow(QMainWindow):
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
             # One setting for all four, whatever a hand-edited file says.
-            on = self.state.conservative_36m
+            on, weight = self.state.conservative_36m, self.state.trough_weight
             for s in self.scenarios:
-                s.set_conservative_36m(on)
-            self.act_conservative.setChecked(on)
+                s.set_conservative_36m(on, weight)
+            self._show_conservative()
             inv = self.state.investment_date
             self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
             self.statusBar().showMessage(f"Loaded: {path}")
@@ -3884,7 +3935,9 @@ class AllocateCapitalDialog(QDialog):
             "--chunks-file",       chunks_file,
             "--mode",              "coarse",
             "--pulp-commonality",
-            *(["--conservative-36m"] if self.state.conservative_36m else []),
+            *(["--conservative-36m", "--trough-weight",
+               f"{self.state.trough_weight:.2f}"]
+              if self.state.conservative_36m else []),
         )
         self._log_start = len(self.log_area.toPlainText())
         self._log(f"\n$ {' '.join(cmd)}\n")

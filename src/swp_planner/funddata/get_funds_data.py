@@ -1750,14 +1750,15 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     _label = {36: "3Y", 60: "5Y", 84: "7Y", 120: "10Y"}.get(window_months)
     _floor = _MIN_READINGS.get(_label, 12)
     _pctile = float(np.percentile(cagrs, _pct)) if len(cagrs) >= _floor else None
+    _low, _high = trough_and_peak(cagrs if len(cagrs) >= _floor else [])
 
     return {
         "avg_cagr":     float(np.mean(cagrs)),
         "min_cagr":     float(np.min(cagrs)),
         "pctile_cagr":  _pctile,
         "pctile_used":  _pct,
-        "trough_peak":  (trough_peak_average(cagrs)
-                         if len(cagrs) >= _floor else None),
+        "trough_cagr":  _low,
+        "peak_cagr":    _high,
         # Window end dates, aligned 1:1 with _cagrs below.
         "_cagr_dates":  [str(d.date()) if hasattr(d, "date") else str(d)
                          for d in cagr_dates],
@@ -1771,9 +1772,9 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     }
 
 
-def trough_peak_average(cagrs: list) -> Optional[float]:
-    """Average of the first major low of a rolling-return series and the
-    highest value from that low onwards. None for an empty series.
+def trough_and_peak(cagrs: list) -> tuple:
+    """The first major low of a rolling-return series and the highest value
+    from that low onwards. (None, None) for an empty series.
 
     A low is MAJOR when the series fell at least half of its own range to get
     there and then won back at least half of it, which passes over the
@@ -1782,7 +1783,7 @@ def trough_peak_average(cagrs: list) -> Optional[float]:
     yet recovered uses the lowest since the fall.
     """
     if not cagrs:
-        return None
+        return None, None
     major = (max(cagrs) - min(cagrs)) / 2
     high, low = cagrs[0], None
     for i, v in enumerate(cagrs):
@@ -1796,7 +1797,7 @@ def trough_peak_average(cagrs: list) -> Optional[float]:
             break
     if low is None:
         low = int(np.argmin(cagrs))
-    return float((cagrs[low] + max(cagrs[low:])) / 2)
+    return float(cagrs[low]), float(max(cagrs[low:]))
 
 
 def _max_drawdown(nav: pd.Series) -> float:
@@ -2038,7 +2039,8 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str) -> dict:
         out[f"Max_Std_Dev_{label}"]  = _r(r.get("max_std_dev"))
         out[f"Worst_Max_DD_{label}"] = _r(r.get("worst_max_dd"))
 
-    out["Trough_Peak_CAGR_3Y"] = _r(rolling["3Y"].get("trough_peak"))
+    out["Trough_CAGR_3Y"] = _r(rolling["3Y"].get("trough_cagr"))
+    out["Peak_CAGR_3Y"]   = _r(rolling["3Y"].get("peak_cagr"))
 
     # Side-channel: raw rolling series for chart popup.
     # Stored under "_rolling_series" key — stripped before CSV export.
@@ -2401,7 +2403,7 @@ def main():
         "Avg_Std_Dev_5Y",
         "Max_Std_Dev_5Y",  "Worst_Max_DD_5Y",
         "Avg_CAGR_3Y",     "Min_CAGR_3Y",     "Pctile_CAGR_3Y",
-        "Trough_Peak_CAGR_3Y",
+        "Trough_CAGR_3Y",  "Peak_CAGR_3Y",
         "Avg_Std_Dev_3Y",
         "Max_Std_Dev_3Y",  "Worst_Max_DD_3Y",
         "Combined_Ratio_10Y", "Combined_Ratio_7Y",

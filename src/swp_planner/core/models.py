@@ -9,6 +9,8 @@ from dataclasses import dataclass, field, fields
 from datetime import date
 from typing import Dict, List, Optional, Tuple
 
+from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHT_RANGE
+
 # Plan length in financial years for a state that does not say otherwise --
 # both the dataclass default and the value a pre-horizon save file loads as.
 # Defined once so "a plan is 30 years unless told otherwise" has exactly one
@@ -262,12 +264,17 @@ class FundEntry:
     pctile_cagr_5: Optional[float] = None
     pctile_cagr_7: Optional[float] = None
     pctile_cagr_10: Optional[float] = None
-    # Average of the first major low of the 36-month rolling return and the
-    # high after it, in percent (get_funds_data.trough_peak_average).
+    # First major low of the 36-month rolling return and the high after it, in
+    # percent (get_funds_data.trough_and_peak).
+    trough_cagr: Optional[float] = None
+    peak_cagr:   Optional[float] = None
+    # Their plain average: all that figures fetched before the weightage
+    # existed have.
     trough_peak_cagr: Optional[float] = None
-    # Whether that figure is a candidate. AppState.set_conservative_36m()
-    # sets it on every fund of the plan.
+    # Whether the two are a candidate, and the low's share of it.
+    # AppState.set_conservative_36m() sets both on every fund of the plan.
     use_trough_peak: bool = False
+    trough_weight: float = TROUGH_WEIGHT
     # Conservative-mode return: Worst_Exp_Ret_% from fund analyser
     # = min historical rolling CAGR minus STT adjustment (annualised %).
     # None when fund metrics haven't been imported yet.
@@ -302,7 +309,7 @@ class FundEntry:
              rolling columns entirely.
           4. `default`.
 
-        The 36-month low-high average, when in use, then lowers that figure
+        The 36-month low-high figure, when in use, then lowers that figure
         if it is smaller: see cautious().
 
         Returns None rather than guessing when nothing is available and no
@@ -321,11 +328,25 @@ class FundEntry:
         return self.cautious(default)
 
     def cautious(self, pct: Optional[float]) -> Optional[float]:
-        """`pct`, or the 36-month low-high average if in use and smaller."""
-        extra = self.trough_peak_cagr
-        if not self.use_trough_peak or extra is None or extra <= 0:
+        """`pct`, or the 36-month low-high figure if in use and smaller."""
+        extra = self.low_high_return()
+        if not self.use_trough_peak or extra is None:
             return pct
         return extra if pct is None else min(pct, extra)
+
+    def low_high_return(self) -> Optional[float]:
+        """weightage x low + (1 - weightage) x high, in percent."""
+        if self.trough_cagr is None or self.peak_cagr is None:
+            return self.trough_peak_cagr
+        w = self.trough_weight
+        return w * self.trough_cagr + (1 - w) * self.peak_cagr
+
+
+def clamp_trough_weight(value) -> float:
+    """A weightage within the allowed range; the default if there is none."""
+    low, high = TROUGH_WEIGHT_RANGE
+    return TROUGH_WEIGHT if value is None else min(high, max(low, float(value)))
+
 
 @dataclass
 class OtherIncome:
@@ -600,6 +621,8 @@ class AppState:
     # My Plan → Use conservative returns derived from 36-month rolling window.
     # Change it with set_conservative_36m().
     conservative_36m: bool = False
+    # The low's share of that figure; the high after it has the rest.
+    trough_weight: float = TROUGH_WEIGHT
 
     # Number of years centred on each chunk boundary over which the glide-path
     # interpolation spreads the rebalance.  Only used in Mode B.
@@ -831,7 +854,7 @@ class AppState:
             "huf_annual_requirements",
             "allocation_mode", "rebalance_spread_years",
             "selected_robustness_rank", "bi_tolerances",
-            "allocation_params", "conservative_36m",
+            "allocation_params", "conservative_36m", "trough_weight",
         }
         d = {k: v for k, v in d.items() if k in known_keys}
 
@@ -864,6 +887,7 @@ class AppState:
             bi_tolerances=d.get("bi_tolerances", None),
             allocation_params=d.get("allocation_params", None),
             conservative_36m=bool(d.get("conservative_36m", False)),
+            trough_weight=clamp_trough_weight(d.get("trough_weight")),
         )
         # ── Migration: populate missing chunks from older save files ─────
         # These span the whole plan, so they are keyed to the horizon rather
@@ -1079,7 +1103,11 @@ class AppState:
             pc5  = _f("Pctile_CAGR_5Y");  fund.pctile_cagr_5  = (pc5  * 100) if pc5  is not None else None
             pc7  = _f("Pctile_CAGR_7Y");  fund.pctile_cagr_7  = (pc7  * 100) if pc7  is not None else None
             pc10 = _f("Pctile_CAGR_10Y"); fund.pctile_cagr_10 = (pc10 * 100) if pc10 is not None else None
-            tp3 = _f("Trough_Peak_CAGR_3Y"); fund.trough_peak_cagr = (tp3 * 100) if tp3 is not None else None
+            for attr, col in (("trough_cagr", "Trough_CAGR_3Y"),
+                              ("peak_cagr", "Peak_CAGR_3Y"),
+                              ("trough_peak_cagr", "Trough_Peak_CAGR_3Y")):
+                v = _f(col)
+                setattr(fund, attr, v * 100 if v is not None else None)
             # The AMFI regulatory sub-category. Present in column 1 of the CSV
             # since the beginning and never read until now, so amfi_fund_type
             # was always None -- which is why liquid funds had to be
@@ -1105,6 +1133,7 @@ class AppState:
                     updated_names.add(f.name)
         for f in self._every_fund():
             f.use_trough_peak = self.conservative_36m
+            f.trough_weight = self.trough_weight
         return len(updated_names)
 
     def _every_fund(self) -> List["FundEntry"]:
@@ -1125,13 +1154,20 @@ class AppState:
                 auto.append((r, source))
         return auto
 
-    def set_conservative_36m(self, on: bool) -> None:
-        """Add the 36-month low-high average to every fund's return
-        candidates, or take it out. Rates that came from the funds follow."""
+    def set_conservative_36m(self, on: bool,
+                             trough_weight: Optional[float] = None) -> None:
+        """Add the 36-month low-high figure to every fund's return candidates,
+        or take it out. Rates that came from the funds follow.
+
+        trough_weight: the low's share of it; None leaves it as it is.
+        """
         auto = self._rates_from_funds()
         self.conservative_36m = bool(on)
+        if trough_weight is not None:
+            self.trough_weight = clamp_trough_weight(trough_weight)
         for f in self._every_fund():
             f.use_trough_peak = self.conservative_36m
+            f.trough_weight = self.trough_weight
         for r, source in auto:
             r.annual_return = source()
 

@@ -9,6 +9,8 @@ import pytest
 
 pytest.importorskip("PySide6", reason="Qt not available")
 
+from PySide6.QtWidgets import QWidgetAction  # noqa: E402
+
 from swp_planner.gui import main as gui  # noqa: E402
 
 # Every handler the 0.10.0 menus could reach, but for importing metrics from a
@@ -48,12 +50,16 @@ def window(qtbot, tmp_path, monkeypatch):
     monkeypatch.undo()
 
 
-def test_every_action_is_reachable_exactly_once(window):
+def test_every_action_is_reachable_exactly_once(window, qtbot):
     for m in window.menuBar().actions():
         for a in m.menu().actions():
             if not a.isSeparator():
                 before = len(window.called)
-                a.trigger()
+                if isinstance(a, QWidgetAction):     # applied on leaving
+                    m.menu().aboutToHide.emit()
+                    qtbot.wait(1)
+                else:
+                    a.trigger()
                 assert len(window.called) == before + 1, a.text()
     assert sorted(window.called) == sorted(HANDLERS)
 

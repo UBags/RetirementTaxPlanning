@@ -73,6 +73,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 __all__ = [
     "MAX_FUND_DD_PCT",
     "MAX_FUND_STD_PCT",
+    "TROUGH_WEIGHT",
+    "TROUGH_WEIGHT_RANGE",
     "CANONICAL_HORIZON",
     "FD_BENCHMARK_CHUNKS",
     "SPREADS_PCT",
@@ -87,6 +89,11 @@ CANONICAL_HORIZON = 30
 # worst fall, the larger of the latest 3, 5 and 10-year figures. 0 = no limit.
 MAX_FUND_STD_PCT = 2.0
 MAX_FUND_DD_PCT = 2.25
+
+# My Plan -> Use conservative returns: the share of the 36-month low in
+# weightage x low + (1 - weightage) x high.
+TROUGH_WEIGHT = 0.5
+TROUGH_WEIGHT_RANGE = (0.2, 0.9)
 
 # Chunk end-years for the canonical 30-year horizon, per Option.
 _CANONICAL_ENDS: Dict[int, Tuple[int, ...]] = {

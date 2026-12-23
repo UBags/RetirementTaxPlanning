@@ -1062,7 +1062,7 @@ class Engine:
         # Same metric as AllocationChunk.optimized_yield(), which feeds
         # return_chunks, the UI, and the Monte Carlo deterministic mean.
         _pct = fund.expected_return()
-        if _pct is not None and _pct > 0:
+        if _pct is not None:
             return _pct / 100.0
         # Fallback: the pre-2.1 chain, kept verbatim so a FundEntry loaded
         # from a project file that predates the Avg_CAGR_* columns projects

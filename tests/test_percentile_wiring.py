@@ -227,7 +227,7 @@ def test_every_rolling_stat_exported_is_whitelisted():
         "pctile_cagr": "Pctile_CAGR_3Y", "pctile_used": "Return_Pctile",
         "avg_std_dev": "Avg_Std_Dev_3Y", "max_std_dev": "Max_Std_Dev_3Y",
         "worst_max_dd": "Worst_Max_DD_3Y",
-        "trough_peak": "Trough_Peak_CAGR_3Y",
+        "trough_cagr": "Trough_CAGR_3Y", "peak_cagr": "Peak_CAGR_3Y",
     }
     unmapped = sorted(public - set(stat_to_col))
     assert not unmapped, (
