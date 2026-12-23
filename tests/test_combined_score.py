@@ -193,6 +193,38 @@ def test_market_split_sees_through_a_rising_market():
     assert t[("equity", "rose")] < -.5 and t[("equity", "fell")] > .5
 
 
+def test_ratio_windows_use_only_their_own_months():
+    nav = navs(A=(.008, .01), B=(.006, .02))
+    m = C.measures(nav, RF, MONTHS[-1])
+    r = nav.pct_change().iloc[-24:] - RF.iloc[-24:].to_numpy()[:, None]
+    assert m["sharpe_24"].to_numpy() == pytest.approx(
+        (r.mean() / r.std() * 12 ** .5).to_numpy())
+    # the usual Sharpe is one of them when the look-back is seven years
+    m7 = C.measures(nav, RF, MONTHS[-1], 7)
+    assert m7["sharpe"].equals(m7["sharpe_60"].rename("sharpe"))
+
+
+def test_app_score_is_what_fund_rank_computes():
+    from swp_planner.fund_filters import fund_score as FS
+    nav = navs(**{f"f{i}": (.004 + i * 4e-4, .01 + (i * 7 % 5) / 500)
+                  for i in range(12)})
+    m = C.measures(nav, RF, MONTHS[-1]).assign(type="debt", category="X")
+    theirs = {f["code"]: f["base_score"] for f in FS.score_category([
+        dict(code=c, sortino=r.sortino, calmar=r.calmar, volatility=r.vol,
+             history_years=12) for c, r in m.iterrows()])}
+    ours = C.app_score(m).rank()
+    assert ours.equals(pd.Series(theirs)[ours.index].rank())
+
+
+def test_trying_twelve_windows_on_noise_finds_nothing():
+    found = 0
+    for seed in range(8):
+        nav = _noise(np.random.default_rng(100 + seed), 60)
+        t = C.windows_table(C.backtest(nav, RF, _info(nav.columns)))["debt"]
+        found += (t[""] == "BETTER").any()
+    assert len(t) == 13 and found <= 2
+
+
 def test_plans_of_one_scheme_count_once():
     ret = _noise(np.random.default_rng(0), 3).pct_change().iloc[1:]
     ret["n1"] = ret["n0"] + 5e-4                # same paper, lower fee
@@ -282,3 +314,4 @@ def test_both_modes_from_the_database(tmp_path, capsys, monkeypatch):
         "2018-02-28", "2025-11-30")
     out = capsys.readouterr().out
     assert "RANK CORRELATION" in out and "stability, 12m" in out
+    assert "WHICH WINDOW" in out and "Calmar 36m" in out

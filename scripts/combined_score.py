@@ -69,6 +69,7 @@ WINDOWS = {24: 120, 36: 84, 60: 60}     # window: month ends averaged
 ROLLS = {12: 120, **WINDOWS}            # 12 is only for stability12
 LOOKBACK = 12           # years of history a fund must have
 RATIO_MONTHS = 120
+RATIO_WINDOWS = (12, 24, 36, 60)         # months; tested in the backtest only
 FLOOR = 10.0            # a pillar's lowest value, so that one bad rank hurts
 #                         a great deal without making the others irrelevant
 MIN_GROUP = 10
@@ -117,6 +118,9 @@ def measures(nav, rf, at, lookback=LOOKBACK):
         out[f"std_{w}"] = roll.std()
         out[f"worst_{w}"] = roll.min()
     out = out.join(ratios(past.iloc[-(months + 1):], r))
+    for w in RATIO_WINDOWS:
+        out = out.join(ratios(past.iloc[-(w + 1):], r)[
+            ["sharpe", "sortino", "calmar"]].add_suffix(f"_{w}"))
     return out
 
 
@@ -133,7 +137,7 @@ def ratios(nav, rf):
         # Liquid funds never have a losing month; 0.1% stands in for theirs.
         "calmar": ((nav.iloc[-1] / nav.iloc[0]) ** (1 / years) - 1)
         / dd.abs().clip(lower=MIN_DRAWDOWN),
-        "max_dd": dd})
+        "max_dd": dd, "vol": ex.std() * np.sqrt(12)})
 
 
 # ── the score ───────────────────────────────────────────────────────────────
@@ -188,6 +192,21 @@ def pillar_score(m, group):
     w = pd.Series(PILLAR_WEIGHTS)
     logs = np.log(p.clip(lower=FLOOR))
     return np.exp((logs * w).sum(axis=1) / w.sum()), p
+
+
+def app_score(m):
+    """The score the app uses (fund_rank.py), without its credit multiplier.
+
+    Its history term is the same for every fund here, so it is left out.
+    """
+    small = m.groupby("category")["type"].transform("size") < FS.MIN_PEERS
+    group = m["category"].where(~small, m["type"])
+
+    def pct(col, high=True):
+        return m[col].groupby(group).rank(pct=True, ascending=high)
+    w = FS.WEIGHTS
+    return (w["risk_adjusted"] * pct("sortino") + w["drawdown"] * pct("calmar")
+            + w["volatility"] * pct("vol", high=False)).round(9)
 
 
 def kind_of(category):
@@ -360,6 +379,7 @@ def add_scores(m):
     m["combined"] = product(factors(m))
     m["stability_part"] = stability_part(m)
     m["stability12"] = stability12(m)
+    m["app"] = app_score(m)
     m["pervar"] = sum((m[f"excess_{w}"] / m[f"std_{w}"] ** 2).groupby(
         m["type"]).rank(pct=True) for w in WINDOWS)
     return m
@@ -393,26 +413,31 @@ SIMPLE = {"sharpe": "Sharpe", "sortino": "Sortino", "calmar": "Calmar",
           "return": "past return alone", "pervar": "excess / variance"}
 VARIANTS = {"stability_part": "stability, 24m & 36m",
             "stability12": "stability, 12m",
-            "pillars": "earlier pillar score"}
+            "pillars": "earlier pillar score",
+            "app": "app's fund_rank score"}
+RATIOS = {f"{k}_{w}": f"{k.capitalize()} {w}m"
+          for k in ("sharpe", "sortino", "calmar") for w in RATIO_WINDOWS}
 PREDICTORS = {"combined": "COMBINED SCORE", **SIMPLE, **VARIANTS}
 MARKET = ("combined", "stability_part", "stability12", "sharpe", "max_dd")
 OUTCOMES = {"fwd_sharpe": "Sharpe", "fwd_excess": "return",
             "fwd_std": "calmness", "fwd_max_dd": "Max_DD"}
 
 
-def rank_correlations(b, by, forward=FORWARD, step=STEP, boot=BOOT, seed=1):
+def rank_correlations(b, by, forward=FORWARD, step=STEP, boot=BOOT, seed=1,
+                      predictors=None):
     """type -> (cohorts x predictors x outcomes, boot x predictors x outcomes).
 
     Rank correlations of predictor with outcome. `by` is what funds are ranked
     within: their type, or their category. The second array holds the mean over
     cohorts in each resampling of fund houses and of blocks of cohorts.
     """
+    predictors = predictors or PREDICTORS
     keys = ["cohort", *by]
     b = b.assign(fwd_std=-b["fwd_std"])         # so that more is better
     b = b[b.groupby(keys)["fund"].transform("size") >= 5]
     if b.empty:
         return {}
-    cols = [*PREDICTORS, *OUTCOMES]
+    cols = [*predictors, *OUTCOMES]
     g = b.groupby(keys)
     r = g[cols].rank(pct=True)
     r = r - r.groupby([b[k] for k in keys]).transform("mean")
@@ -451,7 +476,7 @@ def separate(dates, forward, step):
 
 def _corr(rk, w):
     """Weighted correlations: weightings x predictors x outcomes."""
-    k = len(PREDICTORS)
+    k = rk.shape[1] - len(OUTCOMES)
     w = w / np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
     mean = w @ rk
     var = w @ rk ** 2 - mean ** 2
@@ -507,6 +532,37 @@ def by_market(b):
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
+def windows_table(b, forward=FORWARD, step=STEP):
+    """Sharpe, Sortino and Calmar over several windows, against the usual one.
+
+    With a dozen tries the best looks good by luck. So the brackets hold for
+    ALL of them together: in nine tests out of ten, not one of the dozen would
+    show a lead that is not there.
+    """
+    names = {"sharpe": "usual Sharpe", **RATIOS}
+    out = {}
+    for kind, (ic, boots) in rank_correlations(
+            b, ["type", "category"], forward, step, predictors=names).items():
+        mean = np.nanmean(ic[:, :, 0], axis=0)
+        lead = mean - mean[0]
+        dev = boots[:, :, 0] - boots[:, [0], 0] - lead
+        se = np.nanstd(dev, axis=0)
+        real = se > 1e-9                        # the usual one is among them
+        c = np.nanquantile((np.abs(dev[:, real]) / se[real]).max(axis=1), 0.9)
+        out[kind] = pd.DataFrame({
+            "rank corr": [f"{x:+.2f}" for x in mean],
+            "dates>0": [f"{x * 100:.0f}%" for x in np.nanmean(
+                ic[:, :, 0] > 0, axis=0)],
+            "lead over usual Sharpe": [
+                f"{x:+.2f} [{x - c * e:+.2f},{x + c * e:+.2f}]" if ok
+                else "same" for x, e, ok in zip(lead, se, real)],
+            "": ["BETTER" if ok and x - c * e > 0 else
+                 "worse" if ok and x + c * e < 0 else ""
+                 for x, e, ok in zip(lead, se, real)]},
+            index=list(names.values()))
+    return out
+
+
 def verdict(ic, boots):
     """Plain words, by a rule fixed before any real result was seen."""
     lo, hi = np.nanpercentile(boots[:, 0, 0], [5, 95])
@@ -552,6 +608,12 @@ def show_backtest(b, forward=FORWARD, step=STEP, lookback=LOOKBACK):
             print(f"\n{kind.upper()}, {title}\n{_table(ic, boots).to_string()}")
             if len(by) == 2:
                 print("=> " + verdict(ic, boots))
+    print("\nWHICH WINDOW FOR THE RATIOS? Rank correlation with the following "
+          "Sharpe, within a\ncategory. Brackets allow for trying "
+          f"{len(RATIOS)} at once; only BETTER counts as a finding.\nThe usual "
+          f"Sharpe covers {spans(lookback)[2]} months.")
+    for kind, t in windows_table(b, forward, step).items():
+        print(f"\n{kind.upper()}\n{t.to_string()}")
     print("\nBY MARKET: rank correlation with the following RETURN, within a "
           "category,\nwhen the median fund of the type beat cash (rose) or did "
           "not (fell)")
