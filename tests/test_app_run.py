@@ -10,6 +10,7 @@ pytest.importorskip("PySide6", reason="Qt not available")
 
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
+from swp_planner.config.configuration import config  # noqa: E402
 from swp_planner.core.models import (  # noqa: E402
     AllocationChunk,
     HUFWithdrawalChunk,
@@ -163,3 +164,21 @@ def test_drawdown_is_a_fraction_everywhere(tmp_path):
     f = copy.deepcopy(default_state().funds[0])
     assert isinstance(f, FundEntry) and f.max_dd == -.01
     assert _fund_list_to_df([f])["adj_dd"].tolist() == [-.01]
+
+
+def test_the_march_trades_are_exported_when_the_harvest_is_on(
+        window, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui.PrefixDialog, "exec", lambda self: True)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: str(tmp_path))
+    out = tmp_path / "t_Opt1_March_Trades.csv"
+    window._run_calculations()
+    window._save_all_csvs()
+    assert not out.exists()
+    monkeypatch.setitem(config._data, "yearly_harvest", True)
+    window._run_calculations()
+    window._save_all_csvs()
+    rows = out.read_text(encoding="utf-8-sig").splitlines()
+    assert rows[0] == "FY Year,Purse,Action,Fund Name,Amount (L),Gain (L)"
+    assert {r.split(",")[1] for r in rows[1:]} == {"Personal", "HUF"}
+    assert {r.split(",")[2] for r in rows[1:]} == {"Sell", "Buy"}

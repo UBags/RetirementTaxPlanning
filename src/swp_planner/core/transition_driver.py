@@ -43,7 +43,7 @@ import sys
 from typing import Dict, Optional
 
 from swp_planner.config.configuration import config
-from swp_planner.core.engine import Engine, free_gain_capacity
+from swp_planner.core.engine import Engine, free_gain_capacity, harvest_off
 from swp_planner.core.models import AppState
 from swp_planner.core.net_income_plan import project_plan
 from swp_planner.core.transition_plan import (
@@ -232,7 +232,10 @@ def plan_transitions(state: AppState, margin: float = 1.2,
         # not the set it considered.
         if plan is not None:
             seen.append(plan)
-        got = measure(state, plan)
+        # Settled without the yearly harvest, which only takes from a plan the
+        # years in which to move, and sizes its own sales on what is left.
+        with harvest_off():
+            got = measure(state, plan)
         if prev["m"] is not None and damping < 1.0:
             got = _blend(prev["m"], got, damping)
         prev["m"] = got

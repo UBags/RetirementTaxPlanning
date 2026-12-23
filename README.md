@@ -403,6 +403,15 @@ category_quality = true
 min_credit_score = 65
 ```
 
+A third optional line changes how the plan is sold, not which funds it holds:
+
+```
+# each March, sell and rebuy up to the tax-free limit
+yearly_harvest = true
+```
+
+Each March both purses sell what is over its target weight, then other units held over 12 months, until the year's tax-free limit is used, and buy the funds that are under target. Withdrawals then come from the units with the least gain. Equity funds are sold down to their target even where that is taxed, but no faster than keeps total income inside the tax-free limit. **Save CSVs** lists the trades in `<name>_Opt<n>_March_Trades.csv`. It pays only in years when income leaves some of the limit unused. Exit loads and gains on equity held under 12 months are not modelled. Check the s.87A treatment with a tax adviser.
+
 Optionally add AUM data:
 ```bash
 python -m swp_planner.funddata.fetch_amfi_aum

@@ -211,6 +211,9 @@ FUND_DETAIL_COLS = [
     "Corpus Start", "Withdrawal", "Principal", "Gain", "Corpus End",
 ]
 
+MARCH_TRADE_COLS = ["FY Year", "Purse", "Action", "Fund Name", "Amount (L)",
+                    "Gain (L)"]
+
 YEARLY_COLS = [
     "FY Year",
     "Corpus Debt (Personal)", "Corpus Equity (Personal)", "Corpus Other (Personal)",
@@ -406,6 +409,20 @@ def _fund_detail_rows(p_monthly):
                 _fmt(fd.gain),
                 _fmt(fd.corpus_end),
             ])
+    return out
+
+
+def _march_trade_rows(p_yearly):
+    """What to sell and buy each March, one row per fund (yearly_harvest)."""
+    out = []
+    for r in p_yearly:
+        for purse, t in r.march_trades.items():
+            rows = [("Sell", n, d["value"], d["gain"])
+                    for n, d in t["sells"].items()]
+            rows += [("Buy", n, v, 0.0) for n, v in t["buys"].items()]
+            # Under Rs 1,000 is not worth a transaction
+            out += [[r.year, {"huf": "HUF"}.get(purse, "Personal"), action, n,
+                     _fmt(v), _fmt(g)] for action, n, v, g in rows if v >= .01]
     return out
 
 
@@ -3133,6 +3150,13 @@ class MainWindow(QMainWindow):
                 p = folder / f"{prefix}_{opt_label}_Personal_Annual_Summary.csv"
                 _write_csv(p, YEARLY_COLS, _yearly_rows(p_yearly))
                 files.append(p.name)
+
+                # 2b. The March sales and purchases, when yearly_harvest is on
+                trades = _march_trade_rows(p_yearly)
+                if trades:
+                    p = folder / f"{prefix}_{opt_label}_March_Trades.csv"
+                    _write_csv(p, MARCH_TRADE_COLS, trades)
+                    files.append(p.name)
 
                 # 3. HUF Monthly
                 p = folder / f"{prefix}_{opt_label}_HUF_Monthly.csv"

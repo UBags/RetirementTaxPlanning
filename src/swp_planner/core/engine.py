@@ -48,6 +48,8 @@ New in v5:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -605,6 +607,111 @@ def new_folio_set() -> "FolioSet":
     return FolioSet(threshold=t, max_cohorts=mx)
 
 
+def yearly_harvest() -> bool:
+    """Whether each purse sells and rebuys every March: `yearly_harvest`.
+
+    Off by default, and then nothing here changes a plan.
+    """
+    return (not _HARVEST_OFF.get()
+            and str(config.get("yearly_harvest", False)).strip().lower()
+            in ("true", "yes", "on", "1"))
+
+
+# Per thread, so a plan being settled in one does not switch it off in another.
+_HARVEST_OFF: ContextVar[bool] = ContextVar("harvest_off", default=False)
+
+
+@contextmanager
+def harvest_off():
+    """Run the engine without the yearly harvest, whatever the config says."""
+    token = _HARVEST_OFF.set(True)
+    try:
+        yield
+    finally:
+        _HARVEST_OFF.reset(token)
+
+
+def _sell_ripe(bk: "FolioSet", nav: float, month: int, min_months: int,
+               gain: float, value: float) -> Tuple[float, float]:
+    """Sell from one fund until `gain` is realised or `value` is sold.
+
+    Oldest units first, stopping at any under `min_months` old. Returns the
+    value sold and the gain in it.
+    """
+    sold = used = 0.0
+    while gain - used > 1e-7 and value - sold > 1e-7:
+        lots = bk.folios[bk.pick_for_cash(nav)].lots
+        if not lots or month - lots[0].purchase_month < min_months:
+            break
+        v, g = lots[0].units * nav, 1.0 - lots[0].purchase_nav / nav
+        v = min(v, value - sold)
+        if g > 1e-9:
+            v = min(v, (gain - used) / g)
+        pr, gn = bk.redeem(v, nav)
+        if pr + gn <= 0.0:
+            break                               # too small to sell
+        sold += pr + gn
+        used += gn
+    return sold, used
+
+
+def harvest(buckets: Dict[str, "FolioSet"], navs: Dict[str, float], names,
+            budget: float, month: int, min_months: int,
+            done: Dict[str, dict],
+            excess: Optional[Dict[str, float]] = None) -> float:
+    """Sell units of `names` carrying up to `budget` of gain; the gain used.
+
+    With `excess`, how far each fund is over its target weight, only that is
+    sold. Without it, the budget is used up on whatever is held.
+
+    THE BUDGET IS SHARED ACROSS FUNDS BY VALUE, because next year's cash can
+    then be found in any of them. Putting it all where the gain is highest
+    fills the budget with less selling but refreshes one fund and leaves the
+    others as taxable as before; it saved about half as much. What a fund
+    cannot use goes to the rest.
+
+    Adds fund -> dict(value, gain) to `done`. The caller must buy with the
+    proceeds: see buy_towards.
+    """
+    left = {n: (buckets[n].current_value(navs[n]) if excess is None
+                else excess.get(n, 0.0)) for n in names if n in buckets}
+    left = {n: v for n, v in left.items() if v > 0.01}
+    realised = 0.0
+    while budget > 1e-5 and left:
+        total, share = sum(left.values()), budget
+        for n in list(left):
+            room = share * left[n] / total
+            sold, used = _sell_ripe(buckets[n], navs[n], month, min_months,
+                                    room, left[n])
+            if sold:
+                d = done.setdefault(n, dict(value=0.0, gain=0.0))
+                d["value"] += sold
+                d["gain"] += used
+            budget -= used
+            realised += used
+            left[n] -= sold
+            if used < room - 1e-6 or room < 1e-6 or left[n] <= 0.01:
+                del left[n]                     # nothing more to give
+    return realised
+
+
+def buy_towards(values: Dict[str, float], weights: Dict[str, float],
+                amount: float) -> Dict[str, float]:
+    """Split `amount` over the funds below their target weight.
+
+    `values` is what is held now, without `amount`; `weights` sums to 1. The
+    money has to be spent anyway, so spending it here brings the portfolio
+    back to its target with no sale of its own.
+    """
+    total = sum(values.values()) + amount
+    short = {n: max(0.0, w * total - values.get(n, 0.0))
+             for n, w in weights.items()}
+    # The shortfalls add up to at least `amount`: everything held plus
+    # `amount` is `total`, and the weights cover all of it.
+    s = sum(short.values())
+    return {n: amount * v / s for n, v in short.items() if v > 0} if s else {}
+
+
 def _cash_consumption_order(bucket, nav: float):
     """The lots a CASH draw would consume, in the order `redeem()` takes them.
 
@@ -816,6 +923,9 @@ class YearSummary:
     # Inside net_cash_personal but it never entered the corpus, so it has to
     # come off before corpus outflow and cash delivered can be compared.
     other_income_personal: float = 0.0
+    # The March sales and purchases of yearly_harvest, by purse:
+    # see Engine.harvest_ledger. Empty when it is off.
+    march_trades: Dict[str, dict] = field(default_factory=dict)
 
 
 # ─── Engine ───────────────────────────────────────────────────────────────────
@@ -867,6 +977,10 @@ class Engine:
         # no snapshot can move. purse -> boundary FY -> window year -> what
         # that slice did and what closing the remaining distance would cost.
         self.transition_ledger: Dict[str, Dict[int, Dict[int, dict]]] = {}
+        # Each March's trades: purse -> FY -> dict(
+        #   sells=fund -> dict(value, gain, type), buys=fund -> value)
+        self.harvest_ledger: Dict[str, Dict[int, dict]] = {
+            "personal": {}, "huf": {}}
 
     @property
     def huf_ration_k(self) -> float:
@@ -1638,7 +1752,7 @@ class Engine:
                          if w.lo <= fy <= w.hi]
                 if _wins or fy in rebalance_years:
                     rebalanced_set.add(fy)
-            for _w in _wins:
+            for _w in () if yearly_harvest() else _wins:
                 _slice_g = self._transition_slice(
                     fy, m, "personal", p_fund_buckets, p_fund_navs,
                     all_funds_map, acc_get(p_acc, fy), target_fy=_w.fy,
@@ -1928,7 +2042,8 @@ class Engine:
                 CORPUS_SPLIT_START = config.smart_withdrawal_start_month
                 p_total_corpus = p_cd_s + p_ce_s + p_co_s
 
-                if m >= CORPUS_SPLIT_START and p_total_corpus > 0:
+                if (m >= CORPUS_SPLIT_START or yearly_harvest()) \
+                        and p_total_corpus > 0:
                     # Build per-fund value and return maps
                     _fv = {}   # fund_name → current value
                     _fr = {}   # fund_name → annual return
@@ -1952,13 +2067,19 @@ class Engine:
                             _tw = {fn: v / p_total_corpus for fn, v in _fv.items()}
 
                     # Compute per-fund withdrawal amounts via waterfall
-                    _wd_map = self._compute_smart_withdrawal(
-                        fund_values=_fv,
-                        fund_returns=_fr,
-                        target_weights=_tw,
-                        withdrawal_amt=net_monthly_req,
-                        entity="personal",
-                    )
+                    if yearly_harvest():
+                        _wd_map = self._least_gain_withdrawal(
+                            net_monthly_req, p_fund_buckets, p_fund_navs,
+                            fund_types_map, self._equity_room(
+                                "individual", fy, acc_get(p_acc, fy)))
+                    else:
+                        _wd_map = self._compute_smart_withdrawal(
+                            fund_values=_fv,
+                            fund_returns=_fr,
+                            target_weights=_tw,
+                            withdrawal_amt=net_monthly_req,
+                            entity="personal",
+                        )
 
                     # Execute redemptions per fund
                     for f in _all_fy_funds:
@@ -2098,7 +2219,10 @@ class Engine:
             # topup_from_huf added to p_acc below, after HUF top-up executes
 
             # ── Tax-free LTCG harvesting (March of each FY) ──────────────
-            if cm == 3 and 1 <= fy <= horizon:
+            if cm == 3 and 1 <= fy <= horizon and yearly_harvest():
+                self._harvest_purse("personal", fy, m, a, fund_types_map,
+                                    p_fund_buckets, p_fund_navs)
+            elif cm == 3 and 1 <= fy <= horizon:
                 harvest_total = self._execute_ltcg_harvest(
                     state, fy, m, a, fund_types_map, p_fund_buckets, p_fund_navs, _log)
 
@@ -2144,7 +2268,7 @@ class Engine:
                            if w.lo <= fy <= w.hi]
                 if _wins_h or fy in rebalance_years:
                     h_rebalanced_set.add(fy)
-            for _w_h in _wins_h:
+            for _w_h in () if yearly_harvest() else _wins_h:
                 _slice_h = self._transition_slice(
                     fy, m, "huf", h_fund_buckets, p_fund_navs,
                     all_funds_map, acc_get(h_acc, fy), target_fy=_w_h.fy,
@@ -2353,10 +2477,17 @@ class Engine:
                                     if _alloc_tw_tot > 0
                                     else {fn: v / h_total for fn, v in _hfv.items()})
 
-                        _hwd_map = self._compute_smart_withdrawal(
-                            fund_values=_hfv, fund_returns=_hfr,
-                            target_weights=_htw, withdrawal_amt=huf_total_req,
-                            entity="huf")
+                        if yearly_harvest():
+                            _hwd_map = self._least_gain_withdrawal(
+                                min(huf_total_req, h_total), h_fund_buckets,
+                                p_fund_navs, fund_types_map,
+                                self._equity_room("huf", fy,
+                                                  acc_get(h_acc, fy)))
+                        else:
+                            _hwd_map = self._compute_smart_withdrawal(
+                                fund_values=_hfv, fund_returns=_hfr,
+                                target_weights=_htw,
+                                withdrawal_amt=huf_total_req, entity="huf")
 
                         for f in _h_all_funds:
                             amt_hf = _hwd_map.get(f.name, 0.0)
@@ -2416,6 +2547,10 @@ class Engine:
                     ha_this["topup_gain_e"] = ha_this.get("topup_gain_e", 0.0) + h_gain_e * _topup_frac
                     ha_this["topup_gain_o"] = ha_this.get("topup_gain_o", 0.0) + h_gain_o * _topup_frac
 
+            if cm == 3 and 1 <= fy <= horizon and yearly_harvest():
+                self._harvest_purse("huf", fy, m, ha, fund_types_map,
+                                    h_fund_buckets, p_fund_navs)
+
             h_rows.append(MonthlyRow(
                 month_idx=m, calendar_month=cm, calendar_year=cy, fy_year=fy,
                 corpus_debt_start=h_cd_s, corpus_equity_start=h_ce_s,
@@ -2470,6 +2605,139 @@ class Engine:
         return p_rows, yearly, h_rows, h_yearly
 
     # ── Extracted from run(): LTCG harvesting ───────────────────────────
+
+    def _equity_room(self, entity: str, fy: int, acc: dict) -> float:
+        ec = self.state.get_equity_tax_chunk(fy, entity)
+        return max(0.0, (ec.exempt_limit if ec else 0.0) - acc["gain_e"])
+
+    def _harvest_purse(self, purse: str, fy: int, m: int, acc: dict,
+                       fund_types: Dict[str, str], buckets, navs) -> None:
+        """Use up what is left of the year's tax-free gains, each March.
+
+        Equity first, inside its own exemption, then debt inside the slab
+        limit: s.87A for the individual, the nil slab for the HUF.
+
+        Equity and other gains are taken off the slab limit too. For the
+        individual that is the cautious reading of s.87A, where total income
+        decides whether the rebate is due; for the HUF, gains above the
+        exemption use the nil slab. Runs after the year's withdrawals, which
+        come first, and does the work of the transition windows itself.
+        """
+        entity = "individual" if purse == "personal" else "huf"
+        income = (self.state.personal_income if purse == "personal"
+                  else self.state.huf_income)
+        dc = self.state.get_debt_tax_chunk(fy, entity)
+        ec = self.state.get_equity_tax_chunk(fy, entity)
+        assessable = income.assessable(fy, self.months_in_fy(fy), entity)
+        months = config.stcg_holding_months
+        exempt = ec.exempt_limit if ec else 0.0
+
+        def slab_room():
+            other = acc["gain_o"] + (
+                acc["gain_e"] if entity == "individual"
+                else max(0.0, acc["gain_e"] - exempt))
+            return free_gain_capacity(dc, entity, assessable,
+                                      acc["gain_d"] + other)
+
+        # Buy next year's allocation. In the years a transition plan gives to
+        # a change of period, that is already the new period's.
+        aim = min([w.fy for w in (self.transition_plan.windows
+                                  if self.transition_plan else ())
+                   if w.lo <= fy <= w.hi and w.fy > fy]
+                  or [min(fy + 1, self.state.horizon)])
+        target = [f for f in self.state.get_funds_for_year(aim)
+                  if f.allocation > 0]
+        weights = normalise({f.name: f.allocation for f in target})
+        for f in target:
+            if f.name not in buckets:
+                buckets[f.name] = new_folio_set()
+                navs.setdefault(f.name, 1.0)
+                fund_types.setdefault(f.name, f.fund_type)
+        held = {n: b.current_value(navs[n]) for n, b in buckets.items()}
+        total = sum(held.values())
+        excess = {n: v - total * weights.get(n, 0.0) for n, v in held.items()}
+        # Funds taxed at a flat rate go down to their target whether or not
+        # it is free: waiting for the exemption would leave the plan in equity
+        # for decades after it was meant to be out. The way down is spread
+        # over the years left before the new period.
+        years = max(1, aim - fy)
+        sells: Dict[str, dict] = {}
+        for kind in ("equity", "other", "debt"):
+            names = [n for n in buckets if fund_types.get(n) == kind]
+            key = "gain_" + kind[0]
+            over = {n: v / (1 if kind == "debt" else years)
+                    for n, v in excess.items() if v > 0}
+            room = slab_room()
+            if kind != "debt" and room <= 0.0:
+                room = float("inf")     # no tax-free limit left to protect
+            if kind == "equity" and entity == "huf":
+                room += max(0.0, exempt - acc["gain_e"])
+            acc[key] += harvest(buckets, navs, names, room, m, months, sells,
+                                over)
+            if kind != "other":
+                room = slab_room()
+                if kind == "equity":
+                    free = max(0.0, exempt - acc["gain_e"])
+                    room = min(free, room) if entity == "individual" else free
+                acc[key] += harvest(buckets, navs, names, room, m, months,
+                                    sells)
+            for n in names:
+                if n in sells:
+                    sells[n]["type"] = kind
+        if not sells:
+            return
+        cash = sum(d["value"] for d in sells.values())
+        values = {n: b.current_value(navs[n]) for n, b in buckets.items()}
+        buys = buy_towards(values, weights, cash)
+        for n, v in buys.items():
+            buckets[n].invest(v, navs[n], m)
+        self.harvest_ledger[purse][fy] = dict(sells=sells, buys=buys)
+
+    def _least_gain_withdrawal(self, amount: float, buckets, navs,
+                               fund_types: Dict[str, str],
+                               equity_room: float) -> Dict[str, float]:
+        """Cash from the units with the least gain in them, whichever fund.
+
+        Used instead of the drift waterfall when yearly_harvest is on. That
+        rule sells what is over its target weight, which is what has grown
+        most and so what is taxed most. The harvest puts the weights right
+        each March instead.
+
+        Equity gains past `equity_room`, the exemption left this year, are
+        taxed at once, so equity then comes last.
+        """
+        out: Dict[str, float] = {}
+        queue = []
+        for n in sorted(buckets):
+            for lot in _cash_consumption_order(buckets[n], navs.get(n, 1.0)):
+                nav = navs.get(n, 1.0)
+                queue.append((max(0.0, 1.0 - lot.purchase_nav / nav), n,
+                              lot.units * nav))
+        # Lots come out of a fund in queue order, so a cheap lot behind a dear
+        # one costs what the dear one does.
+        worst: Dict[str, float] = {}
+        ranked = []
+        for i, (frac, n, value) in enumerate(queue):
+            worst[n] = max(worst.get(n, 0.0), frac)
+            ranked.append((worst[n], i, frac, n, value))
+        ranked.sort()
+        for last_resort in (False, True):
+            for k, (_, _, frac, n, value) in enumerate(ranked):
+                if amount <= 1e-9:
+                    return out
+                if value <= 0.0:
+                    continue
+                take = min(value, amount)
+                if fund_types.get(n) == "equity" and not last_resort:
+                    if frac > 1e-9:
+                        take = min(take, equity_room / frac)
+                    equity_room -= take * frac
+                if take <= 1e-9:
+                    continue
+                out[n] = out.get(n, 0.0) + take
+                amount -= take
+                ranked[k] = (_, _, frac, n, value - take)
+        return out
 
     @staticmethod
     def _execute_ltcg_harvest(
@@ -2662,6 +2930,8 @@ class Engine:
                 swp_cash_personal=ann_wd_p + ann_topup_p,
                 topup_from_huf=ann_topup_p,
                 other_income_personal=taxable_other + non_taxable_other,
+                march_trades={p: led[fy] for p, led
+                              in self.harvest_ledger.items() if fy in led},
             ))
 
         return yearly
