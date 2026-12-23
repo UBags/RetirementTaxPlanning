@@ -35,6 +35,8 @@ arithmetic on NAV series at all.
 """
 from __future__ import annotations
 
+from swp_planner.funddata.amfi_format import canonical_category
+
 # The corporate single-issuer ceiling actually applied. SEBI's own limit is
 # lower for some categories; this is the house rule and it is deliberately a
 # quarter-point above the round number so that a fund sitting exactly at 3.00%
@@ -192,6 +194,32 @@ def _pct_rank(value, peers, higher_is_better=True):
                 if (p < value if higher_is_better else p > value))
     ties = sum(1 for p in known if p == value)
     return round(100.0 * (below + 0.5 * ties) / len(known), 2)
+
+
+def sharpe_percentiles(rows):
+    """0-1 for each Fund_Metrics_Output.csv row: where a debt or hybrid fund's
+    Sharpe stands in its own category. 0.5 for every other fund, because
+    nothing tested ranked those usefully (see SHARPE_WEIGHTS).
+
+    Categories under MIN_PEERS are ranked within their scheme type. A fund with
+    no Sharpe gets 0: missing is not average.
+    """
+    rows = list(rows)
+    out = [0.5] * len(rows)
+    by_cat = {}
+    for i, r in enumerate(rows):
+        cat = canonical_category(str(r.get("Fund Type") or "").strip()) or ""
+        if cat.split(" - ")[0] in ("Debt Scheme", "Hybrid Scheme"):
+            by_cat.setdefault(cat, []).append(i)
+    groups = {}
+    for cat, members in by_cat.items():
+        key = cat if len(members) >= MIN_PEERS else cat.split(" - ")[0]
+        groups.setdefault(key, []).extend(members)
+    for members in groups.values():
+        sharpes = {i: from_metrics_row(rows[i])["sharpe"] for i in members}
+        for i in members:
+            out[i] = _pct_rank(sharpes[i], list(sharpes.values())) / 100.0
+    return out
 
 
 # ── credit ──────────────────────────────────────────────────────────────────

@@ -115,6 +115,7 @@ def extract_amc(fund_name: str) -> str:
 from typing import TYPE_CHECKING
 
 from swp_planner.config.configuration import config, get_project_root
+from swp_planner.fund_filters.fund_score import sharpe_percentiles
 
 if TYPE_CHECKING:                       # never executed
     # _merge_chunks_strict() and the top-level orchestrator annotate their
@@ -133,7 +134,30 @@ DEFAULT_OUTPUT = str(get_project_root() / config.allocator_default_output)
 # DATA LOADING & PREPARATION
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def load_and_filter(csv_path: str, min_history_months: int) -> pd.DataFrame:
+# With category quality on, how much lower the risk of the best fund in a
+# category counts than that of the worst, when risk is minimised. A judgement:
+# enough to choose between funds of similar risk, too little to prefer one that
+# is much riskier.
+QUALITY_RISK_DISCOUNT = 0.10
+
+
+def use_category_quality(flag=None) -> bool:
+    """`flag` if given, else `category_quality` in the configuration, else off."""
+    if flag is not None:
+        return bool(flag)
+    return str(config.get("category_quality", False)).strip().lower() in (
+        "true", "1", "1.0", "yes", "on")
+
+
+def _counted_risk(df: pd.DataFrame, risk):
+    """`risk` as the objective should count it; unchanged with the switch off."""
+    if "risk_discount" not in df.columns:
+        return risk
+    return risk * df["risk_discount"].values
+
+
+def load_and_filter(csv_path: str, min_history_months: int,
+                    category_quality: bool = False) -> pd.DataFrame:
     """
     Load Fund_Metrics_Output.csv and return eligible funds with working columns:
       adj_ret  – Worst_Exp_Ret_% as decimal (e.g. 0.0685)
@@ -145,10 +169,20 @@ def load_and_filter(csv_path: str, min_history_months: int) -> pd.DataFrame:
       - adj_ret  is finite and > 0
       - adj_std  is finite and > 0
       - adj_dd   is finite
+
+    category_quality: adj_quality becomes the fund's Sharpe percentile within
+    its category (fund_score.sharpe_percentiles) instead of Combined_Ratio, and
+    risk_discount lowers the risk of better funds by up to
+    QUALITY_RISK_DISCOUNT in every objective that minimises risk.
     """
     df = pd.read_csv(csv_path)
     print(f"  Input CSV: {Path(csv_path).resolve()}")
     df.columns = [c.strip() for c in df.columns]
+
+    if category_quality:
+        # Before any filter, so that a fund's standing does not depend on which
+        # others the plan happens to exclude.
+        df["_category_quality"] = sharpe_percentiles(df.to_dict("records"))
 
     # History filter
     df = df[df["History_Months"] >= min_history_months].copy()
@@ -222,6 +256,10 @@ def load_and_filter(csv_path: str, min_history_months: int) -> pd.DataFrame:
     df["adj_quality"] = df["adj_quality"].where(df["adj_quality"] > 0, 0.0)
     # Fill any remaining NaN with 0 (no quality bonus for funds with no ratio)
     df["adj_quality"] = df["adj_quality"].fillna(0.0)
+    if category_quality:
+        df["adj_quality"] = df.pop("_category_quality")
+        df["risk_discount"] = 1.0 - QUALITY_RISK_DISCOUNT * df["adj_quality"]
+        print("  Quality: Sharpe percentile within category")
 
     before = len(df)
     df = df[
@@ -384,7 +422,7 @@ def _solve(
     if blend_alpha >= 0.0:
         # ── BLENDED: α × risk + (1-α) × (-return) ───────────────────────
         # Normalise both signals to [0, 1] so α blends meaningfully.
-        risk_raw = std + dd_abs
+        risk_raw = _counted_risk(df, std + dd_abs)
         r_min, r_max = risk_raw.min(), risk_raw.max()
         risk_range = r_max - r_min if r_max > r_min else 1e-6
         risk_norm = (risk_raw - r_min) / risk_range
@@ -398,7 +436,9 @@ def _solve(
 
         alpha = float(np.clip(blend_alpha, 0.0, 1.0))
         # milp MINIMISES: risk_norm is already "minimise", ret_norm needs negation
-        blended = (alpha * (risk_norm - q_lambda * quality_norm)
+        # With category quality on, risk_raw already carries it.
+        q_in_risk = 0.0 if "risk_discount" in df.columns else q_lambda
+        blended = (alpha * (risk_norm - q_in_risk * quality_norm)
                    + (1.0 - alpha) * (-ret_norm - q_lambda * quality_norm))
         c = np.concatenate([blended, np.zeros(n)])
 
@@ -416,8 +456,11 @@ def _solve(
         # |max_dd| is NOT in objective -- already constrained by C4.
         std_spread = std.max() - std.min() if n > 1 else 0.01
         quality_lambda = 0.30 * std_spread
+        if "risk_discount" in df.columns:
+            quality_lambda = 0.0            # carried by _counted_risk instead
         # Minimise std - lambda*quality  (subtract quality to prefer higher)
-        c = np.concatenate([std - quality_lambda * quality_norm,
+        c = np.concatenate([_counted_risk(df, std)
+                            - quality_lambda * quality_norm,
                             np.zeros(n)])
     else:
         # ── FINE: maximise return with quality tiebreaker ─────────────────
@@ -1732,6 +1775,7 @@ def allocate_chunks(
     pulp_commonality:  bool  = False,    # use PuLP commonality-optimising walk
     pulp_max_portfolios: int = 0,        # candidates per chunk; 0 = auto from N
     pulp_max_std:      float = 2.5,      # stop ceiling for PuLP walk (%)
+    category_quality:  bool  = None,     # None = as the configuration says
 ) -> list:
     """
     Multi-chunk portfolio allocation using the generate-and-select approach:
@@ -1800,7 +1844,8 @@ def allocate_chunks(
 
     # ── Load universe (use strictest history requirement) ─────────────────
     min_hist_months = max(int(c["min_history"]) * 12 for c in chunks)
-    df = load_and_filter(input_csv, min_hist_months)
+    df = load_and_filter(input_csv, min_hist_months,
+                         use_category_quality(category_quality))
 
     if len(df) == 0:
         msg = "No eligible funds after history filter."
@@ -4087,8 +4132,11 @@ def _solve_frontier(
     risk_obj = std + dd_abs
     risk_spread = risk_obj.max() - risk_obj.min() if n > 1 else 0.01
     quality_lambda = 0.10 * risk_spread
+    if "risk_discount" in df.columns:
+        quality_lambda = 0.0                # carried by _counted_risk instead
 
-    c = np.concatenate([risk_obj - quality_lambda * quality_norm,
+    c = np.concatenate([_counted_risk(df, risk_obj)
+                        - quality_lambda * quality_norm,
                         np.zeros(n)])
 
     integrality = np.concatenate([np.zeros(n), np.ones(n)])
@@ -4988,6 +5036,9 @@ def run_pulp_commonality_walk(
     else:
         df["_pulp_std_avg"] = df["adj_std"]  # fallback
     std_avgs = df["_pulp_std_avg"].to_dict()
+    # What the objective counts. The limits and floors use the real std_avgs.
+    counted_std = dict(zip(funds, _counted_risk(
+        df, df["_pulp_std_avg"].values)))
 
     # max_dd_avg = mean of Max_DD_10Y, Max_DD_5Y, Max_DD_3Y (absolute values)
     _dd_cols = [c for c in ["Max_DD_10Y", "Max_DD_5Y", "Max_DD_3Y"]
@@ -5134,7 +5185,11 @@ def run_pulp_commonality_walk(
                 ), "Def_Port_Std"
 
                 # OBJECTIVE: minimise portfolio std_dev
-                prob += port_std, "Minimize_Volatility"
+                if "risk_discount" in df.columns:
+                    prob += pulp.lpSum([w[i] * counted_std[i] for i in funds]
+                                       ), "Minimize_Volatility"
+                else:
+                    prob += port_std, "Minimize_Volatility"
 
                 # C1: full investment
                 prob += pulp.lpSum([w[i] for i in funds]) == 1.0, "Total_Alloc"
@@ -5840,6 +5895,11 @@ def main():
                              "(default: 0 = auto from number of chunks)")
     parser.add_argument("--pulp-max-std",      type=float, default=2.5,
                         help="Stop PuLP walk when RMS std_dev exceeds this %% (default: 2.5)")
+    parser.add_argument("--category-quality",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="Prefer debt and hybrid funds with a high Sharpe "
+                             "for their category (default: category_quality in "
+                             "the configuration, else off)")
     parser.add_argument("--risk-ref",           default="portfolio",
                         choices=["portfolio", "pct75"],
                         help="Risk reference method for frontier walk: "
@@ -5898,6 +5958,7 @@ def main():
             pulp_commonality  = args.pulp_commonality,
             pulp_max_portfolios = args.pulp_max_portfolios,
             pulp_max_std      = args.pulp_max_std,
+            category_quality  = args.category_quality,
         )
 
         n_ok   = sum(1 for r in results if r.get("success"))
@@ -5936,7 +5997,8 @@ def main():
     print(f"\n  Input file  : {args.input}")
     print(f"  Output file : {args.output}")
     print(f"  History filter: >= {params['min_history']} years ({min_hist_months} months)")
-    df = load_and_filter(args.input, min_hist_months)
+    df = load_and_filter(args.input, min_hist_months,
+                         use_category_quality(args.category_quality))
 
     if len(df) == 0:
         print("  ERROR: No eligible funds. Try reducing --min-history.")
