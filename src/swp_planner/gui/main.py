@@ -2773,33 +2773,29 @@ class MainWindow(QMainWindow):
             self._update_fd_rate_label()
 
     def _open_project(self):
-        import copy as _copy
         start_dir = str(self.output_dir)
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Project", start_dir,
             "SWP Project (*.swp.json);;All Files (*)")
-        if not path:
-            return
+        if path:
+            self.load_project(path)
+
+    def load_project(self, path):
+        """Open a saved project. A file that cannot be read changes nothing."""
+        import copy as _copy
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            # ── Multi-scenario format ─────────────────────────────────────
-            if "scenarios" in data and isinstance(data["scenarios"], list):
-                loaded = data["scenarios"]
-                for i in range(4):
-                    if i < len(loaded) and loaded[i]:
-                        self.scenarios[i] = AppState.from_dict(loaded[i])
-                    else:
-                        self.scenarios[i] = _copy.deepcopy(self.scenarios[0])
-                active = data.get("active_scenario", 0)
-                self.outer_tabs.setCurrentIndex(active)
-            else:
-                # ── Legacy single-scenario format (backward compat) ───────
-                s0 = AppState.from_dict(data)
-                self.scenarios[0] = s0
-                for i in range(1, 4):
-                    self.scenarios[i] = _copy.deepcopy(s0)
-                self.outer_tabs.setCurrentIndex(0)
+            # Read everything first, so that a bad file leaves the window as it
+            # was. Files from before the four options hold a single plan.
+            many = isinstance(data.get("scenarios"), list)
+            saved = data["scenarios"][:4] if many else [data]
+            plans = [AppState.from_dict(d) if d else None for d in saved]
+            first = plans[0] if plans and plans[0] else self.scenarios[0]
+            plans += [None] * (4 - len(plans))
+            self.scenarios[:] = [p or _copy.deepcopy(first) for p in plans]
+            self.outer_tabs.setCurrentIndex(
+                data.get("active_scenario", 0) if many else 0)
             # The app no longer offers the one-portfolio mode.
             for s in self.scenarios:
                 s.allocation_mode = "chunked_sticky"

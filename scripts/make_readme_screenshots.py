@@ -69,12 +69,15 @@ def main() -> int:
         raise RuntimeError(f"GUI reported an error: {a[1:3]}")
     QMessageBox.critical = staticmethod(_fail)
 
-    # 1. Welcome dialog. Its label shows the absolute outputs/ path; show a
-    #    neutral one rather than the machine this script ran on.
+    # 1. Welcome dialog, with one saved project to pick.
     import swp_planner.gui.app as gui_app
-    gui_app.OUTPUTS_DIR = Path("~/RetirementTaxPlanning/outputs")
+    gui_app.OUTPUTS_DIR = tmp / "outputs"
+    (gui_app.OUTPUTS_DIR / "Demo").mkdir(parents=True)
+    shown = gui_app.OUTPUTS_DIR / "Demo" / "Demo_project.swp.json"
+    shown.write_text("{}", encoding="utf-8")
+    when = time.mktime((2026, 3, 1, 10, 0, 0, 0, 0, -1))
+    os.utime(shown, (when, when))
     dlg = UserNameDialog()
-    dlg.name_edit.setText("Demo")
     dlg.show()
     save(dlg, "01_welcome.png", app)
     dlg.close()

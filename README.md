@@ -424,9 +424,9 @@ python -m swp_planner      # after pip install -e .
 python run.py              # equivalent, from the project root
 ```
 
-At the welcome dialog, enter your name (e.g., `Uddi`). All outputs will be written to `<project_root>/outputs/Uddi/`.
+At the welcome dialog, pick a name from the list to open the project saved last for it, or choose **Add a new name...** (e.g., `Uddi`). All outputs are written to `<project_root>/outputs/Uddi/`.
 
-<img src="docs/images/01_welcome.png" width="420" alt="Welcome dialog asking for a user name and showing the outputs/ folder it will write to">
+<img src="docs/images/01_welcome.png" width="420" alt="Welcome dialog with a list of names and the saved project that will open">
 
 ### 3. Typical GUI Workflow
 
