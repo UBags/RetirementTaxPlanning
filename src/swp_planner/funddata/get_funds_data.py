@@ -153,6 +153,7 @@ KNOWN_CODE_OVERRIDES: dict[str, str] = {
 # (post-budget Securities Transaction Tax increase on equity-arbitrage strategies)
 # Used when computing Worst_Exp_Ret_% in the output.
 STT_HIT_TYPES: set[str] = {"arbitrage", "tax efficient income"}
+STT_HIT = 0.004
 
 REQUEST_TIMEOUT    = (8, 30)   # (connect_timeout, read_timeout) in seconds
                                # Fast-fail on connection; allow 30s for data transfer
@@ -294,6 +295,13 @@ _DEBT_NAME = re.compile(
 _HYBRID_NAME = re.compile(
     r"hybrid|asset allocat|multi[- ]?asset|balanced|conservative|moderate"
     r"|aggressive|retirement|arbitrage", re.I)
+
+
+def pays_stt(fund_type: str, fund_name: str = "") -> bool:
+    """Arbitrage funds and "income plus arbitrage" funds of funds."""
+    t = str(canonical_category(fund_type) or "").strip().lower()
+    return (t in STT_HIT_TYPES or t.startswith("hybrid scheme - arbitrage")
+            or (t.startswith("other scheme") and "arbitrage" in fund_name.lower()))
 
 
 def benchmark_kind(fund_type: str, fund_name: str = "") -> str:
@@ -1518,6 +1526,44 @@ _NIFTY_DEBT_DATA = [
 ]
 
 
+# Official total returns of the same index by calendar month, in percent, from
+# NSE's Fixed Income Indices Dashboard. They replace the weekly prices above
+# from the first month listed.
+#
+# TO UPDATE, once a month: open
+# https://www.niftyindices.com/Index_Dashboard_Fixed_Income/Index_Dashboard_FixedIncome_NOV2026.pdf
+# (month and year in the file name) and add the "1 M" figure of "NIFTY
+# Composite Debt Index". A month that is not here is left out of Alpha, Beta
+# and Treynor.
+#
+# 2025-05, -06, -07, -09, -11, -12 and 2026-04, -05 were worked out from the
+# 3M, 6M and 1Y figures of the other months; tests/test_benchmark.py holds
+# every published figure and checks the table against all of them.
+NIFTY_DEBT_MONTHLY_PCT = {
+    "2025-04": 1.72, "2025-05": 1.04, "2025-06": -0.54, "2025-07": 0.45,
+    "2025-08": -0.79, "2025-09": 0.60, "2025-10": 0.63, "2025-11": 0.34,
+    "2025-12": -0.14, "2026-01": -0.25, "2026-02": 0.75, "2026-03": -1.37,
+    "2026-04": 0.39, "2026-05": 0.12, "2026-06": 2.25, "2026-07": -0.15,
+    "2026-08": -0.45, "2026-09": -0.57, "2026-10": -0.93, "2026-11": 0.87,
+}
+
+
+def _debt_index_monthly() -> pd.Series:
+    """Nifty Composite Debt: weekly prices, then the official monthly returns."""
+    official = pd.Series(NIFTY_DEBT_MONTHLY_PCT) / 100
+    official.index = pd.PeriodIndex(official.index, freq="M").to_timestamp("M")
+    weekly = _parse_nifty_debt_embedded()
+    return pd.concat([weekly[weekly.index < official.index.min()],
+                      official.sort_index()])
+
+
+def _missing_debt_months(today: Optional[pd.Timestamp] = None) -> list:
+    """Finished months for which the debt index has no return, as YYYY-MM."""
+    last = max(pd.Period(m, "M") for m in NIFTY_DEBT_MONTHLY_PCT)
+    now = pd.Period(today or pd.Timestamp.now(), "M")
+    return [str(m) for m in pd.period_range(last + 1, now - 1, freq="M")]
+
+
 def _parse_nifty_debt_embedded() -> pd.Series:
     """
     Build a monthly Nifty Composite Debt return series from the embedded
@@ -1558,8 +1604,8 @@ def get_debt_benchmark_monthly(start_date: pd.Timestamp) -> pd.Series:
     Return monthly debt benchmark returns from start_date onward.
 
     Strategy (controlled by USE_ACTUAL_BOND_INDEX):
-      True  → parse the embedded Nifty Composite Debt Index data (investing.com,
-               Apr-2016 onward); stitch to the synthetic 5Y bond index for months
+      True  → the Nifty Composite Debt Index (_debt_index_monthly, Apr-2016
+               onward); stitch to the synthetic 5Y bond index for months
                before Apr-2016 so the full 2000-onward window is always available.
       False → always use the synthetic 5Y bond index.
 
@@ -1574,7 +1620,7 @@ def get_debt_benchmark_monthly(start_date: pd.Timestamp) -> pd.Series:
     rf = get_rf_monthly()
 
     if USE_ACTUAL_BOND_INDEX:
-        actual = _parse_nifty_debt_embedded()
+        actual = _debt_index_monthly()
         if len(actual) >= 12:
             # Stitch: use synthetic for months before actual data starts,
             # then switch to actual.  No scaling needed — both are return series.
@@ -1846,11 +1892,10 @@ def _metrics_for_window(
     if rf_w.isna().any():
         rf_w = rf_w.fillna(rf.mean())
 
-    bm_w  = bm.reindex(ret.index).ffill()
-    # Fallback: use Rf as benchmark if benchmark has gaps. With no benchmark at
-    # all it stays blank, and so do Beta, Alpha and Treynor.
-    if not bm.empty:
-        bm_w = bm_w.fillna(rf_w)
+    # A month the benchmark lacks stays blank and is left out of Beta, Alpha
+    # and Treynor. Repeating the last return there, or using Rf, made up moves
+    # that the benchmark never had.
+    bm_w  = bm.reindex(ret.index)
 
     # ── Core stats ────────────────────────────────────────────────────────────
     ann_rf  = float(rf_w.mean() * 12)
@@ -1875,6 +1920,7 @@ def _metrics_for_window(
     # Guard against degenerate benchmark (e.g. Rf used as proxy → near-constant)
     # Suppress numpy RuntimeWarnings that arise before the variance check fires.
     bm_var = float(np.nanvar(bm_w.values)) if bm_w.notna().any() else np.nan
+    excess = np.nan      # the fund's return over Rf, in the benchmark's months
     if bm_var < 1e-12 or not np.isfinite(bm_var):
         beta, alpha = np.nan, np.nan
     else:
@@ -1890,13 +1936,15 @@ def _metrics_for_window(
                 slope, *_ = stats.linregress(bm_vals[valid], ret_vals[valid])
                 beta   = float(slope)
                 bm_ann = float(np.nanmean(bm_vals[valid]) * 12)
-                alpha  = ann_ret - (ann_rf + beta * (bm_ann - ann_rf))
+                rf_ann = float(rf_w.values[valid].mean() * 12)
+                excess = float(ret_vals[valid].mean() * 12) - rf_ann
+                alpha  = excess - beta * (bm_ann - rf_ann)
             except Exception:
                 beta, alpha = np.nan, np.nan
 
     # ── Treynor ───────────────────────────────────────────────────────────────
     treynor = (
-        (ann_ret - ann_rf) / beta
+        excess / beta
         if (not np.isnan(beta) and abs(beta) > 1e-9) else np.nan
     )
 
@@ -1986,10 +2034,8 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str,
         bm_raw = nifty = get_nifty_monthly(start_date)
         if not nifty.empty:
             debt = get_debt_benchmark_monthly(start_date)
-            n = nifty.reindex(ret.index).ffill().fillna(0)
-            d = debt.reindex(ret.index).ffill().fillna(
-                rf_all.reindex(ret.index).ffill().fillna(rf_all.mean()))
-            bm_raw = HYBRID_EQ_WEIGHT * n + HYBRID_DEBT_WEIGHT * d
+            bm_raw = (HYBRID_EQ_WEIGHT * nifty.reindex(ret.index)
+                      + HYBRID_DEBT_WEIGHT * debt.reindex(ret.index))
     else:
         bm_raw = get_debt_benchmark_monthly(start_date)
 
@@ -2375,6 +2421,11 @@ def main():
     log.info("Bond index mode: %s",
              "Nifty Composite Debt (NSE API)" if USE_ACTUAL_BOND_INDEX else "Synthetic 5Y bond")
     get_debt_benchmark_monthly(pd.Timestamp("2000-01-01"))  # CRISIL/Nifty or synthetic
+    if missing := _missing_debt_months():
+        log.warning("The debt index has no return for %s: left out of Alpha, "
+                    "Beta and Treynor of debt and hybrid funds. To add them see "
+                    "NIFTY_DEBT_MONTHLY_PCT in get_funds_data.py",
+                    ", ".join(missing))
     if get_nifty_monthly(pd.Timestamp("2000-01-01")).empty:   # equity benchmark
         log.warning("No Nifty 50 history: Alpha, Beta and Treynor will be "
                     "blank for equity and hybrid funds")
@@ -2487,10 +2538,9 @@ def main():
             df_out["_min_avg_cagr"] = df_out[fallback_cols].apply(
                 lambda row: row[row > 0].min() if (row > 0).any() else np.nan, axis=1
             )
-        stt_mask = df_out["Fund Type"].str.lower().isin(STT_HIT_TYPES)
-        df_out["Worst_Exp_Ret_%"] = (
-            df_out["_min_avg_cagr"] - stt_mask.astype(float) * 0.004
-        ).round(4)
+        stt = [STT_HIT * pays_stt(str(t), str(n)) for t, n in
+               zip(df_out["Fund Type"], df_out["Fund Name"])]
+        df_out["Worst_Exp_Ret_%"] = (df_out["_min_avg_cagr"] - stt).round(4)
         df_out.drop(columns=["_min_avg_cagr"], inplace=True)
 
         n_10y = df_out["Combined_Ratio_10Y"].notna().sum()

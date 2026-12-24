@@ -86,3 +86,67 @@ def test_without_the_nifty_they_are_blank_and_the_rest_is_not(market, fund_type)
     assert all(np.isnan(out[k]) for k in regression)
     for k in set(full) - regression:
         assert out[k] == full[k] or pd.isna(out[k]) and pd.isna(full[k]), k
+
+
+# NSE Fixed Income Indices Dashboard, NIFTY Composite Debt Index:
+# month -> total return over 1, 3, 6 and 12 months, percent.
+PUBLISHED = {
+    "2025-04": (1.72, 3.53, 5.31, 10.55), "2025-08": (-.79, -.88, 3.43, 6.93),
+    "2025-10": (.63, .43, 1.38, 6.76), "2026-01": (-.25, -.05, .37, 4.90),
+    "2026-02": (.75, .35, 1.93, 5.43), "2026-03": (-1.37, -.88, -.06, 2.42),
+    "2026-06": (2.25, 2.77, 1.86, 2.97), "2026-07": (-.15, 2.22, 1.97, 2.35),
+    "2026-08": (-.45, 1.64, .76, 2.71), "2026-09": (-.57, -1.17, 1.58, 1.51),
+    "2026-10": (-.93, -1.93, .24, -.05), "2026-11": (.87, -.64, 1.00, .47),
+}
+
+
+def test_the_debt_index_table_agrees_with_every_published_return():
+    table = pd.Series(G.NIFTY_DEBT_MONTHLY_PCT)
+    assert list(table.index) == [
+        str(m) for m in pd.period_range(table.index[0], table.index[-1], freq="M")]
+    checked = 0
+    for month, returns in PUBLISHED.items():
+        end = table.index.get_loc(month) + 1
+        for n, expected in zip((1, 3, 6, 12), returns):
+            if end >= n:
+                got = ((1 + table.iloc[end - n:end] / 100).prod() - 1) * 100
+                assert got == pytest.approx(expected, abs=.03), (month, n)
+                checked += 1
+    assert checked == 40
+
+
+def test_the_debt_index_has_every_month_once():
+    s = G._debt_index_monthly()
+    assert s.index.equals(pd.date_range(s.index[0], s.index[-1], freq="ME"))
+    assert s["2026-02-28"] == .0075             # not the half month of prices
+
+
+def test_months_still_to_be_added_are_named():
+    assert G._missing_debt_months(pd.Timestamp("2026-12-24")) == []
+    assert G._missing_debt_months(pd.Timestamp("2027-02-01")) == [
+        "2026-12", "2027-01"]
+
+
+@pytest.mark.parametrize("fund_type, share", [
+    ("Hybrid Scheme - Aggressive Hybrid Fund", .65),
+    ("Debt Scheme - Corporate Bond Fund", 0.0)])
+def test_months_without_the_debt_index_are_left_out(market, fund_type, share):
+    ret = share * market["nifty"] + (1 - share) * market["debt"]
+    market["debt"] = market["debt"].iloc[:-10]
+    out = metrics(ret, fund_type)
+    assert out["Beta_10Y"] == pytest.approx(1, abs=1e-3)
+    assert out["Alpha_10Y"] == pytest.approx(0, abs=1e-3)
+
+
+@pytest.mark.parametrize("fund_type, name, hit", [
+    ("Hybrid Scheme - Arbitrage Fund", "Kotak Arbitrage", True),
+    ("Hybrid Schemes - Arbitrage Fund", "Kotak Arbitrage", True),
+    ("arbitrage", "", True),
+    ("Tax Efficient Income", "", True),
+    ("Other Scheme - FoF Domestic", "HDFC Income Plus Arbitrage Active FoF", True),
+    ("Fund of Funds Scheme (Domestic)", "Axis Income Plus Arbitrage FOF", True),
+    ("Other Scheme - FoF Domestic", "BHARAT Bond FOF - April 2033", False),
+    ("Hybrid Scheme - Equity Savings", "Kotak Equity Savings", False),
+    ("Debt Scheme - Liquid Fund", "", False)])
+def test_who_pays_stt(fund_type, name, hit):
+    assert G.pays_stt(fund_type, name) is hit
