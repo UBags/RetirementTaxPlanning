@@ -194,11 +194,12 @@ def test_each_purse_has_its_own_annual_table(qtbot):
     order = [g for i, g in enumerate(both) if g and g != both[i - 1]]
     assert order == ["Personal", "HUF", "Total Personal Taxable Income",
                      "Net Cash"]
-    assert headings(combined)[-11:] == [
+    assert headings(combined)[-13:] == [
         "Other Non-taxable Income", "Other Taxable Income",
         "Total Personal Taxable Income: Equity Income",
         "Total Personal Taxable Income: Debt Income",
         "Total Personal Taxable Income: Total", "Total Tax Paid",
+        "Net Cash: Fund Withdrawals", "Net Cash: Other Income",
         "Net Cash: Personal", "Net Cash: HUF", "Net Cash: Total",
         "FD Tax Benchmark", "Tax Saved"]
 
@@ -244,3 +245,21 @@ def test_nothing_says_money_moves_to_the_huf(qtbot):
         # No year is singled out: the first column has no warning on it
         assert not any("64(2)" in t.item(i, 0).toolTip()
                        for i in range(t.rowCount()))
+
+
+def test_net_cash_shows_the_parts_it_is_made_of(qtbot):
+    pytest.importorskip("PySide6", reason="Qt not available")
+    from swp_planner.gui import main as gui
+    s = plan("equity")
+    personal, yearly, huf, *_ = project_plan(s)
+    names, rows = gui._annual_csv("combined", yearly)
+    for y, row in zip(yearly, rows):
+        got = dict(zip(names, row))
+        out = fsum(r.wd_debt + r.wd_equity + r.wd_other
+                   for r in personal + huf if r.fy_year == y.year)
+        other = fsum(y.income[p][k] for p in ("personal", "huf")
+                     for k in ("taxable", "non_taxable"))
+        assert got["Net Cash: Fund Withdrawals"] == gui._fmt(out)
+        assert got["Net Cash: Other Income"] == gui._fmt(other)
+        assert out + other - y.tax_personal - y.tax_huf == (
+            pytest.approx(y.net_cash_total))

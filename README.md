@@ -265,7 +265,7 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `Corpus Debt/Equity/Other` | Year-end corpus by category |
 | `Debt/Equity/Other Sold`, `Tax on … Sold` | Units sold in the year and the tax on them |
 | `Tax` | All income tax of that purse for the year |
-| `Net Cash` | Spendable cash after tax |
+| `Net Cash` | Spendable cash after tax, other income included. In the combined file: `Fund Withdrawals` + `Other Income` - `Total Tax Paid` = `Total` |
 | `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
 | `Total Personal Taxable Income: …` | Gains by category, and their total with other taxable income after standard deductions |
 | `Total Tax Paid` | Personal + HUF tax |

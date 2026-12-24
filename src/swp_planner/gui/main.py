@@ -299,6 +299,31 @@ def _taxable_total(r) -> float:
                for k in ("assessable", "debt", "equity", "other"))
 
 
+def _other_cash(r, *purses: str) -> float:
+    """Other income received, taxable or not."""
+    return sum(_income(p, k)(r) for p in purses
+               for k in ("taxable", "non_taxable"))
+
+
+def _fund_cash(r, *purses: str) -> float:
+    """Withdrawn from the funds for spending and tax. A top-up from the HUF
+    counts as Personal's."""
+    return sum(getattr(r, f"net_cash_{p}") + getattr(r, f"tax_{p}")
+               - _other_cash(r, p) for p in purses)
+
+
+def _net_tip(who: str) -> Callable:
+    purses = tuple(_PURSES) if who == "total" else (who,)
+
+    def tip(r):
+        tax = sum(getattr(r, f"tax_{p}") for p in purses)
+        return (f"Withdrawn from funds: {_rupees(_fund_cash(r, *purses))}\n"
+                f"+ Other income: {_rupees(_other_cash(r, *purses))}\n"
+                f"- Tax: {_rupees(tax)}\n"
+                f"= Net cash: {_rupees(getattr(r, f'net_cash_{who}'))}")
+    return tip
+
+
 def _taxed_tip(purse: str) -> Callable:
     def tip(r):
         cash = _income(purse, "taxable")(r)
@@ -356,7 +381,7 @@ _COMPARED = [
 
 def _net_col(who: str, name: str, group: str = "") -> AnnualCol:
     return AnnualCol(name, lambda r: getattr(r, f"net_cash_{who}"),
-                     _NET_TIPS[who], CLR_CASH, group)
+                     _NET_TIPS[who], CLR_CASH, group, cell_tip=_net_tip(who))
 
 
 _GAINS = "Total Personal Taxable Income"
@@ -380,13 +405,23 @@ ANNUAL_COLS = {
                   "Gains in the gold and similar units sold this year.",
                   CLR_OTHER, _GAINS, "personal gold"),
         AnnualCol("Total", _taxable_total,
-                  "These gains + other taxable income after standard deductions.",
+                  "These gains + other taxable income after standard deductions.\n"
+                  "The March selling takes gains up to the tax-free limit, so\n"
+                  "this is often exactly that limit.",
                   None, _GAINS, cell_tip=_total_tip),
         AnnualCol("Total Tax Paid", lambda r: r.tax_personal + r.tax_huf,
                   "Personal + HUF tax for the year, paid the following April.",
                   CLR_TAX, cell_tip=lambda r: (
                       f"Personal {_rupees(r.tax_personal)} + "
                       f"HUF {_rupees(r.tax_huf)}")),
+        AnnualCol("Fund Withdrawals", lambda r: _fund_cash(r, *_PURSES),
+                  "Taken out of the funds, Personal + HUF.\n"
+                  "Fund Withdrawals + Other Income - Total Tax Paid = Total.",
+                  CLR_CASH, "Net Cash"),
+        AnnualCol("Other Income", lambda r: _other_cash(r, *_PURSES),
+                  "Other income received, taxable or not, Personal + HUF.\n"
+                  "Fund Withdrawals + Other Income - Total Tax Paid = Total.",
+                  CLR_CASH, "Net Cash"),
         *(_net_col(who, name, "Net Cash") for who, name in
           (("personal", "Personal"), ("huf", "HUF"), ("total", "Total"))),
         *_COMPARED],
