@@ -263,3 +263,54 @@ def test_net_cash_shows_the_parts_it_is_made_of(qtbot):
         assert got["Net Cash: Other Income"] == gui._fmt(other)
         assert out + other - y.tax_personal - y.tax_huf == (
             pytest.approx(y.net_cash_total))
+
+
+@pytest.fixture
+def march_selling(monkeypatch):
+    config.get("cess_rate")
+    monkeypatch.setitem(config._data, "yearly_harvest", True)
+
+
+def test_every_sale_is_paid_out_or_reinvested(result):
+    _, personal, yearly, huf = result
+    for r in personal + huf:
+        out = fsum(s.value for s in r.sales)
+        back = fsum(b.value for b in r.buys)
+        assert back == pytest.approx(fsum(s.reinvested for s in r.sales), abs=1e-6)
+        assert out - back == pytest.approx(
+            r.wd_debt + r.wd_equity + r.wd_other, abs=1e-6)
+    assert any(y.buys["personal"] for y in yearly)
+    for y in yearly:
+        for purse, rows in (("personal", personal), ("huf", huf)):
+            assert fsum(b.value for b in y.buys[purse]) == pytest.approx(fsum(
+                b.value for r in rows if r.fy_year == y.year for b in r.buys))
+
+
+def test_starting_money_and_windfalls_are_not_reinvestments(march_selling):
+    s = plan()
+    personal, yearly, huf, *_ = project_plan(s)
+    assert not personal[0].buys
+    r = next(r for r in huf if r.windfall_huf)
+    assert not r.buys
+
+
+def test_reinvested_and_net_columns(qtbot, march_selling):
+    monthly, huf, combined, personal, yearly, gui = tables(plan("equity"))
+    i = next(i for i, r in enumerate(personal) if r.buys)
+    names = headings(monthly)
+    assert "Reinvested" in names and "Reinvested In" not in names
+    assert "Reinvested" in headings(huf)
+    item = monthly.item(i, names.index("Reinvested"))
+    assert item.text().startswith(gui._fmt(gui.reinvested(personal[i].buys)))
+    assert all(b.fund_name in item.toolTip() for b in personal[i].buys)
+    row = dict(zip(gui.PERSONAL_MONTHLY_COLS, gui._personal_monthly_rows(personal)[i]))
+    assert row["Net from Sales"] == row["WD Total"]
+    assert personal[i].buys[0].fund_name in row["Reinvested In"]
+    for purse in ("personal", "huf"):
+        t = gui.build_annual_table(yearly, purse)
+        names = headings(t)
+        k = next(k for k, y in enumerate(yearly) if y.buys[purse])
+        tip = t.item(k, names.index("Reinvested")).toolTip()
+        assert all(b.fund_name in tip for b in yearly[k].buys[purse])
+        assert "Net from Sales" in names
+    assert not any("Reinvested" in h for h in headings(combined))

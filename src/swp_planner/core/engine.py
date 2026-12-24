@@ -257,7 +257,7 @@ class FolioSet:
     """
 
     __slots__ = ("folios", "order", "threshold", "max_cohorts",
-                 "_sold", "_sold_gain")
+                 "_sold", "_sold_gain", "_bought")
 
     def __init__(self, folio_id: str = DEFAULT_FOLIO,
                  threshold: float = 0.0, max_cohorts: int = 5):
@@ -267,9 +267,9 @@ class FolioSet:
         #: 0.0 disables splitting -- see _folio_gate().
         self.threshold: float = threshold
         self.max_cohorts: int = max_cohorts
-        self._sold = self._sold_gain = 0.0
+        self._sold = self._sold_gain = self._bought = 0.0
 
-    # ── what has been sold, for the tables ───────────────────────────────
+    # ── what has been sold and bought, for the tables ───────────────────────────────
     def _note_sale(self, value: float, gain: float) -> None:
         self._sold += value
         self._sold_gain += gain
@@ -278,6 +278,16 @@ class FolioSet:
         """(value, gain) sold since the last call, for whatever reason."""
         out = self._sold, self._sold_gain
         self._sold = self._sold_gain = 0.0
+        return out
+
+    def _note_reset(self, value: float, gain: float) -> None:
+        """Units sold and bought straight back."""
+        self._note_sale(value, gain)
+        self._bought += value
+
+    def take_reinvested(self) -> float:
+        """What was bought with the proceeds of sales since the last call."""
+        out, self._bought = self._bought, 0.0
         return out
 
     # ── the FIFOBucket surface ───────────────────────────────────────────
@@ -305,8 +315,11 @@ class FolioSet:
         return self.total_units * nav
 
     def invest(self, amount: float, nav: float, month: int,
-               folio: Optional[str] = None) -> None:
-        """Fresh money goes to the newest folio, opening one if it has staled.
+               folio: Optional[str] = None, new_money: bool = False) -> None:
+        """`new_money` is the starting corpus or a windfall. Everything else
+        comes from a sale, and is reported as reinvested.
+
+        Money goes to the newest folio, opening one if it has staled.
 
         The cohort check lives here so that the forty-odd invest call sites
         stay untouched: a FolioSet manages its own vintages. At threshold 0.0
@@ -316,6 +329,8 @@ class FolioSet:
         if folio is None:
             self.ensure_cohort(nav, self.threshold, self.max_cohorts)
         self.folios[folio or self.order[-1]].invest(amount, nav, month)
+        if not new_money:
+            self._bought += amount
 
     def redeem(self, amount: float, nav: float,
                folio: Optional[str] = None) -> Tuple[float, float]:
@@ -595,14 +610,14 @@ class FolioSet:
                     continue
                 if unrealised <= remaining:
                     harvested += unrealised
-                    self._note_sale(lot.units * nav, unrealised)
+                    self._note_reset(lot.units * nav, unrealised)
                     new_lots.append(Lot(lot.units, nav, month))
                 else:
                     fraction = remaining / unrealised
                     harvest_units = lot.units * fraction
                     keep_units = lot.units - harvest_units
                     harvested += remaining
-                    self._note_sale(harvest_units * nav, remaining)
+                    self._note_reset(harvest_units * nav, remaining)
                     new_lots.append(Lot(harvest_units, nav, month))
                     if keep_units > 1e-12:
                         new_lots.append(Lot(keep_units, lot.purchase_nav,
@@ -894,6 +909,45 @@ def sold(sales: List[FundSale], fund_type: str) -> float:
     return fsum(s.value for s in sales if s.fund_type == fund_type)
 
 
+@dataclass
+class FundBuy:
+    """What sales paid for of one fund in a month, or over a year."""
+    fund_name: str
+    fund_type: str
+    value: float                    # Rs lakh
+    units: Optional[float] = None   # None when the fund's NAV is not known
+
+
+def reinvested(buys: List[FundBuy]) -> float:
+    return fsum(b.value for b in buys)
+
+
+def _add_up_buys(buys: List[FundBuy]) -> List[FundBuy]:
+    by_fund: Dict[str, List[FundBuy]] = {}
+    for b in buys:
+        by_fund.setdefault(b.fund_name, []).append(b)
+    return [FundBuy(
+        name, bs[0].fund_type, reinvested(bs),
+        None if any(b.units is None for b in bs) else fsum(b.units for b in bs))
+        for name, bs in by_fund.items()]
+
+
+def _units(value: float, fund, nav: float) -> Optional[float]:
+    """Plan NAVs start at 1, so times today's NAV they are rupees."""
+    price = (fund.nav or 0.0) * nav if fund else 0.0
+    return value * 1e5 / price if price > 0 else None
+
+
+def _month_buys(buckets, navs, funds) -> List[FundBuy]:
+    out = []
+    for name, bucket in buckets.items():
+        value, f = bucket.take_reinvested(), funds.get(name)
+        if value > 1e-9:
+            out.append(FundBuy(name, f.fund_type if f else "debt", value,
+                               _units(value, f, navs.get(name, 1.0))))
+    return out
+
+
 def _add_up(sales: List[FundSale]) -> List[FundSale]:
     """One FundSale per fund, in the order the funds first appear."""
     by_fund: Dict[str, List[FundSale]] = {}
@@ -918,12 +972,10 @@ def _month_sales(buckets, navs, funds, withdrawals) -> List[FundSale]:
         if value <= 1e-9:
             continue
         f = funds.get(name)
-        # Plan NAVs start at 1, so times today's NAV they are rupees.
-        price = (f.nav or 0.0) * navs.get(name, 1.0) if f else 0.0
         out.append(FundSale(
             name, f.fund_type if f else "debt", value, gain,
             max(0.0, value - paid.get(name, 0.0)),
-            value * 1e5 / price if price > 0 else None))
+            _units(value, f, navs.get(name, 1.0))))
     return out
 
 
@@ -959,6 +1011,7 @@ class MonthlyRow:
     # Per-fund breakdown (populated by Engine when per-fund tracking is active)
     fund_withdrawals: List[FundWithdrawalDetail] = field(default_factory=list)
     sales: List[FundSale] = field(default_factory=list)
+    buys: List[FundBuy] = field(default_factory=list)
     #: fund type -> this month's share of the year's tax on such sales
     sales_tax: Dict[str, float] = field(default_factory=dict)
 
@@ -1003,6 +1056,8 @@ class YearSummary:
     #: purse -> one FundSale per fund, and purse -> fund type -> tax on them
     sales: Dict[str, List[FundSale]] = field(default_factory=dict)
     sales_tax: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: purse -> what the year's sales paid for, by fund
+    buys: Dict[str, List[FundBuy]] = field(default_factory=dict)
     #: purse -> the year's income: other income as received ("taxable",
     #: "non_taxable") and as taxed ("assessable"), and the gains by fund type
     income: Dict[str, Dict[str, float]] = field(default_factory=dict)
@@ -1684,7 +1739,7 @@ class Engine:
         for f in all_active:
             bk = new_folio_set()
             if f.name in init_fund_names:
-                bk.invest(f.allocation, 1.0, 0)
+                bk.invest(f.allocation, 1.0, 0, new_money=True)
             p_fund_buckets[f.name] = bk
             p_fund_navs[f.name]    = 1.0
 
@@ -2019,15 +2074,15 @@ class Engine:
                     for f in fy_debt:
                         share = (f.allocation / fy_total) if fy_total > 0 else 0
                         p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m)
+                            amt * share, p_fund_navs[f.name], m, new_money=True)
                     for f in fy_equity:
                         share = (f.allocation / fy_total) if fy_total > 0 else 0
                         p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m)
+                            amt * share, p_fund_navs[f.name], m, new_money=True)
                     for f in fy_other:
                         share = (f.allocation / fy_total) if fy_total > 0 else 0
                         p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m)
+                            amt * share, p_fund_navs[f.name], m, new_money=True)
                     # Aggregate buckets — split by type ratio
                     d_ratio = (fy_td / fy_total) if fy_total > 0 else split
                     e_ratio = (fy_te / fy_total) if fy_total > 0 else (1 - split)
@@ -2345,6 +2400,7 @@ class Engine:
                 fund_withdrawals=fund_details,
                 sales=_month_sales(p_fund_buckets, p_fund_navs, all_funds_map,
                                    fund_details),
+                buys=_month_buys(p_fund_buckets, p_fund_navs, all_funds_map),
             ))
 
             # ══════════════════════════════════════════════════════════════════
@@ -2491,7 +2547,9 @@ class Engine:
                     share_h = alloc_h / fy_total_h if fy_total_h > 0 else 0.0
                     if fn not in h_fund_buckets:
                         h_fund_buckets[fn] = new_folio_set()
-                    h_fund_buckets[fn].invest(huf_inflow * share_h, p_fund_navs.get(fn, 1.0), m)
+                    h_fund_buckets[fn].invest(
+                        huf_inflow * share_h, p_fund_navs.get(fn, 1.0), m,
+                        new_money=True)
                 # Sync aggregates
                 sd, se, so = state.get_split_3way(safe_fy)
                 h_debt.invest(huf_inflow * sd,   h_nav_d, m)
@@ -2667,6 +2725,7 @@ class Engine:
                 fund_withdrawals=h_fund_details,
                 sales=_month_sales(h_fund_buckets, p_fund_navs, all_funds_map,
                                    h_fund_details),
+                buys=_month_buys(h_fund_buckets, p_fund_navs, all_funds_map),
             ))
 
         # ── Filter ────────────────────────────────────────────────────────────
@@ -2712,7 +2771,7 @@ class Engine:
 
     @staticmethod
     def _attach_sales(yearly, p_rows, h_rows) -> None:
-        """Each year's sales, and each month's share of the tax on them.
+        """Each year's sales and purchases, and each month's share of the tax on them.
 
         Tax is worked out on a whole year, so a month carries the share that
         its gains are of the year's gains of the same kind.
@@ -2724,6 +2783,7 @@ class Engine:
             for y in yearly:
                 mine = months.get(y.year, [])
                 y.sales[purse] = _add_up([s for r in mine for s in r.sales])
+                y.buys[purse] = _add_up_buys([b for r in mine for b in r.buys])
                 for kind, tax in y.sales_tax.get(purse, {}).items():
                     gains = [max(0.0, fsum(s.gain for s in r.sales
                                            if s.fund_type == kind))
@@ -2932,14 +2992,14 @@ class Engine:
                     continue
                 if unrealised_gain <= remaining_budget:
                     harvest_total += unrealised_gain
-                    bk._note_sale(lot.units * nav, unrealised_gain)
+                    bk._note_reset(lot.units * nav, unrealised_gain)
                     new_lots.append(Lot(lot.units, nav, m))
                 else:
                     fraction = remaining_budget / unrealised_gain
                     harvest_units = lot.units * fraction
                     keep_units    = lot.units - harvest_units
                     harvest_total += remaining_budget
-                    bk._note_sale(harvest_units * nav, remaining_budget)
+                    bk._note_reset(harvest_units * nav, remaining_budget)
                     new_lots.append(Lot(harvest_units, nav, m))
                     if keep_units > 1e-12:
                         new_lots.append(Lot(keep_units, lot.purchase_nav, lot.purchase_month))

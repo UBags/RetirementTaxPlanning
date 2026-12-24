@@ -74,6 +74,7 @@ from swp_planner.core.engine import (
     MonthlyRow,
     YearSummary,
     optimize_withdrawal_split,
+    reinvested,
     run_sensitivity,
     sold,
 )
@@ -136,6 +137,16 @@ def _fund_choice() -> str:
 
 
 
+def _all_sold(sales: list) -> float:
+    return sum(s.value for s in sales)
+
+
+def _bought_text(buys: list) -> str:
+    """The funds bought, for a CSV cell: "Fund A 5.10; Fund B 3.20"."""
+    return "; ".join(f"{b.fund_name} {_fmt(b.value)}"
+                     for b in sorted(buys, key=lambda b: -b.value))
+
+
 # ASCII-safe column headers (no unicode arrows/rupee signs in CSV headers)
 # The first three are text. The tables and the CSVs both read from here.
 MONTHLY_VALUES = {
@@ -155,6 +166,9 @@ MONTHLY_VALUES = {
     "Tax on Equity Sold":  lambda r: r.sales_tax.get("equity", 0.0),
     "Other Sold":          lambda r: sold(r.sales, "other"),
     "Tax on Other Sold":   lambda r: r.sales_tax.get("other", 0.0),
+    "Reinvested":         lambda r: reinvested(r.buys),
+    "Reinvested In":      lambda r: _bought_text(r.buys),
+    "Net from Sales":     lambda r: _all_sold(r.sales) - reinvested(r.buys),
     "Principal Debt":     lambda r: r.principal_debt,
     "Gain Debt":          lambda r: r.gain_debt,
     "Principal Equity":   lambda r: r.principal_equity,
@@ -176,9 +190,18 @@ HUF_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in (
 # Column -> the kind of fund its sales are of
 SOLD_COLS = {f"{tax}{kind} Sold": kind.lower()
              for kind in ("Debt", "Equity", "Other") for tax in ("", "Tax on ")}
+# In the CSVs only: the tables list these funds when you point at the amount
+CSV_ONLY = ("Reinvested In",)
+REINVESTED_TIP = (
+    "Part of the sales that went straight back into funds, the same or others\n"
+    "(the March selling, and changes of period). New money is not in here.\n"
+    "Point at a figure to see the funds.")
+NET_SALES_TIP = (
+    "Everything sold - Reinvested: the cash that left the funds.\n"
+    "It pays for spending and tax.")
 SOLD_TIP = (
-    "Value of all units sold: cash paid out, plus anything sold and put back\n"
-    "into other funds (the March selling, and changes of period).\n"
+    "Value of all units sold: cash paid out, plus anything reinvested\n"
+    "(the March selling, and changes of period).\n"
     "Point at a figure to see the funds and units.")
 SOLD_TAX_TIP = (
     "Tax caused by these sales. Tax is worked out on the whole year's gains,\n"
@@ -246,6 +269,32 @@ def _sales_tip(when: str, sales: list, kind: str, tax: float,
             f"{tax_line}<br><i>{note}</i>")
 
 
+def _buys_tip(when: str, buys: list) -> str:
+    """The hover text of a Reinvested cell."""
+    from html import escape
+    mine = [b for b in buys if b.value >= 1e-5]
+    if not mine:
+        return ""
+    def cell(x, right=True):
+        return f"<td{' align=right' if right else ''} style='padding:1px 8px;white-space:nowrap'>{x}</td>"
+    lines = "".join("<tr>" + cell(escape(b.fund_name), False)
+                    + cell(b.fund_type.capitalize(), False)
+                    + cell("not known" if b.units is None else f"{b.units:,.3f}")
+                    + cell(_rupees(b.value)) + "</tr>"
+                    for b in sorted(mine, key=lambda b: -b.value))
+    head = "".join(cell(f"<b>{h}</b>", i > 1) for i, h in enumerate(
+        ("Fund", "Type", "Units bought", "Amount")))
+    return (f"<b>{escape(when)}: reinvested in</b>"
+            f"<table cellspacing=0><tr>{head}</tr>{lines}</table>"
+            f"Total: {_rupees(reinvested(mine))}")
+
+
+def _reinvested_text(buys: list) -> str:
+    n = sum(b.value >= .005 for b in buys)
+    return _fmt(reinvested(buys)) + (
+        f"  ({n} fund{'s' if n > 1 else ''})" if n else "")
+
+
 # ── Annual tables: Personal, HUF and combined ─────────────────────────────────
 @dataclass
 class AnnualCol:
@@ -257,6 +306,8 @@ class AnnualCol:
     only_if: str = ""           # columns sharing this appear only when used
     sale: tuple = ()            # (purse, fund type): lists the units sold
     cell_tip: Callable = None   # row -> hover text
+    text: Callable = None       # row -> what the table shows, if not `value`
+    csv_only: bool = False
 
 
 _PURSES = {"personal": "Personal", "huf": "HUF"}
@@ -360,6 +411,23 @@ def _purse_cols(purse: str, group: str = "") -> List[AnnualCol]:
             AnnualCol(f"Tax on {name} Sold",
                       lambda r, k=kind: r.sales_tax.get(purse, {}).get(k, 0.0),
                       SOLD_TAX_TIP, CLR_TAX, group, only_if, (purse, kind))]
+    if not group:                   # the combined table is wide enough already
+        def buys(r):
+            return r.buys.get(purse, [])
+        cols += [
+            AnnualCol("Reinvested", lambda r: reinvested(buys(r)),
+                      REINVESTED_TIP, None,
+                      cell_tip=lambda r: _buys_tip(
+                          f"FY {r.year}, {_PURSES[purse]}", buys(r)),
+                      text=lambda r: _reinvested_text(buys(r))),
+            AnnualCol("Reinvested In", lambda r: _bought_text(buys(r)),
+                      csv_only=True),
+            AnnualCol("Net from Sales",
+                      lambda r: (_all_sold(r.sales.get(purse, []))
+                                 - reinvested(buys(r))),
+                      NET_SALES_TIP + ("" if purse == "personal" else
+                                       "\nIt includes any top-up paid to you."),
+                      CLR_CASH)]
     if purse == "huf":
         cols += [
             AnnualCol("Other Non-taxable Income", _income("huf", "non_taxable"),
@@ -430,7 +498,7 @@ ANNUAL_COLS = {
 
 def _annual_shown(which: str, rows: list) -> List[AnnualCol]:
     """The table's columns, less those for funds or income nobody has."""
-    cols = ANNUAL_COLS[which]
+    cols = [c for c in ANNUAL_COLS[which] if not c.csv_only]
     used = {c.only_if for c in cols if c.only_if
             and any(abs(c.value(r)) >= .005 for r in rows)}
     return [c for c in cols if not c.only_if or c.only_if in used]
@@ -609,7 +677,8 @@ class ExpandableMonthlyTable(QTableWidget):
         self._row_map: List[tuple] = []
 
         self.cols = cols = _shown(
-            PERSONAL_MONTHLY_COLS if entity == "personal" else HUF_MONTHLY_COLS,
+            [c for c in (PERSONAL_MONTHLY_COLS if entity == "personal"
+                         else HUF_MONTHLY_COLS) if c not in CSV_ONLY],
             MONTHLY_VALUES, rows)
         # fund type -> tax on such sales in each year, for the hover text
         self._year_tax: dict = {}
@@ -623,6 +692,9 @@ class ExpandableMonthlyTable(QTableWidget):
             if c in SOLD_COLS:
                 self.horizontalHeaderItem(j).setToolTip(
                     SOLD_TAX_TIP if c.startswith("Tax") else SOLD_TIP)
+            elif c in ("Reinvested", "Net from Sales"):
+                self.horizontalHeaderItem(j).setToolTip(
+                    REINVESTED_TIP if c == "Reinvested" else NET_SALES_TIP)
         self.setAlternatingRowColors(False)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -740,6 +812,10 @@ class ExpandableMonthlyTable(QTableWidget):
                     MONTHLY_VALUES["Cal Month"](row), row.sales, kind,
                     row.sales_tax.get(kind, 0.0),
                     self._year_tax.get((row.fy_year, kind), 0.0)))
+            elif c == "Reinvested":
+                item.setText(_reinvested_text(row.buys))
+                item.setToolTip(_buys_tip(
+                    MONTHLY_VALUES["Cal Month"](row), row.buys))
             self.setItem(tr, j, item)
 
     def _fill_fund_row(self, tr: int, li: int, fd: "FundWithdrawalDetail"):
@@ -896,7 +972,8 @@ def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
     for i, row in enumerate(rows):
         for j, c in enumerate(cols):
             v = c.value(row)
-            item = _ro_item(v if isinstance(v, str) else _fmt(v), c.colour)
+            item = _ro_item(c.text(row) if c.text else
+                            v if isinstance(v, str) else _fmt(v), c.colour)
             if c.name == "Tax Saved" and v > 0:
                 font = item.font()
                 font.setBold(True)

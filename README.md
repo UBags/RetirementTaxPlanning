@@ -236,6 +236,8 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `WD Debt/Equity/Other/Total` | Gross withdrawal this month |
 | `Principal Debt/Equity/Other` | Principal component of withdrawal |
 | `Gain Debt/Equity/Other` | Gain component of withdrawal (taxable) |
+| `Reinvested`, `Reinvested In` | The part of the sales that went back into funds, and which funds |
+| `Net from Sales` | Sold less reinvested: the cash that left the funds |
 | `Ind Tax Paid (Apr)` | Tax paid in April (FY-end settlement) |
 | `FD Tax Benchmark` | Equivalent tax if invested in FD |
 | `Corpus Debt/Eq/Other End` | Corpus at end of month |
@@ -264,6 +266,8 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `FY Year` | Financial year index, from 1 |
 | `Corpus Debt/Equity/Other` | Year-end corpus by category |
 | `Debt/Equity/Other Sold`, `Tax on … Sold` | Units sold in the year and the tax on them |
+| `Reinvested`, `Reinvested In` | The part of the sales that went back into funds, and which funds. Not in the combined file |
+| `Net from Sales` | Sold less reinvested: the cash that left the funds. Not in the combined file |
 | `Tax` | All income tax of that purse for the year |
 | `Net Cash` | Spendable cash after tax, other income included. In the combined file: `Fund Withdrawals` + `Other Income` - `Total Tax Paid` = `Total` |
 | `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
