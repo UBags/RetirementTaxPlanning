@@ -10,7 +10,7 @@ from datetime import date
 from math import fsum
 from typing import Dict, List, Optional, Tuple
 
-from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHT_RANGE
+from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHTS
 from swp_planner.core import forward_return
 
 # Plan length in financial years for a state that does not say otherwise --
@@ -432,9 +432,10 @@ def tax_category(amfi_fund_type: str) -> str:
 
 
 def clamp_trough_weight(value) -> float:
-    """A weightage within the allowed range; the default if there is none."""
-    low, high = TROUGH_WEIGHT_RANGE
-    return TROUGH_WEIGHT if value is None else min(high, max(low, float(value)))
+    """The nearest weightage on offer; the default if there is none."""
+    if value is None:
+        return TROUGH_WEIGHT
+    return min(TROUGH_WEIGHTS, key=lambda w: abs(w - float(value)))
 
 
 @dataclass

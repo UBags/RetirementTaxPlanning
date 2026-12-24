@@ -173,6 +173,10 @@ Used for funds whose metrics hold a `Forward_Model` (any fetch since December 20
 - **Debt funds**: the 36-month rolling return goes on as a sine curve. The latest major low and the high after it are half a wave. From today's value it falls to that low, rises to low + 5/6 × (high − low), and repeats. Each plan year earns the curve's average over that year.
 - **Equity and hybrid funds**: the lowest of the return since inception and the average 5, 7 and 10-year rolling returns, at most 12% (equity) or 10% (hybrid, gold, silver); the excess of the last three years over that is given back over the next five; then 90% of that or of the fund's usual figure, whichever is lower.
 
+### Weekly Fund Metrics
+
+While the app is open it keeps `data/funds/Fund_Metrics_Output.csv` fresh by itself: every Monday, or at the next start if a Monday was missed. A background job (`funddata/weekly_metrics.py`) fills the NAV tables forward, works out every fund and swaps the files in only when it has succeeded. Your funds then take the new figures; the bottom right of the window shows their date. The file holds the 36-month figure for each weightage from 0.20 to 0.80 (`Low_High_3Y_0.20` ...). The log is `data/logs/weekly_metrics.log`.
+
 ## Tax Logic
 
 The engine computes tax annually in April (India FY end). Tax is calculated separately for **Personal** and **HUF** entities.
@@ -561,7 +565,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
-| **Use conservative returns derived from 36-month rolling window with … weightage for minima** | 1. My Plan | A checkbox and a number from 0.2 to 0.9 (0.5 to begin with), which take effect on leaving the menu. Adds one more candidate to each fund's expected return, which is always the lowest candidate: weightage × the first major low of its 36-month rolling return + (1 − weightage) × the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too. Debt funds with a forward curve (below) grow along that instead |
+| **Use conservative returns derived from 36-month rolling window with … weightage for minima** | 1. My Plan | A checkbox and a number from 0.2 to 0.8 in steps of 0.05 (0.5 to begin with), which take effect on leaving the menu. Adds one more candidate to each fund's expected return, which is always the lowest candidate: weightage × the first major low of its 36-month rolling return + (1 − weightage) × the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too. Debt funds with a forward curve (below) grow along that instead |
 | **Fetch** | 2. Fund Data | Download scheme names; work out the metrics of every fund in the database. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period. **Vol%≤** and **Fall%≤** limit the volatility and worst fall of the whole portfolio, **FStd%≤** and **FDD%≤** those of any one fund. If the return asked for does not fit the portfolio limits, it chooses nothing and gives the highest return that does |
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |

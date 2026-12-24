@@ -91,6 +91,7 @@ import requests
 from scipy import stats
 from tqdm import tqdm
 
+from swp_planner.config.chunk_defaults import TROUGH_WEIGHTS, low_high_column
 from swp_planner.core import forward_return
 from swp_planner.fund_filters.maturity import maturity
 from swp_planner.funddata import nav_adjust
@@ -2137,6 +2138,11 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str,
     out["Trough_CAGR_3Y"] = _r(rolling["3Y"].get("trough_cagr"))
     out["Peak_CAGR_3Y"]   = _r(rolling["3Y"].get("peak_cagr"))
 
+    # The two weighted, for every weightage My Plan offers.
+    for w in TROUGH_WEIGHTS:
+        out[low_high_column(w)] = round(
+            w * out["Trough_CAGR_3Y"] + (1 - w) * out["Peak_CAGR_3Y"], 6)
+
     # What core/forward_return.py needs.
     cycle = rolling["3Y"].get("_cycle") or {}
     out["Forward_Model"]      = _forward_model(fund_type, fund_name)
@@ -2389,6 +2395,9 @@ def main():
                         help="Where NAVs come from: the database, mfapi.in, or "
                              "the database when there is one (default)")
     parser.add_argument("--dsn", default=default_dsn())
+    parser.add_argument("--keep-risk-free", action="store_true",
+                        help="Do not write the risk-free rates into the "
+                             "configuration file")
     args = parser.parse_args()
 
     global _nav_db, _navs_reach
@@ -2515,6 +2524,7 @@ def main():
         "Max_Std_Dev_5Y",  "Worst_Max_DD_5Y",
         "Avg_CAGR_3Y",     "Min_CAGR_3Y",     "Pctile_CAGR_3Y",
         "Trough_CAGR_3Y",  "Peak_CAGR_3Y",
+        *map(low_high_column, TROUGH_WEIGHTS),
         "Forward_Model",   "Cycle_Low_3Y",    "Cycle_High_3Y",
         "Now_CAGR_3Y",     "Half_Cycle_Months", "Long_Term_CAGR",
         "Avg_Std_Dev_3Y",
@@ -2596,7 +2606,8 @@ def main():
         # configured percentile of that monthly series.  Average first,
         # percentile second -- the orders are not interchangeable.
         try:
-            _write_risk_free_rate(results, df_out)
+            if not args.keep_risk_free:
+                _write_risk_free_rate(results, df_out)
         except Exception as _exc:                      # never abort the run
             log.warning("risk_free_rate not updated: %s", _exc)
 

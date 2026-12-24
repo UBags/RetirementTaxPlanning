@@ -126,16 +126,16 @@ def test_the_weightage_of_the_low():
     f = fund(low_high=None)
     f.trough_cagr, f.peak_cagr, f.use_trough_peak = 4.0, 8.0, True
     s = plan(f)
-    for w, expected in ((.5, 6.0), (.2, 7.0), (.75, 5.0), (.9, 4.4)):
+    for w, expected in ((.5, 6.0), (.2, 7.0), (.75, 5.0), (.8, 4.8)):
         s.set_conservative_36m(True, w)
         assert f.expected_return() == pytest.approx(expected)   # never over 7
         assert s.return_chunks[0].annual_return == pytest.approx(expected / 100)
     again = AppState.from_dict(s.to_dict())
-    assert again.trough_weight == .9
-    assert again.funds[0].expected_return() == pytest.approx(4.4)
+    assert again.trough_weight == .8
+    assert again.funds[0].expected_return() == pytest.approx(4.8)
     s.set_conservative_36m(True)                      # not given: stays
-    assert s.trough_weight == .9
-    for asked, got in ((0, .2), (1, .9)):
+    assert s.trough_weight == .8
+    for asked, got in ((0, .2), (1, .8), (.63, .65), (.61, .6)):
         s.set_conservative_36m(True, asked)
         assert s.trough_weight == got
 
@@ -237,8 +237,11 @@ def test_the_menu_line_reads_as_asked(window):
         "Use conservative returns derived from 36-month rolling window with")
     assert [x.text() for x in box.findChildren(QLabel)] == ["weightage for minima."]
     s = window.spn_trough
-    assert (s.minimum(), s.value(), s.maximum()) == (.2, .5, .9)
-    assert not s.isEnabled()
+    assert (s.minimum(), s.value(), s.maximum()) == (.2, .5, .8)
+    assert s.singleStep() == .05 and not s.isEnabled()
+    s.setValue(.63)
+    s.editingFinished.emit()
+    assert s.value() == .65
 
 
 def test_leaving_the_menu_applies_both_once(window, qtbot):

@@ -203,6 +203,7 @@ def main():
     win.show()
     if dlg.project():
         win.load_project(dlg.project())
+    win.start_weekly_metrics()
     sys.exit(app.exec())
 
 

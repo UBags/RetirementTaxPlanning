@@ -18,6 +18,7 @@ Changes vs v2:
      non-modal chart pop-up window (using matplotlib).
 """
 import csv
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import QDate, QObject, Qt, QThread, Signal
+from PySide6.QtCore import QDate, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -64,6 +65,7 @@ from swp_planner.config.chunk_defaults import (
     MAX_FUND_STD_PCT,
     TROUGH_WEIGHT,
     TROUGH_WEIGHT_RANGE,
+    TROUGH_WEIGHT_STEP,
 )
 from swp_planner.core.engine import (
     FundWithdrawalDetail,
@@ -72,11 +74,12 @@ from swp_planner.core.engine import (
     optimize_withdrawal_split,
     run_sensitivity,
 )
-from swp_planner.core.models import AppState, default_state, tax_category
+from swp_planner.core.models import AppState, clamp_trough_weight, default_state, tax_category
+from swp_planner.funddata import weekly_metrics
 from swp_planner.gui.fund_dialog import FundAllocationDialog
 from swp_planner.gui.metrics_file import describe, lacks_low_and_high, newer_metrics, use_metrics
 from swp_planner.gui.tax_dialog import TaxRulesDialog
-from swp_planner.paths import child_env, module_command
+from swp_planner.paths import LOGS_DIR, child_env, module_command
 
 try:
     from swp_planner.optimiser.optimization_report import show_optimization_report
@@ -949,6 +952,8 @@ class MainWindow(QMainWindow):
 
         self._setup_ui()
         self._setup_menus()
+        self._metrics_job = None         # see _look_after_metrics
+        self._figures_from = None        # (metrics file, its date) in use
 
     # ── Active-scenario property ──────────────────────────────────────────────
     # Provides backward compatibility: existing code that uses self.state
@@ -2242,10 +2247,14 @@ class MainWindow(QMainWindow):
             "Use conservative returns derived from 36-month rolling window with")
         self.spn_trough = QDoubleSpinBox()
         self.spn_trough.setRange(*TROUGH_WEIGHT_RANGE)
-        self.spn_trough.setSingleStep(0.05)
+        self.spn_trough.setSingleStep(TROUGH_WEIGHT_STEP)
         self.spn_trough.setDecimals(2)
         self.spn_trough.setValue(TROUGH_WEIGHT)
         self.spn_trough.setEnabled(False)
+        # A number typed in goes to the nearest step.
+        self.spn_trough.editingFinished.connect(
+            lambda: self.spn_trough.setValue(
+                clamp_trough_weight(self.spn_trough.value())))
         self.chk_conservative.toggled.connect(self.spn_trough.setEnabled)
         box = QWidget()
         box.setToolTip(
@@ -2272,7 +2281,9 @@ class MainWindow(QMainWindow):
         """Take over the menu's checkbox and weightage, for all four options
         at once. Does nothing if neither has changed."""
         import copy as _copy
-        on, weight = self.chk_conservative.isChecked(), self.spn_trough.value()
+        on = self.chk_conservative.isChecked()
+        weight = clamp_trough_weight(self.spn_trough.value())
+        self.spn_trough.setValue(weight)
         if (on == self.state.conservative_36m
                 and (not on or abs(weight - self.state.trough_weight) < 1e-9)):
             return
@@ -2361,6 +2372,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(box, "Update Error",
                                  f"Nothing was changed.\n\n{exc}")
             return
+        finally:
+            self._figures_from = self._stamp(metrics)    # asked once is enough
 
         text = self._yields_before_and_after(self.scenarios, new)
         self.scenarios[:] = new
@@ -2372,6 +2385,78 @@ class MainWindow(QMainWindow):
         QMessageBox.information(box, "Funds Updated", text)
         self.statusBar().showMessage(
             "Fund figures updated. Run Calculations to see the effect.")
+
+    # ── Weekly metrics ────────────────────────────────────────────────────────
+    def start_weekly_metrics(self):
+        """Keep the fund metrics fresh for as long as the window is open."""
+        self.lbl_metrics = QLabel()
+        self.statusBar().addPermanentWidget(self.lbl_metrics)
+        timer = QTimer(self)
+        timer.timeout.connect(self._look_after_metrics)
+        timer.start(60_000)
+        QTimer.singleShot(0, self._look_after_metrics)
+
+    def _look_after_metrics(self):
+        try:
+            if self._metrics_job is not None:
+                self._metrics_job.poll()                 # leaves no zombie
+            if weekly_metrics.should_start():
+                self._metrics_job = weekly_metrics.start()
+            # Not under an open window or menu, which may hold the old plan.
+            if not (QApplication.activeModalWidget()
+                    or QApplication.activePopupWidget()):
+                self._use_latest_metrics()
+            self._show_metrics_age()
+        except Exception as exc:
+            self.lbl_metrics.setText("Fund metrics: refresh problem")
+            self.lbl_metrics.setToolTip(str(exc))
+
+    def _show_metrics_age(self):
+        busy = (weekly_metrics.running()
+                or self._metrics_job is not None
+                and self._metrics_job.poll() is None)
+        mine = self.output_dir / weekly_metrics.METRICS
+        text = "Fund metrics: " + (
+            f"{dt.date.fromtimestamp(mine.stat().st_mtime):%d %b %Y}"
+            if mine.exists() else "none yet")
+        failure = weekly_metrics.last_failure()
+        tip = "Refreshed by itself every Monday, or at the next start."
+        if busy:
+            text += " (refreshing in the background)"
+        elif failure and weekly_metrics.due():
+            text += " (last refresh failed, will try again)"
+            tip = (f"{failure[0]:%d %b %Y %H:%M}: {failure[1]}\n"
+                   f"Log: {LOGS_DIR / 'weekly_metrics.log'}")
+        self.lbl_metrics.setText(text)
+        self.lbl_metrics.setToolTip(tip)
+
+    @staticmethod
+    def _stamp(path: Path):
+        return (path, path.stat().st_mtime) if path.exists() else None
+
+    def _use_latest_metrics(self):
+        """Take over the weekly file, and give the plan's funds its figures.
+        Funds, amounts and typed-in rates stay as they are."""
+        import copy as _copy
+        mine = self.output_dir / weekly_metrics.METRICS
+        newer = newer_metrics(mine)
+        if newer and weekly_metrics.has_weightages(newer):
+            use_metrics(newer, mine)
+        stamp = self._stamp(mine)
+        if (stamp is None or stamp == self._figures_from
+                or not weekly_metrics.has_weightages(mine)):
+            return
+        new = [_copy.deepcopy(s) for s in self.scenarios]
+        for s in new:
+            s.refresh_fund_figures(str(mine))
+        self._figures_from = stamp
+        if all(a.to_dict() == b.to_dict() for a, b in zip(self.scenarios, new)):
+            return
+        self.scenarios[:] = new
+        self.statusBar().showMessage(
+            f"Your funds now use the figures of "
+            f"{dt.date.fromtimestamp(stamp[1]):%d %b %Y}. Run Calculations to "
+            "see the effect, then File → Save to keep them.")
 
     def _offer_newer_metrics(self, metrics_path: Path) -> bool:
         """Offer the data/funds metrics when they are newer than this plan's.
@@ -2405,8 +2490,9 @@ class MainWindow(QMainWindow):
         if not metrics_path.exists():
             QMessageBox.warning(
                 self, "Fund Metrics Required",
-                f"Fund_Metrics_Output.csv not found in:\n{self.output_dir}\n\n"
-                "Please run Fund Data → Fetch Fund Metrics first."
+                "There are no fund metrics yet. They are being worked out in "
+                "the background; the bottom right of the window says when "
+                "they are ready."
             )
             return
         dlg = AllocateCapitalDialog(
@@ -2876,6 +2962,7 @@ class MainWindow(QMainWindow):
             self.scenarios[:] = [p or _copy.deepcopy(first) for p in plans]
             self.outer_tabs.setCurrentIndex(
                 data.get("active_scenario", 0) if many else 0)
+            self._figures_from = None
             # The app no longer offers the one-portfolio mode.
             for s in self.scenarios:
                 s.allocation_mode = "chunked_sticky"
