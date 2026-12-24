@@ -178,6 +178,35 @@ def test_engine_screen_and_rates_agree(plan):
     assert len({e._fund_annual_return(debt, y) for y in range(1, 11)}) >= 6
 
 
+def test_navs_follow_the_curve_month_by_month(plan, monkeypatch):
+    seen, real = [], Engine._fund_monthly_factor
+
+    def note(self, fund, fy, month=None):
+        factor = real(self, fund, fy, month)
+        if fund.name == "Debt":
+            seen.append((month, factor))
+        return factor
+    monkeypatch.setattr(Engine, "_fund_monthly_factor", note)
+    Engine(plan).run()
+    debt = plan.allocation_chunks[0].funds[0]
+    # From the first month of the plan, whatever month of the year that is
+    assert [m for m, _ in seen[:40]] == list(range(40))
+    for m, factor in seen[:360]:
+        curve = fr.cycle_ahead(debt.cycle_low, debt.cycle_high, debt.now_cagr_3,
+                               debt.half_cycle_months, m + .5)
+        assert factor ** 12 - 1 == pytest.approx(curve / 100)
+    # A year of months averages to the figure quoted for the year
+    for y in range(1, 31):
+        assert sum(debt.return_in_month(12 * y - 12 + m)
+                   for m in range(12)) / 12 == pytest.approx(debt.return_in_year(y))
+
+
+def test_equity_changes_by_year_of_the_plan(plan):
+    f = plan.allocation_chunks[0].funds[1]
+    assert f.return_in_month(59) == f.return_in_year(5)
+    assert f.return_in_month(60) == f.return_in_year(6)
+
+
 def test_a_saved_project_keeps_the_curves(plan):
     again = AppState.from_dict(plan.to_dict())
     for a, b in zip(again._every_fund(), plan._every_fund()):
@@ -208,12 +237,14 @@ def test_the_hover_chart_draws(qtbot, plan):
     for f in plan.allocation_chunks[0].funds:
         w.update_chart(f.name, past, f)
         assert w.height() == w.HEIGHT + w.AHEAD_H and not w.grab().isNull()
-        assert len(w._ahead()) == (4 if f.name == "Debt" else 1)
-        # Over the sine curve: the yearly returns the plan itself uses
+        assert len(w._ahead()) == (3 if f.name == "Debt" else 1)
+        # The line on show is the one the plan itself uses
         label, *_, used = w._ahead()[-1]
         assert label == w.USED
-        assert [v for _, v in used[::2]] == [
-            pytest.approx(f.return_in_year(y)) for y in range(1, 11)]
+        assert used[-1][1] == pytest.approx(f.return_in_month(119))
+        if f.name == "Debt":
+            assert [v for _, v in used] == [
+                f.return_in_month(m) for m in range(120)]
     w.update_chart("Old", past)
     assert w.height() == w.HEIGHT and not w.grab().isNull()
 

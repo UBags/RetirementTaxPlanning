@@ -308,8 +308,17 @@ class FundEntry:
             self.now_cagr_3, self.half_cycle_months, self.long_term_cagr,
             self.expected_return())
 
+    def return_in_month(self, month: int) -> Optional[float]:
+        """The yearly rate, in percent, at which the engine grows this fund in
+        month `month` of the plan, counted from 0."""
+        ahead = self.yearly_returns()
+        return (self.expected_return() if ahead is None
+                else forward_return.in_month(
+                    self.forward_model, self.cycle_low, self.cycle_high,
+                    self.now_cagr_3, self.half_cycle_months, ahead, month))
+
     def return_in_year(self, year: int) -> Optional[float]:
-        """What the engine grows this fund at in plan year `year`, percent."""
+        """The average of twelve such months, percent."""
         ahead = self.yearly_returns()
         return (self.expected_return() if ahead is None
                 else forward_return.in_year(ahead, year))

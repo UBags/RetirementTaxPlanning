@@ -1244,11 +1244,13 @@ class Engine:
         """Per-category monthly growth factor."""
         return (1 + self._category_annual_return(fy, fund_type)) ** (1 / 12)
 
-    def _fund_annual_return(self, fund: FundEntry, fy: int) -> float:
+    def _fund_annual_return(self, fund: FundEntry, fy: int,
+                            month: Optional[int] = None) -> float:
         """Per-fund annual return from its own CAGR data.
 
         A fund whose metrics hold a forward model (core/forward_return.py)
-        earns a different return each year; the text below is about the others,
+        earns a different return in each `month` of the plan (without one, the
+        average of year `fy` is given); the text below is about the others,
         and about the usual figure that model starts from for equity.
 
         Historical mode (default):
@@ -1292,7 +1294,8 @@ class Engine:
         # Historical mode — HANDOVER 2.1: standardise on min(Avg_CAGR_*).
         # Same metric as AllocationChunk.optimized_yield(), which feeds
         # return_chunks, the UI, and the Monte Carlo deterministic mean.
-        _pct = fund.return_in_year(fy)
+        _pct = (fund.return_in_year(fy) if month is None
+                else fund.return_in_month(month))
         if _pct is not None:
             return _pct / 100.0
         # Fallback: the pre-2.1 chain, kept verbatim so a FundEntry loaded
@@ -1303,9 +1306,10 @@ class Engine:
             return cagr / 100.0
         return self._category_annual_return(fy, fund.fund_type)
 
-    def _fund_monthly_factor(self, fund: FundEntry, fy: int) -> float:
+    def _fund_monthly_factor(self, fund: FundEntry, fy: int,
+                             month: Optional[int] = None) -> float:
         """Per-fund monthly growth factor."""
-        return (1 + self._fund_annual_return(fund, fy)) ** (1 / 12)
+        return (1 + self._fund_annual_return(fund, fy, month)) ** (1 / 12)
 
     # ── Bounded Smart Withdrawals ─────────────────────────────────────────
     # As funds compound at different CAGRs, the debt:equity:other mix drifts
@@ -2139,7 +2143,8 @@ class Engine:
 
             # Per-fund NAVs: each fund grows at its own CAGR (personal AND HUF share these)
             for fname, fentry in all_funds_map.items():
-                p_fund_navs[fname] *= self._fund_monthly_factor(fentry, safe_fy)
+                p_fund_navs[fname] *= self._fund_monthly_factor(
+                    fentry, safe_fy, m)
 
             # Aggregate NAVs: grow at category-weighted rates (for aggregate bucket display)
             mf_d = self._category_monthly_factor(safe_fy, "debt")
@@ -2301,7 +2306,7 @@ class Engine:
                     for f in _all_fy_funds:
                         nav_f = p_fund_navs.get(f.name, 1.0)
                         _fv[f.name] = p_fund_buckets[f.name].current_value(nav_f)
-                        _fr[f.name] = self._fund_annual_return(f, fy)
+                        _fr[f.name] = self._fund_annual_return(f, fy, m)
 
                     # Target weights: glide path if available, else allocation ratios
                     if gp is not None and not gp.is_flat():
@@ -2716,7 +2721,7 @@ class Engine:
                         _hfv = {f.name: h_fund_buckets[f.name].current_value(
                                     p_fund_navs.get(f.name, 1.0))
                                 for f in _h_all_funds}
-                        _hfr = {f.name: self._fund_annual_return(f, fy)
+                        _hfr = {f.name: self._fund_annual_return(f, fy, m)
                                 for f in _h_all_funds}
                         # Target weights: glide path or chunk allocations
                         if gp is not None and not gp.is_flat():

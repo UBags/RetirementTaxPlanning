@@ -490,8 +490,8 @@ class RollingChartPopup(QWidget):
       X-AXIS 2   : month numbers
       LEGEND BAR : coloured line + label per window
       CHART 3    : 36-month return since its latest low, the half sine wave
-                   to the high after it, the sine curve from there on, and
-                   over it the yearly returns that the plan grows the fund at
+                   to the high after it, and the returns that the plan grows
+                   the fund at: the sine curve from there on
     """
 
     WIDTH   = 780
@@ -506,7 +506,7 @@ class RollingChartPopup(QWidget):
         "10Y": QColor("#2980b9"),   # blue
     }
     WINDOWS = ["3Y", "5Y", "7Y", "10Y"]
-    USED = "used in the plan, by year"
+    USED = "used in the plan, month by month"
 
     # Layout constants (pixels)
     PAD_L   = 52   # left  (y-axis labels)
@@ -688,7 +688,7 @@ class RollingChartPopup(QWidget):
 
     def _ahead(self) -> list:
         """[(label, colour, dashed, [(month, %)])]; month 0 is today. The last
-        is what the plan uses: one return for each year."""
+        is what the plan uses."""
         f = self._fund
         yearly = f.yearly_returns() if f is not None else None
         if yearly is None:
@@ -704,11 +704,9 @@ class RollingChartPopup(QWidget):
                       [(low - end + i, v) for i, v in enumerate(
                           fr.half_wave(past[low], past[high], high - low))])]
         if f.forward_model == fr.CYCLE:
-            curve = [(m, fr.cycle_ahead(f.cycle_low, f.cycle_high, f.now_cagr_3,
-                                        f.half_cycle_months, m))
-                     for m in range(0, 121, 2)]
-            lines.append(("sine curve ahead", "#1abc9c", True, curve))
-        used = [(12 * y + m, yearly[y]) for y in range(10) for m in (0, 12)]
+            used = [(m + .5, f.return_in_month(m)) for m in range(120)]
+        else:
+            used = [(12 * y + m, yearly[y]) for y in range(10) for m in (0, 12)]
         return lines + [(self.USED, "#ffffff", False, used)]
 
     def _draw_ahead(self, p):
@@ -741,12 +739,20 @@ class RollingChartPopup(QWidget):
             p.drawText(x, top - 10, label)
             x += p.fontMetrics().horizontalAdvance(label) + 24
             if label == self.USED:
-                for (month, value), _ in zip(pts[::2], pts[1::2]):
-                    px, py = at(month + 6, value)
+                # Its start and turning points, and where it settles
+                marks = [pts[0], *(b for a, b, c in zip(pts, pts[1:], pts[2:])
+                                   if (b[1] - a[1]) * (c[1] - b[1]) < 0)]
+                if pts[-1][1] == pts[-2][1]:        # not on a slope
+                    marks.append(pts[-1])
+                for month, value in marks:
+                    px, py = at(month, value)
                     text = f"{value:.2f}"
-                    # Above the step, or below where that would leave the chart
-                    p.drawText(px - p.fontMetrics().horizontalAdvance(text) // 2,
-                               py - 5 if py - 14 > top else py + 13, text)
+                    wide = p.fontMetrics().horizontalAdvance(text)
+                    p.drawEllipse(px - 2, py - 2, 4, 4)
+                    # Above the line, or below where that would leave the chart
+                    p.drawText(min(max(px - wide // 2, self.PAD_L + 4),
+                                   self.WIDTH - self.PAD_R - wide),
+                               py - 6 if py - 16 > top else py + 14, text)
         p.drawText(x, top - 10, f"= {self._fund.return_over(1, self._years):.2f}% "
                                 f"a year over {self._years} years")
         p.setPen(QColor("#7f8c8d"))

@@ -5,8 +5,9 @@
 DEBT FUNDS ("cycle"). The 36-month rolling return follows interest rates. Its
 latest major low L and the high H after it are half a wave, T months long. From
 where the return stands today it goes on as a sine curve: down to L, up to
-L + 5/6 (H - L) in T months, down to L again, and so on. A year earns the
-average of the curve over its twelve months.
+L + 5/6 (H - L) in T months, down to L again, and so on. Each month of the
+plan grows the fund at the curve's value in that month. Where one figure for a
+year is wanted, it is the average over its twelve months.
 
 EQUITY AND HYBRID FUNDS. No cycle is assumed, only growth, and cautiously:
 
@@ -118,6 +119,16 @@ def yearly_returns(model: Optional[str], low: Optional[float],
         return r - (1 - HAIRCUT) * abs(r)
     return tuple(careful(soon if y < GIVE_BACK_YEARS else base)
                  for y in range(YEARS))
+
+
+def in_month(model: Optional[str], low: Optional[float], high: Optional[float],
+             now: Optional[float], half_cycle: Optional[float],
+             returns: Sequence[float], month: int) -> float:
+    """The yearly rate at which the fund grows in month 0, 1, ... from now.
+    `returns` is what yearly_returns() gives for the same fund."""
+    if model == CYCLE:
+        return cycle_ahead(low, high, now, half_cycle, month + .5)
+    return in_year(returns, month // 12 + 1)
 
 
 def in_year(returns: Sequence[float], year: int) -> float:
