@@ -461,7 +461,7 @@ class OptimizationReportDialog(QDialog):
         total_rebal    = sum(r.rebalance_tax_paid for r in self.yearly_rows)
         total_loads    = sum(getattr(r, "rebalance_exit_loads", 0.0)
                              for r in self.yearly_rows)
-        total_saved    = sum(r.tax_saved for r in self.yearly_rows)
+        total_saved    = sum(r.tax_saved + r.tax_saved_huf for r in self.yearly_rows)
 
         kpi = QHBoxLayout()
         kpi.addWidget(_kpi_box("SWP Tax (30yr)", f"₹{total_swp_tax:.1f}L",
@@ -490,7 +490,7 @@ class OptimizationReportDialog(QDialog):
             rebal_tax = r.rebalance_tax_paid
             loads     = getattr(r, "rebalance_exit_loads", 0.0)
             total_tax = r.tax_personal
-            saved     = r.tax_saved
+            saved     = r.tax_saved + r.tax_saved_huf
             rebal_pct = 100 * rebal_tax / max(total_tax, 1e-9) if total_tax > 0 else 0.0
             net_cash  = r.net_cash_personal
 

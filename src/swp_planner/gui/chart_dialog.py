@@ -339,6 +339,8 @@ class HUFAnnualChart(ChartWindow):
                   alpha=0.85, label="Net Cash")
         right.plot(yrs, [r.tax_huf for r in rows], color=COLOURS[2],
                    linewidth=2, marker="o", markersize=3, label="Tax")
+        right.plot(yrs, [r.fd_tax_huf for r in rows], color=COLOURS[0],
+                   linewidth=2, linestyle="--", label="Tax if in FDs")
         right.set_title("HUF Net Cash and Tax", fontweight="bold")
         for ax in (left, right):
             ax.legend(fontsize=8)
@@ -502,9 +504,10 @@ class AnnualSummaryChart(ChartWindow):
 
         elif v == 2:
             ax = self.fig.add_subplot(111)
-            ax.plot(yrs, [r.fd_tax_benchmark for r in rows],
+            fd = [r.fd_tax_benchmark + r.fd_tax_huf for r in rows]
+            ax.plot(yrs, fd,
                     color=COLOURS[2], linewidth=2, marker="s", markersize=4,
-                    label="FD Tax Benchmark")
+                    label="FD Tax Benchmark (Personal + HUF)")
             ax.plot(yrs, [r.tax_personal for r in rows],
                     color=COLOURS[0], linewidth=2, marker="o", markersize=4,
                     label="Personal Tax")
@@ -512,7 +515,7 @@ class AnnualSummaryChart(ChartWindow):
                     color=COLOURS[3], linewidth=2, marker="^", markersize=4,
                     label="HUF Tax")
             ax.fill_between(yrs,
-                            [r.fd_tax_benchmark for r in rows],
+                            fd,
                             [r.tax_personal + r.tax_huf for r in rows],
                             alpha=0.2, color=COLOURS[1], label="Net Tax Saving")
             ax.set_title("Tax Comparison: FD Benchmark vs SWP (Personal + HUF)", fontweight="bold")
@@ -568,21 +571,22 @@ class AnnualSummaryChart(ChartWindow):
 
             # Panel 4: Tax saved
             a = axes[1][0]
-            a.bar(yrs, [r.tax_saved for r in rows], color=COLOURS[1], alpha=0.85, label="Annual")
-            cum = [sum(r2.tax_saved for r2 in rows[:i+1]) for i, _ in enumerate(rows)]
+            both = [r.tax_saved + r.tax_saved_huf for r in rows]
+            a.bar(yrs, both, color=COLOURS[1], alpha=0.85, label="Annual")
+            cum = [sum(both[:i+1]) for i, _ in enumerate(rows)]
             a2 = a.twinx()
             a2.plot(yrs, cum, color=COLOURS[2], linewidth=1.8, label="Cumulative")
             a2.set_ylabel("Cumul.", fontsize=8)
-            a.set_title("Tax Saved -> HUF", fontsize=10)
+            a.set_title("Tax Saved vs FD (Personal + HUF)", fontsize=10)
             a.grid(axis="y", alpha=0.3)
 
             # Panel 5: Tax comparison
             a = axes[1][1]
-            a.plot(yrs, [r.fd_tax_benchmark for r in rows],
+            a.plot(yrs, [r.fd_tax_benchmark + r.fd_tax_huf for r in rows],
                    color=COLOURS[2], linewidth=1.8, label="FD Tax")
-            a.plot(yrs, [r.tax_personal for r in rows],
+            a.plot(yrs, [r.tax_personal + r.tax_huf for r in rows],
                    color=COLOURS[0], linewidth=1.8, label="SWP Tax")
-            a.set_title("Tax: FD vs SWP", fontsize=10)
+            a.set_title("Tax: FD vs SWP (Personal + HUF)", fontsize=10)
             a.legend(fontsize=7); a.grid(alpha=0.3)
             a.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:.1f}"))
 
@@ -1427,7 +1431,7 @@ class RebalancingCostChart(ChartWindow):
             for r in self.rows
         ])
         # Cumulative tax saved vs FD
-        cum_saved = np.cumsum([r.tax_saved for r in self.rows])
+        cum_saved = np.cumsum([r.tax_saved + r.tax_saved_huf for r in self.rows])
         # Net benefit = saved - rebal_cost
         cum_net   = cum_saved - cum_rebal
 

@@ -152,6 +152,14 @@ def test_everything_follows_from_the_trades(done):
                    * equity.tax_rate * CESS)
             assert getattr(y, f"tax_{purse}") == near(tax)
             net[purse] = paid[purse][year] - tax
+            # In deposits: what each purse was given, from the year it came
+            deposit = ((350.0 + 100.0 * (year >= 4)) if person
+                       else 120.0 * (year >= 6))
+            fd = slab_tax(base + deposit * s.get_fd_rate(year) * n / 12, slabs,
+                          person)
+            assert (y.fd_tax_benchmark if person else y.fd_tax_huf) == near(fd)
+            assert (y.tax_saved if person else y.tax_saved_huf) == near(
+                max(0.0, fd - tax))
         net["personal"] += rent + pension + interest + free
         assert y.net_cash_personal == near(net["personal"])
         assert y.net_cash_huf == near(net["huf"])
@@ -161,6 +169,7 @@ def test_everything_follows_from_the_trades(done):
         assert paid["huf"][year] == near((11.0 if year > 10 else 0.0) * n / 12)
         moved += y.topup_from_huf
     assert moved == 0.0
+    assert yearly[4].fd_tax_huf == 0.0 < yearly[5].fd_tax_huf
 
 
 def test_navs_in_the_trades_grow_along_the_curve(done):

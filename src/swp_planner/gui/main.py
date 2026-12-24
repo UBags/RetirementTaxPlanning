@@ -444,10 +444,20 @@ _NET_TIPS = {
     "huf": "HUF withdrawals + HUF other income - any top-up paid to you -\n"
            "the HUF's tax.",
     "total": "Personal + HUF: what the household can spend after tax."}
-_FD_TIP = ("Tax you would have paid on the same starting corpus in a fixed\n"
-           "deposit, at the FD rates you set, on top of your other income.")
-_SAVED_TIP = ("FD Tax Benchmark less your own tax for the year, if positive.\n"
-              "A comparison only: no money is moved because of it.")
+_FD_TIPS = {
+    "personal": "Tax you would have paid with your starting corpus, and your own\n"
+                "windfalls from the year they arrive, in fixed deposits at the FD\n"
+                "rates you set, on top of your other income.",
+    "huf": "Tax the HUF would have paid with its windfalls in fixed deposits,\n"
+           "from the year they arrive, at the FD rates you set and the HUF's\n"
+           "own slabs, on top of its other income.",
+    "total": "Personal + HUF."}
+_SAVED_TIPS = {
+    "personal": "Your FD tax benchmark less your own tax for the year, if\n"
+                "positive. A comparison only: no money is moved because of it.",
+    "huf": "The HUF's FD tax benchmark less its tax for the year, if positive.\n"
+           "A comparison only.",
+    "total": "Personal + HUF."}
 _FREE_TIP = "Tax-free interest and other income that is not taxed."
 _OTHER_TIP = ("Salary, pension, rent, interest and other taxable income, as\n"
               "received. Point at a figure for the amount that is taxed.")
@@ -561,9 +571,28 @@ def _purse_cols(purse: str, group: str = "") -> List[AnnualCol]:
 
 _YEAR_COL = AnnualCol("FY Year", lambda r: str(r.year),
                       "FY 1 is the April-March year your investment date is in.")
-_COMPARED = [
-    AnnualCol("FD Tax Benchmark", lambda r: r.fd_tax_benchmark, _FD_TIP, CLR_TAX),
-    AnnualCol("Tax Saved", lambda r: r.tax_saved, _SAVED_TIP)]
+
+
+def fd_tax(r, who: str = "total") -> float:
+    """The FD tax benchmark of "personal", "huf" or both."""
+    mine = dict(personal=r.fd_tax_benchmark, huf=r.fd_tax_huf)
+    return mine.get(who, sum(mine.values()))
+
+
+def saved(r, who: str = "total") -> float:
+    mine = dict(personal=r.tax_saved, huf=r.tax_saved_huf)
+    return mine.get(who, sum(mine.values()))
+
+
+def _fd_col(who: str, name: str = "FD Tax Benchmark", group: str = "") -> AnnualCol:
+    return AnnualCol(name, lambda r: fd_tax(r, who), _FD_TIPS[who], CLR_TAX, group)
+
+
+def _saved_col(who: str, name: str = "Tax Saved", group: str = "") -> AnnualCol:
+    return AnnualCol(name, lambda r: saved(r, who), _SAVED_TIPS[who], None, group)
+
+
+_WHO = (("personal", "Personal"), ("huf", "HUF"), ("total", "Total"))
 
 
 def _net_col(who: str, name: str, group: str = "") -> AnnualCol:
@@ -574,8 +603,10 @@ def _net_col(who: str, name: str, group: str = "") -> AnnualCol:
 _GAINS = "Total Personal Taxable Income"
 ANNUAL_COLS = {
     "personal": [_YEAR_COL, *_purse_cols("personal"),
-                 _net_col("personal", "Net Cash"), *_COMPARED],
-    "huf": [_YEAR_COL, *_purse_cols("huf"), _net_col("huf", "Net Cash")],
+                 _net_col("personal", "Net Cash"), _fd_col("personal"),
+                 _saved_col("personal")],
+    "huf": [_YEAR_COL, *_purse_cols("huf"), _net_col("huf", "Net Cash"),
+            _fd_col("huf"), _saved_col("huf")],
     "combined": [
         _YEAR_COL, *_purse_cols("personal", "Personal"),
         *_purse_cols("huf", "HUF"),
@@ -609,9 +640,9 @@ ANNUAL_COLS = {
                   "Other income received, taxable or not, Personal + HUF.\n"
                   "Fund Withdrawals + Other Income - Total Tax Paid = Total.",
                   CLR_CASH, "Net Cash"),
-        *(_net_col(who, name, "Net Cash") for who, name in
-          (("personal", "Personal"), ("huf", "HUF"), ("total", "Total"))),
-        *_COMPARED],
+        *(_net_col(who, name, "Net Cash") for who, name in _WHO),
+        *(_fd_col(who, name, "FD Tax Benchmark") for who, name in _WHO),
+        *(_saved_col(who, name, "Tax Saved") for who, name in _WHO)],
 }
 
 
@@ -1098,7 +1129,8 @@ class GroupedHeader(QHeaderView):
 
 
 GROUP_COLOURS = {"Personal": "#bcd9f5", "HUF": "#d6c1ec",
-                 "Net Cash": "#f7e3a1"}
+                 "Net Cash": "#f7e3a1", "FD Tax Benchmark": "#f5c6c2",
+                 "Tax Saved": "#bfe6cc"}
 
 
 def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
@@ -1127,7 +1159,7 @@ def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
             v = c.value(row)
             item = _ro_item(c.text(row) if c.text else
                             v if isinstance(v, str) else _fmt(v), c.colour)
-            if c.name == "Tax Saved" and v > 0:
+            if "Tax Saved" in (c.name, c.group) and v > 0:
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
@@ -1975,7 +2007,7 @@ class MainWindow(QMainWindow):
             total_exit_loads  = sum(getattr(r, 'rebalance_exit_loads', 0.0) for r in p_yearly)
             total_rebal       = total_rebal_tax + total_exit_loads
             total_tax         = sum(r.tax_personal for r in p_yearly)
-            total_saved       = sum(r.tax_saved for r in p_yearly)
+            total_saved       = sum(saved(r) for r in p_yearly)
             hdr_rb = QHBoxLayout()
             hdr_rb.addWidget(QLabel(
                 f"30-yr rebalancing cost: ₹{total_rebal:.2f}L  "
@@ -2030,7 +2062,7 @@ class MainWindow(QMainWindow):
         total_tax        = sum(y.tax_personal         for y in yearly)
         total_rebal_tax  = sum(y.rebalance_tax_paid   for y in yearly)
         total_rebal_loads = sum(y.rebalance_exit_loads for y in yearly)
-        total_saved      = sum(y.tax_saved            for y in yearly)
+        total_saved      = sum(saved(y) for y in yearly)
         total_net_cash   = sum(y.net_cash_total       for y in yearly)
 
         sl.addWidget(kpi("Personal Corpus (Yr 30)", p_corpus,  "#2980b9"))

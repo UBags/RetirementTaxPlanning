@@ -275,8 +275,8 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
 | `Total Personal Taxable Income: …` | Gains by category, and their total with other taxable income after standard deductions |
 | `Total Tax Paid` | Personal + HUF tax |
-| `FD Tax Benchmark` | Personal tax if the starting corpus were in an FD |
-| `Tax Saved` | Benchmark less personal tax, if positive |
+| `FD Tax Benchmark` | Tax if the purse had kept its money in FDs: Personal, the starting corpus and its own windfalls; HUF, its windfalls. Each at its own slabs, on top of its other income. The combined file also has the total |
+| `Tax Saved` | Benchmark less the tax paid, if positive, for the same purse |
 
 ### `*_Actions.csv`
 One row for each thing to do, both purses, in order of time: month, purse, action (`Open account`, `Buy`, `Sell`, `Reinvest`), fund, account, units and amount in ₹ lakhs. `Buy` is new money; `Reinvest` is paid for by sales. The `Actions` column of the monthly and annual tables shows the same.

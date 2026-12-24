@@ -1151,6 +1151,9 @@ class YearSummary:
     # net_cash_personal, but not separable from either — which is what stopped
     # the cash-conservation identity being written. See §7.3 of the revision.
     topup_from_huf: float = 0.0
+    # The same two for the HUF; fd_tax_benchmark and tax_saved are personal.
+    fd_tax_huf: float = 0.0
+    tax_saved_huf: float = 0.0
     # Pension, rent and interest for the year, taxable and non-taxable summed.
     # Inside net_cash_personal but it never entered the corpus, so it has to
     # come off before corpus outflow and cash delivered can be compared.
@@ -1915,7 +1918,6 @@ class Engine:
 
         # FD benchmark: corpus stays constant at the initial value.
         # Not a realistic assumption, but used as a simple benchmark.
-        fd_corpus_fixed = state.total_allocation()
 
         # Chunk-boundary rebalancing years
         rebalance_years = set(state.chunk_boundary_years())
@@ -1971,15 +1973,7 @@ class Engine:
                 ind_other_tax = compute_ltcg_other_individual(a["gain_o"], oc)
                 ind_total = ind_debt_tax + ind_eq_tax + ind_other_tax
 
-                # FD benchmark: static corpus × per-year FD rate, pro-rated
-                # to the months the FY actually spans. A one-month FY1 earns
-                # one month of interest, not twelve.
-                fd_rate_fy = state.get_fd_rate(prev_fy)
-                fd_interest = prorate_annual(
-                    fd_corpus_fixed * fd_rate_fy,
-                    state.investment_date, prev_fy)
-                fd_total_income = fd_interest + assessable_other
-                fd_tax = compute_slab_tax(fd_total_income, dc, "individual") if dc else 0.0
+                fd_tax = self._fd_tax("personal", prev_fy)
 
                 tax_saved = max(0.0, fd_tax - ind_total)
                 # Tax there would be without any sale is not tax on the sales
@@ -3156,6 +3150,30 @@ class Engine:
 
     # ── Extracted from run(): yearly summary computation ──────────────────
 
+    def _fd_tax(self, purse: str, fy: int) -> float:
+        """Tax in `fy` had this purse kept its money in fixed deposits.
+
+        The deposit is what the purse was given: the starting corpus, which is
+        personal, and its own windfalls, each from the April it arrives. It
+        neither grows nor shrinks, because the interest is taken to be spent.
+        The interest comes on top of the purse's other taxable income, at its
+        own slabs, for the months the year actually spans.
+        """
+        state, huf = self.state, purse == "huf"
+        entity = "huf" if huf else "individual"
+        dc = state.get_debt_tax_chunk(fy, entity)
+        if dc is None:
+            return 0.0
+        held = (0.0 if huf else state.total_allocation()) + fsum(
+            w.amount for w in state.windfalls
+            if w.year <= fy and (w.target != "personal") == huf)
+        interest = prorate_annual(held * state.get_fd_rate(fy),
+                                  state.investment_date, fy)
+        income = state.huf_income if huf else state.personal_income
+        return compute_slab_tax(
+            interest + income.assessable(fy, self.months_in_fy(fy), entity),
+            dc, entity)
+
     def _build_yearly_summaries(
         self,
         p_acc: Dict,
@@ -3259,6 +3277,8 @@ class Engine:
                 net_cash_total=net_p + net_h,
                 fd_tax_benchmark=this_fy_pend.get("fd_tax", 0.0),
                 tax_saved=this_fy_saved,
+                fd_tax_huf=(fd_huf := self._fd_tax("huf", fy)),
+                tax_saved_huf=max(0.0, fd_huf - huf_total_tax),
                 rebalance_tax_paid=rebal_tax_fy,
                 rebalance_exit_loads=glide_exit_loads,
                 swp_cash_personal=ann_wd_p + ann_topup_p,

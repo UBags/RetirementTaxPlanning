@@ -188,20 +188,21 @@ def test_each_purse_has_its_own_annual_table(qtbot):
     mine, huf = (headings(gui.build_annual_table(yearly, w))
                  for w in ("personal", "huf"))
     assert not any("HUF" in h for h in mine + huf)
-    assert "Tax Saved" in mine and "Tax Saved" not in huf
+    assert {"FD Tax Benchmark", "Tax Saved"} <= set(mine) & set(huf)
     assert gui._annual_csv("personal", yearly) != gui._annual_csv("huf", yearly)
     both = combined.horizontalHeader().groups
     order = [g for i, g in enumerate(both) if g and g != both[i - 1]]
     assert order == ["Personal", "HUF", "Total Personal Taxable Income",
-                     "Net Cash"]
-    assert headings(combined)[-13:] == [
+                     "Net Cash", "FD Tax Benchmark", "Tax Saved"]
+    assert headings(combined)[-17:] == [
         "Other Non-taxable Income", "Other Taxable Income",
         "Total Personal Taxable Income: Equity Income",
         "Total Personal Taxable Income: Debt Income",
         "Total Personal Taxable Income: Total", "Total Tax Paid",
         "Net Cash: Fund Withdrawals", "Net Cash: Other Income",
         "Net Cash: Personal", "Net Cash: HUF", "Net Cash: Total",
-        "FD Tax Benchmark", "Tax Saved"]
+        *(f"{group}: {who}" for group in ("FD Tax Benchmark", "Tax Saved")
+          for who in ("Personal", "HUF", "Total"))]
 
 
 def test_income_columns_match_the_sales_and_the_tax(qtbot):
