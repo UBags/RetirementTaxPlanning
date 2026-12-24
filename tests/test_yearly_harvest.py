@@ -134,8 +134,8 @@ def test_equity_is_gone_when_its_period_ends_even_if_taxed(switch):
     yearly, _ = run(plan(2, equity=(0, 1)))
     held = [y.corpus_equity_personal for y in yearly]
     assert held[0] > 100
-    assert all(b < a for a, b in zip(held[1:16], held[2:17]))
-    assert max(held[16:]) < .01
+    assert all(b < a for a, b in zip(held[:15], held[1:16]))
+    assert max(held[15:]) < .01
 
 
 def fund(*lots):
@@ -185,8 +185,22 @@ def test_withdrawals_take_the_least_gain_first():
         12.0, {"dear": fund((10, 1.0, 1)), "cheap": fund((5, 1.9, 1)),
                "eq": fund((10, 1.95, 1))},
         dict(dear=2.0, cheap=2.0, eq=2.0),
-        dict(dear="debt", cheap="debt", eq="equity"), equity_room=0.0)
+        dict(dear="debt", cheap="debt", eq="equity"), equity_room=0.0, month=25)
     assert got == dict(cheap=pytest.approx(10.0), dear=pytest.approx(2.0))
+
+
+def test_equity_under_a_year_old_is_the_last_to_go():
+    """Its gain is taxed at the short-term rate, with no exemption."""
+    e, navs = Engine(plan()), dict(debt=2.0, eq=2.0)
+    kinds = dict(debt="debt", eq="equity")
+
+    def take(amount, month):
+        return e._least_gain_withdrawal(
+            amount, {"debt": fund((10, 1.0, 1)), "eq": fund((10, 1.99, 20))},
+            navs, kinds, equity_room=1.0, month=month)
+    assert take(5.0, 31) == dict(debt=pytest.approx(5.0))
+    assert take(5.0, 32) == dict(eq=pytest.approx(5.0))
+    assert take(25.0, 31) == dict(debt=pytest.approx(20.0), eq=pytest.approx(5.0))
 
 
 @pytest.mark.parametrize("on", [False, True])

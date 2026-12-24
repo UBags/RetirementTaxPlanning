@@ -187,6 +187,21 @@ class Lot:
     purchase_month: int
 
 
+#: Rs lakh. Less than a paisa: a leftover of rounding. Anything more is money
+#: that somebody is waiting for. The cut-off used to be a thousand rupees, and
+#: what the personal funds then left unpaid was taken from the HUF.
+DUST = 1e-8
+
+
+def _by_type(buckets, navs, types: Dict[str, str]) -> Tuple[float, float, float]:
+    """(debt, equity, other) value held."""
+    out = dict(debt=0.0, equity=0.0, other=0.0)
+    for n, b in buckets.items():
+        if n in navs:
+            out[types.get(n, "debt")] += b.current_value(navs[n])
+    return out["debt"], out["equity"], out["other"]
+
+
 class FIFOBucket:
     def __init__(self):
         self.lots: List[Lot] = []
@@ -2285,7 +2300,7 @@ class Engine:
                 _all_fy_funds = [
                     f for f in all_active
                     if p_fund_buckets.get(f.name) is not None
-                    and p_fund_buckets[f.name].current_value(p_fund_navs.get(f.name, 1.0)) > 0.01
+                    and p_fund_buckets[f.name].current_value(p_fund_navs.get(f.name, 1.0)) > DUST
                 ]
 
                 net_monthly_req = req_monthly
@@ -2327,7 +2342,7 @@ class Engine:
                         _wd_map = self._least_gain_withdrawal(
                             net_monthly_req, p_fund_buckets, p_fund_navs,
                             fund_types_map, self._equity_room(
-                                "individual", fy, acc_get(p_acc, fy)))
+                                "individual", fy, acc_get(p_acc, fy)), m)
                     else:
                         _wd_map = self._compute_smart_withdrawal(
                             fund_values=_fv,
@@ -2340,7 +2355,7 @@ class Engine:
                     # Execute redemptions per fund
                     for f in _all_fy_funds:
                         amt_f = _wd_map.get(f.name, 0.0)
-                        if amt_f < 0.01:
+                        if amt_f < DUST:
                             continue
                         nav_f  = p_fund_navs[f.name]
                         bk     = p_fund_buckets[f.name]
@@ -2360,11 +2375,11 @@ class Engine:
                             principal=pr_f, gain=gn_f, corpus_end=corp_e_f))
 
                     # Keep aggregate buckets in sync
-                    if wd_d > 0.01:
+                    if wd_d > DUST:
                         p_debt_agg.redeem(wd_d, p_nav_d)
-                    if wd_e > 0.01:
+                    if wd_e > DUST:
                         p_equity_agg.redeem(wd_e, p_nav_e)
-                    if wd_o > 0.01:
+                    if wd_o > DUST:
                         p_other_agg.redeem(wd_o, p_nav_o)
 
                 else:
@@ -2478,6 +2493,10 @@ class Engine:
             if cm == 3 and 1 <= fy <= horizon and yearly_harvest():
                 self._harvest_purse("personal", fy, m, a, fund_types_map,
                                     p_fund_buckets, p_fund_navs)
+                # The trades moved money between types
+                p_cd_e, p_ce_e, p_co_e = _by_type(p_fund_buckets, p_fund_navs,
+                                                  fund_types_map)
+                a["corp_d"], a["corp_e"], a["corp_o"] = p_cd_e, p_ce_e, p_co_e
             elif cm == 3 and 1 <= fy <= horizon:
                 harvest_total = self._execute_ltcg_harvest(
                     state, fy, m, a, fund_types_map, p_fund_buckets, p_fund_navs, _log)
@@ -2708,7 +2727,7 @@ class Engine:
                 # _topup_needed is zero unless the personal SWP block raised less
                 # than req_monthly this month.
                 huf_total_req = huf_req + _topup_needed
-                if huf_total_req > 0.001:
+                if huf_total_req > DUST:
                     h_total = h_cd_s + h_ce_s + h_co_s
                     if h_total > 0.01:
                         # Build per-fund value / target-weight maps for HUF
@@ -2716,7 +2735,7 @@ class Engine:
                             f for f in all_active
                             if h_fund_buckets.get(f.name) is not None
                             and h_fund_buckets[f.name].current_value(
-                                p_fund_navs.get(f.name, 1.0)) > 0.01
+                                p_fund_navs.get(f.name, 1.0)) > DUST
                         ]
                         _hfv = {f.name: h_fund_buckets[f.name].current_value(
                                     p_fund_navs.get(f.name, 1.0))
@@ -2740,7 +2759,7 @@ class Engine:
                                 min(huf_total_req, h_total), h_fund_buckets,
                                 p_fund_navs, fund_types_map,
                                 self._equity_room("huf", fy,
-                                                  acc_get(h_acc, fy)))
+                                                  acc_get(h_acc, fy)), m)
                         else:
                             _hwd_map = self._compute_smart_withdrawal(
                                 fund_values=_hfv, fund_returns=_hfr,
@@ -2749,7 +2768,7 @@ class Engine:
 
                         for f in _h_all_funds:
                             amt_hf = _hwd_map.get(f.name, 0.0)
-                            if amt_hf < 0.001:
+                            if amt_hf < DUST:
                                 continue
                             nav_hf = p_fund_navs.get(f.name, 1.0)
                             corp_s_hf = h_fund_buckets[f.name].current_value(nav_hf)
@@ -2773,9 +2792,9 @@ class Engine:
                         # Actual topup delivered (capped by what HUF could raise)
                         h_topup_this = min(_topup_needed,
                                            max(0.0, total_h_wd - huf_req))
-                        if h_wd_d > 0.001: h_debt.redeem(h_wd_d,   h_nav_d)
-                        if h_wd_e > 0.001: h_equity.redeem(h_wd_e, h_nav_e)
-                        if h_wd_o > 0.001: h_other.redeem(h_wd_o,  h_nav_o)
+                        if h_wd_d > DUST: h_debt.redeem(h_wd_d,   h_nav_d)
+                        if h_wd_e > DUST: h_equity.redeem(h_wd_e, h_nav_e)
+                        if h_wd_o > DUST: h_other.redeem(h_wd_o,  h_nav_o)
 
             h_cd_e = h_debt.current_value(h_nav_d)
             h_ce_e = h_equity.current_value(h_nav_e)
@@ -2793,7 +2812,7 @@ class Engine:
             # gains can be excluded from HUF's own SWP tax. Phase 3 deducts the
             # full HUF tax, so that exclusion has gone; the topup gain split is
             # kept because it is still reported.
-            if h_topup_this > 0.001:
+            if h_topup_this > DUST:
                 a_p = acc_get(p_acc, fy)
                 a_p["topup_from_huf"] = a_p.get("topup_from_huf", 0.0) + h_topup_this
                 # Attribute topup's share of gains to a separate bucket for exclusion
@@ -2808,6 +2827,9 @@ class Engine:
             if cm == 3 and 1 <= fy <= horizon and yearly_harvest():
                 self._harvest_purse("huf", fy, m, ha, fund_types_map,
                                     h_fund_buckets, p_fund_navs)
+                h_cd_e, h_ce_e, h_co_e = _by_type(h_fund_buckets, p_fund_navs,
+                                                  fund_types_map)
+                ha["corp_d"], ha["corp_e"], ha["corp_o"] = h_cd_e, h_ce_e, h_co_e
 
             h_rows.append(MonthlyRow(
                 month_idx=m, calendar_month=cm, calendar_year=cy, fy_year=fy,
@@ -2991,7 +3013,7 @@ class Engine:
 
     def _least_gain_withdrawal(self, amount: float, buckets, navs,
                                fund_types: Dict[str, str],
-                               equity_room: float) -> Dict[str, float]:
+                               equity_room: float, month: int) -> Dict[str, float]:
         """Cash from the units with the least gain in them, whichever fund.
 
         Used instead of the drift waterfall when yearly_harvest is on. That
@@ -3000,13 +3022,23 @@ class Engine:
         each March instead.
 
         Equity gains past `equity_room`, the exemption left this year, are
-        taxed at once, so equity then comes last.
+        taxed at once, so equity then comes last. So does equity held for
+        under `stcg_holding_months`: its gains have no exemption and a higher
+        rate, however small they are. Units leave a fund in a fixed order, so
+        that goes for all units behind the first such one.
         """
         out: Dict[str, float] = {}
         queue = []
+        too_young = set()               # positions in `queue`
         for n in sorted(buckets):
+            blocked = False
             for lot in _cash_consumption_order(buckets[n], navs.get(n, 1.0)):
                 nav = navs.get(n, 1.0)
+                blocked = blocked or (
+                    fund_types.get(n) in ("equity", "other")
+                    and month - lot.purchase_month < config.stcg_holding_months)
+                if blocked:
+                    too_young.add(len(queue))
                 queue.append((max(0.0, 1.0 - lot.purchase_nav / nav), n,
                               lot.units * nav))
         # Lots come out of a fund in queue order, so a cheap lot behind a dear
@@ -3018,10 +3050,10 @@ class Engine:
             ranked.append((worst[n], i, frac, n, value))
         ranked.sort()
         for last_resort in (False, True):
-            for k, (_, _, frac, n, value) in enumerate(ranked):
+            for k, (cost, i, frac, n, value) in enumerate(ranked):
                 if amount <= 1e-9:
                     return out
-                if value <= 0.0:
+                if value <= 0.0 or (i in too_young and not last_resort):
                     continue
                 take = min(value, amount)
                 if fund_types.get(n) == "equity" and not last_resort:
@@ -3032,7 +3064,7 @@ class Engine:
                     continue
                 out[n] = out.get(n, 0.0) + take
                 amount -= take
-                ranked[k] = (_, _, frac, n, value - take)
+                ranked[k] = (cost, i, frac, n, value - take)
         return out
 
     @staticmethod
