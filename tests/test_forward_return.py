@@ -208,6 +208,37 @@ def test_the_hover_chart_draws(qtbot, plan):
     for f in plan.allocation_chunks[0].funds:
         w.update_chart(f.name, past, f)
         assert w.height() == w.HEIGHT + w.AHEAD_H and not w.grab().isNull()
-        assert len(w._ahead()) == (3 if f.name == "Debt" else 1)
+        assert len(w._ahead()) == (4 if f.name == "Debt" else 1)
+        # Over the sine curve: the yearly returns the plan itself uses
+        label, *_, used = w._ahead()[-1]
+        assert label == w.USED
+        assert [v for _, v in used[::2]] == [
+            pytest.approx(f.return_in_year(y)) for y in range(1, 11)]
     w.update_chart("Old", past)
     assert w.height() == w.HEIGHT and not w.grab().isNull()
+
+
+def test_the_hover_chart_is_in_the_middle_of_the_screen(qtbot, plan):
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtWidgets import QApplication
+
+    from swp_planner.gui.fund_dialog import FundAllocationDialog
+    d = FundAllocationDialog(plan)
+    qtbot.addWidget(d)
+    d._rolling_data = {f.name: {"3Y": {"cagrs": [8, 5, 4, 7], "stds": [1] * 4}}
+                       for f in plan.allocation_chunks[0].funds}
+    d.show()
+    middle = d.screen().availableGeometry().center()
+    for row in (0, len(d._row_fund_map) - 1):
+        d._on_cell_entered(row, 0)
+        popup = d._chart_popup
+        off = popup.frameGeometry().center() - middle
+        assert popup.isVisible() and max(abs(off.x()), abs(off.y())) <= 3
+    # It lies over the table: the mouse goes through, and leaving hides it
+    assert popup.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    d._on_cell_entered(row, 1)
+    assert not popup.isVisible()
+    d._on_cell_entered(row, 0)
+    QApplication.sendEvent(d.table.viewport(), QEvent(QEvent.Type.Leave))
+    assert not popup.isVisible()

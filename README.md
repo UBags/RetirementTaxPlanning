@@ -170,7 +170,7 @@ At each SWP month, the engine withdraws from funds in this priority order:
 
 Used for funds whose metrics hold a `Forward_Model` (any fetch since December 2026); see `core/forward_return.py`. Hover over a fund's name in the fund list to see its curve.
 
-- **Debt funds**: the 36-month rolling return goes on as a sine curve. The latest major low and the high after it are half a wave. From today's value it falls to that low, rises to low + 5/6 × (high − low), and repeats. Each plan year earns the curve's average over that year.
+- **Debt funds**: the 36-month rolling return goes on as a sine curve. The latest major low and the high after it are half a wave. From today's value it falls to that low, rises to low + 5/6 × (high − low), and repeats. Each plan year earns the curve's average over that year. Point at a fund in the allocation window to see the curve, with the yearly returns used drawn over it.
 - **Equity and hybrid funds**: the lowest of the return since inception and the average 5, 7 and 10-year rolling returns, at most 12% (equity) or 10% (hybrid, gold, silver); the excess of the last three years over that is given back over the next five; then 90% of that or of the fund's usual figure, whichever is lower.
 
 ### Weekly Fund Metrics

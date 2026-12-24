@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import List
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -155,6 +155,7 @@ class FundAllocationDialog(QDialog):
         self.table.cellEntered.connect(self._on_cell_entered)
         self._chart_popup = None   # holds the active RollingChartPopup
         self._last_hovered_row = -1
+        self.table.viewport().installEventFilter(self)
         main.addWidget(self.table)
 
         # Note
@@ -410,6 +411,7 @@ class FundAllocationDialog(QDialog):
     def _on_cell_entered(self, row: int, col: int):
         """Show rolling CAGR/std chart popup when hovering over col 0 (Name)."""
         if col != 0:
+            self._hide_chart()
             return
         if row == self._last_hovered_row:
             return
@@ -423,23 +425,28 @@ class FundAllocationDialog(QDialog):
             if self._chart_popup:
                 self._chart_popup.hide()
             return
-        # Position popup to the right of the table
-        item = self.table.item(row, 0)
-        if item is None:
-            return
-        rect   = self.table.visualItemRect(item)
-        gpos   = self.table.viewport().mapToGlobal(rect.topRight())
         if self._chart_popup is None:
             self._chart_popup = RollingChartPopup(self)
-        self._chart_popup.update_chart(fund.name, rolling, fund)
-        self._chart_popup.move(gpos.x() + 8, gpos.y())
+        self._chart_popup.update_chart(fund.name, rolling, fund,
+                                       self.state.horizon)
+        # The middle of the screen, so that no row pushes it off the edge
+        area = self._chart_popup.frameGeometry()
+        area.moveCenter(self.screen().availableGeometry().center())
+        self._chart_popup.move(area.topLeft())
         self._chart_popup.show()
         self._chart_popup.raise_()
 
-    def leaveEvent(self, event):  # noqa: N802
+    def _hide_chart(self):
         if self._chart_popup:
             self._chart_popup.hide()
         self._last_hovered_row = -1
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Leave:
+            self._hide_chart()
+        return super().eventFilter(obj, event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hide_chart()
         super().leaveEvent(event)
 
     def _save_and_accept(self):
@@ -483,7 +490,8 @@ class RollingChartPopup(QWidget):
       X-AXIS 2   : month numbers
       LEGEND BAR : coloured line + label per window
       CHART 3    : 36-month return since its latest low, the half sine wave
-                   to the high after it, and the return assumed ahead
+                   to the high after it, the sine curve from there on, and
+                   over it the yearly returns that the plan grows the fund at
     """
 
     WIDTH   = 780
@@ -498,6 +506,7 @@ class RollingChartPopup(QWidget):
         "10Y": QColor("#2980b9"),   # blue
     }
     WINDOWS = ["3Y", "5Y", "7Y", "10Y"]
+    USED = "used in the plan, by year"
 
     # Layout constants (pixels)
     PAD_L   = 52   # left  (y-axis labels)
@@ -509,7 +518,9 @@ class RollingChartPopup(QWidget):
     CTITLE  = 14   # height reserved for chart title inside each sub-chart
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.WindowType.ToolTip)
+        # It can lie over the table, so the mouse has to go through it
+        super().__init__(parent, Qt.WindowType.ToolTip
+                         | Qt.WindowType.WindowTransparentForInput)
         self.setFixedSize(self.WIDTH, self.HEIGHT)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         self.setStyleSheet(
@@ -518,9 +529,12 @@ class RollingChartPopup(QWidget):
         self._fund_name = ""
         self._series: dict = {}
         self._fund = None
+        self._years = 30
 
-    def update_chart(self, fund_name: str, rolling: dict, fund=None):
+    def update_chart(self, fund_name: str, rolling: dict, fund=None,
+                     years: int = 30):
         self._fund_name = fund_name
+        self._years = years             # length of the plan
         self._fund = fund
         ahead = fund is not None and fund.yearly_returns() is not None
         self.setFixedSize(self.WIDTH, self.HEIGHT + self.AHEAD_H * ahead)
@@ -673,7 +687,8 @@ class RollingChartPopup(QWidget):
         p.end()
 
     def _ahead(self) -> list:
-        """[(label, colour, dashed, [(month, %)])]; month 0 is today."""
+        """[(label, colour, dashed, [(month, %)])]; month 0 is today. The last
+        is what the plan uses: one return for each year."""
         f = self._fund
         yearly = f.yearly_returns() if f is not None else None
         if yearly is None:
@@ -689,12 +704,12 @@ class RollingChartPopup(QWidget):
                       [(low - end + i, v) for i, v in enumerate(
                           fr.half_wave(past[low], past[high], high - low))])]
         if f.forward_model == fr.CYCLE:
-            ahead = [(m, fr.cycle_ahead(f.cycle_low, f.cycle_high, f.now_cagr_3,
+            curve = [(m, fr.cycle_ahead(f.cycle_low, f.cycle_high, f.now_cagr_3,
                                         f.half_cycle_months, m))
                      for m in range(0, 121, 2)]
-        else:
-            ahead = [(12 * y + m, yearly[y]) for y in range(10) for m in (0, 12)]
-        return lines + [("assumed ahead", "#1abc9c", False, ahead)]
+            lines.append(("sine curve ahead", "#1abc9c", True, curve))
+        used = [(12 * y + m, yearly[y]) for y in range(10) for m in (0, 12)]
+        return lines + [(self.USED, "#ffffff", False, used)]
 
     def _draw_ahead(self, p):
         from PySide6.QtGui import QPen
@@ -716,7 +731,7 @@ class RollingChartPopup(QWidget):
         p.setFont(font)
         x = self.PAD_L
         for label, colour, dashed, pts in lines:
-            pen = QPen(QColor(colour), 2)
+            pen = QPen(QColor(colour), 3 if label == self.USED else 2)
             if dashed:
                 pen.setStyle(Qt.PenStyle.DashLine)
             p.setPen(pen)
@@ -724,7 +739,16 @@ class RollingChartPopup(QWidget):
             for a, b in zip(xy, xy[1:]):
                 p.drawLine(*a, *b)
             p.drawText(x, top - 10, label)
-            x += 130
+            x += p.fontMetrics().horizontalAdvance(label) + 24
+            if label == self.USED:
+                for (month, value), _ in zip(pts[::2], pts[1::2]):
+                    px, py = at(month + 6, value)
+                    text = f"{value:.2f}"
+                    # Above the step, or below where that would leave the chart
+                    p.drawText(px - p.fontMetrics().horizontalAdvance(text) // 2,
+                               py - 5 if py - 14 > top else py + 13, text)
+        p.drawText(x, top - 10, f"= {self._fund.return_over(1, self._years):.2f}% "
+                                f"a year over {self._years} years")
         p.setPen(QColor("#7f8c8d"))
         for value in (lo + .2, hi - .2):
             p.drawText(2, at(x0, value)[1] + 3, f"{value:.2f}")
