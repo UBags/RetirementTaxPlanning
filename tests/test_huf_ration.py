@@ -253,3 +253,52 @@ def test_huf_ration_is_the_minimum_of_all_three_constraints(monkeypatch):
     # demand binds
     eng2 = _engine_with_demand(req=12.0, oi=9.0)
     assert eng2._huf_ration(1, b, n, 30) == pytest.approx(3.0)
+
+
+# ── the gain an HUF draw would realise, for Minimise taxes ───────────────
+@pytest.fixture
+def late_windfall(monkeypatch):
+    """An HUF with nothing until FY 12, and no HUF withdrawals."""
+    from swp_planner.core.models import HUFWithdrawalChunk, WindfallEntry, default_state
+    configuration.config.get("cess_rate")
+    monkeypatch.setitem(configuration.config._data, "yearly_harvest", False)
+    s = default_state()
+    fund = next(f for f in s.funds if f.allocation > 0)
+    for f in s.funds:
+        f.allocation = 300.0 if f is fund else 0.0
+    fund.fund_type = "debt"
+    s.allocation_chunks = []
+    s.annual_requirements = {1: 12.0}
+    s.windfalls = [WindfallEntry(12, 100.0, "huf")]
+    s.huf_withdrawal_chunks = [HUFWithdrawalChunk(1, 30, 0.0)]
+    return s
+
+
+def test_huf_gain_builds_from_the_year_of_the_windfall(late_windfall):
+    from swp_planner.core.engine import held_gain_fraction
+    from swp_planner.core.net_income_plan import project_plan
+    _, _, huf, *_ = project_plan(late_windfall)
+    held = held_gain_fraction(huf)
+    assert min(held) == 12
+    assert held[12] < .05           # half a year's growth, not ten years'
+    for fy in (13, 20, 30):         # nothing sold: the cost is still 100
+        rows = [r for r in huf if r.fy_year == fy]
+        value = sum(r.corpus_debt_start + r.corpus_equity_start
+                    + r.corpus_other_start for r in rows) / len(rows)
+        assert held[fy] == pytest.approx(1 - 100.0 / value)
+
+
+def test_withdrawals_and_realised_gains_move_the_cost():
+    from swp_planner.core.engine import held_gain_fraction
+
+    def month(fy, start, windfall=0.0, paid=0.0, gain=0.0):
+        return types.SimpleNamespace(
+            fy_year=fy, windfall_huf=windfall, corpus_debt_start=start,
+            corpus_equity_start=0.0, corpus_other_start=0.0, wd_debt=paid,
+            wd_equity=0.0, wd_other=0.0, sales=[types.SimpleNamespace(gain=gain)])
+    held = held_gain_fraction([
+        month(1, 0.0), month(2, 100.0, windfall=100.0),
+        month(3, 125.0, paid=25.0, gain=5.0),       # cost 100 -> 80
+        month(4, 100.0, gain=10.0),                 # sold and put back: 90
+        month(5, 100.0)])
+    assert held == pytest.approx({2: 0.0, 3: 0.2, 4: 0.2, 5: 0.1})

@@ -3112,6 +3112,27 @@ def _nil_slab_upper_from_chunk(dc) -> float:
     return 0.0
 
 
+def held_gain_fraction(rows: List[MonthlyRow]) -> Dict[int, float]:
+    """FY -> the share of a purse's value that is gain not yet taxed.
+
+    For a purse that starts empty, as the HUF does. Its cost is what came in
+    (the windfalls), plus gains already realised, less what was paid out, so
+    a year before the first windfall has no entry.
+    """
+    value: Dict[int, float] = {}
+    paid: Dict[int, float] = {}
+    cost = 0.0
+    for r in rows:
+        cost += r.windfall_huf              # already in this month's start
+        start = r.corpus_debt_start + r.corpus_equity_start + r.corpus_other_start
+        value[r.fy_year] = value.get(r.fy_year, 0.0) + start
+        paid[r.fy_year] = paid.get(r.fy_year, 0.0) + cost
+        cost += (fsum(s.gain for s in r.sales)
+                 - (r.wd_debt + r.wd_equity + r.wd_other))
+    return {fy: max(0.0, 1.0 - paid[fy] / v)
+            for fy, v in value.items() if v > 0.01}
+
+
 def optimize_withdrawal_split(
     state: AppState,
     p_monthly: List[MonthlyRow],
@@ -3213,6 +3234,8 @@ def optimize_withdrawal_split(
             h_fy_gain_d[fy] = h_fy_gain_d.get(fy, 0.0) + r.gain_debt
             h_fy_wd_d[fy]   = h_fy_wd_d.get(fy, 0.0)   + r.wd_debt
 
+        h_held_gain = held_gain_fraction(h_monthly)
+
         # HUF corpus per FY (from yearly summaries)
         huf_corpus = {}
         for ys in p_yearly:
@@ -3274,14 +3297,10 @@ def optimize_withdrawal_split(
             gain_e = p_fy_gain_e.get(fy, 0.0)
             gain_o = p_fy_gain_o.get(fy, 0.0)
 
-            # If HUF has no baseline withdrawals, estimate gain fraction from
-            # corpus age.  HUF corpus is built from annual tax-savings transfers
-            # starting FY2, so average lot age ≈ (fy-2)/2 years.
-            # gain_fraction ≈ 1 - 1/(1+r)^avg_age where r ≈ 0.075
-            if gf_h < 0.01 and fy >= 3:
-                avg_age = max(1, (fy - 2) / 2)
-                gf_h = 1.0 - 1.0 / (1.075 ** avg_age)
-                gf_h = max(0.05, min(0.8, gf_h))  # clamp to reasonable range
+            # No HUF withdrawal this year to learn from: a draw would realise
+            # gain in about the proportion that its units hold
+            if h_wd_total <= 0.01:
+                gf_h = h_held_gain.get(fy, 0.0)
 
             # HUF nil slab upper
             nil_h = _nil_slab_upper_from_chunk(dc_h)
