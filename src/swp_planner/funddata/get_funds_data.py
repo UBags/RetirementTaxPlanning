@@ -2233,6 +2233,8 @@ def process_fund(row: dict, amfi_map: dict) -> tuple[dict, Optional[str]]:
         metrics = compute_metrics(_month_ends(daily), fund_type, fund_name)
         metrics.update(trailing_returns(daily, debt))
         metrics["NAV_Flags"] = nav_flags(daily, debt)
+        metrics["Latest_NAV"] = round(float(daily["nav"].iloc[-1]), 4)
+        metrics["Latest_NAV_Date"] = f"{daily['date'].iloc[-1]:%Y-%m-%d}"
         return {**base, **metrics}, None
     except requests.RequestException as exc:
         return base, f"{NETWORK_ERROR}{exc}"
@@ -2536,6 +2538,7 @@ def main():
         *(f"{y}Y_CAGR" for y in TRAILING_YEARS),
         *(f"{y}Y_CAGR_No_Jumps" for y in TRAILING_YEARS),
         "NAV_Flags",
+        "Latest_NAV", "Latest_NAV_Date",
     ]
 
     # REFUSE BEFORE WRITING ANYTHING. The missing funds are whichever ones the

@@ -175,7 +175,7 @@ Used for funds whose metrics hold a `Forward_Model` (any fetch since December 20
 
 ### Weekly Fund Metrics
 
-While the app is open it keeps `data/funds/Fund_Metrics_Output.csv` fresh by itself: every Monday, or at the next start if a Monday was missed. A background job (`funddata/weekly_metrics.py`) fills the NAV tables forward, works out every fund and swaps the files in only when it has succeeded. Your funds then take the new figures; the bottom right of the window shows their date. The file holds the 36-month figure for each weightage from 0.20 to 0.80 (`Low_High_3Y_0.20` ...). The log is `data/logs/weekly_metrics.log`.
+While the app is open it keeps `data/funds/Fund_Metrics_Output.csv` fresh by itself: every Monday, or at the next start if a Monday was missed. A background job (`funddata/weekly_metrics.py`) fills the NAV tables forward, works out every fund and swaps the files in only when it has succeeded. Your funds then take the new figures; the bottom right of the window shows their date, with a light that blinks red during a refresh, turns green when it is done and stays red if the last one failed. The file holds the 36-month figure for each weightage from 0.20 to 0.80 (`Low_High_3Y_0.20` ...). The log is `data/logs/weekly_metrics.log`. `Latest_NAV` in the file turns amounts into units in the result tables.
 
 ## Tax Logic
 
@@ -421,7 +421,7 @@ A third optional line changes how the plan is sold, not which funds it holds:
 yearly_harvest = true
 ```
 
-Each March both purses sell what is over its target weight, then other units held over 12 months, until the year's tax-free limit is used, and buy the funds that are under target. Withdrawals then come from the units with the least gain. Equity funds are sold down to their target even where that is taxed, but no faster than keeps total income inside the tax-free limit. **Save CSVs** lists the trades in `<name>_Opt<n>_March_Trades.csv`. It pays only in years when income leaves some of the limit unused. Exit loads and gains on equity held under 12 months are not modelled. Check the s.87A treatment with a tax adviser.
+Each March both purses sell what is over its target weight, then other units held over 12 months, until the year's tax-free limit is used, and buy the funds that are under target. Withdrawals then come from the units with the least gain. Equity funds are sold down to their target even where that is taxed, but no faster than keeps total income inside the tax-free limit. The **Sold** columns of the result tables include these sales; point at a figure to see the funds and units. **Save CSVs** lists the trades in `<name>_Opt<n>_March_Trades.csv`. It pays only in years when income leaves some of the limit unused. Exit loads and gains on equity held under 12 months are not modelled. Check the s.87A treatment with a tax adviser.
 
 Optionally add AUM data:
 ```bash

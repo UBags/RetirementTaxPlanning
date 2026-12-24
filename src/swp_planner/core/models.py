@@ -296,6 +296,8 @@ class FundEntry:
     now_cagr_3: Optional[float] = None
     half_cycle_months: Optional[float] = None
     long_term_cagr: Optional[float] = None
+    #: Latest published NAV in rupees; turns an amount sold into units.
+    nav: Optional[float] = None
 
     def yearly_returns(self) -> Optional[tuple]:
         """This fund's return in year 1, 2, ... in percent, or None."""
@@ -1206,6 +1208,7 @@ class AppState:
                 v = _f(col)
                 setattr(fund, attr, v * 100 if v is not None else None)
             fund.half_cycle_months = _f("Half_Cycle_Months")
+            fund.nav = _f("Latest_NAV")
             # The AMFI regulatory sub-category. Present in column 1 of the CSV
             # since the beginning and never read until now, so amfi_fund_type
             # was always None -- which is why liquid funds had to be

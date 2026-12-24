@@ -6,7 +6,7 @@
     python -m swp_planner.funddata.weekly_metrics --now      # in any case
 
 DUE means: older than this week's Monday, missing, or made before the
-weightage columns existed. The app looks every minute while it is open, so a
+weightage and NAV columns existed. The app looks every minute while it is open, so a
 Monday that was missed is made up for at the next start.
 
 One run brings the NAVs in the database up to date, works out every fund, and
@@ -53,11 +53,19 @@ RETRY_AFTER = dt.timedelta(hours=1)
 LEAST_SHARE = 0.8
 
 
+def _columns(path: Path) -> set:
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return {c.strip() for c in next(csv.reader(f), [])}
+
+
 def has_weightages(path: Path) -> bool:
     """Does this metrics file hold the figure for every weightage?"""
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        columns = {c.strip() for c in next(csv.reader(f), [])}
-    return {low_high_column(w) for w in TROUGH_WEIGHTS} <= columns
+    return {low_high_column(w) for w in TROUGH_WEIGHTS} <= _columns(path)
+
+
+def complete(path: Path) -> bool:
+    """Every weightage, and the NAVs that turn amounts into units."""
+    return has_weightages(path) and "Latest_NAV" in _columns(path)
 
 
 def _rows(path: Path) -> int:
@@ -68,7 +76,7 @@ def _rows(path: Path) -> int:
 def due(now: dt.datetime | None = None, folder: Path | None = None) -> bool:
     now = now or dt.datetime.now()
     path = (folder or FUNDS_DIR) / METRICS
-    if not path.exists() or not has_weightages(path):
+    if not path.exists() or not complete(path):
         return True
     monday = now.date() - dt.timedelta(days=now.weekday())
     return dt.date.fromtimestamp(path.stat().st_mtime) < monday
@@ -165,7 +173,7 @@ def refresh(folder: Path | None = None, dsn: str | None = None) -> None:
         funds, before = _rows(new / METRICS), 0
         if (folder / METRICS).exists():
             before = _rows(folder / METRICS)
-        if not has_weightages(new / METRICS) or funds < LEAST_SHARE * before:
+        if not complete(new / METRICS) or funds < LEAST_SHARE * before:
             raise RuntimeError(f"only {funds:,} funds came out complete, "
                                f"against {before:,} last time")
         (folder / ERRORS).unlink(missing_ok=True)

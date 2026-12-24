@@ -73,6 +73,7 @@ from swp_planner.core.engine import (
     YearSummary,
     optimize_withdrawal_split,
     run_sensitivity,
+    sold,
 )
 from swp_planner.core.models import AppState, clamp_trough_weight, default_state, tax_category
 from swp_planner.funddata import weekly_metrics
@@ -135,28 +136,57 @@ def _fund_choice() -> str:
 
 
 # ASCII-safe column headers (no unicode arrows/rupee signs in CSV headers)
-PERSONAL_MONTHLY_COLS = [
-    "Month#", "Cal Month", "FY Year",
-    "Corpus Debt Start", "Corpus Eq Start", "Corpus Other Start",
-    "WD Debt", "WD Equity", "WD Other", "WD Total",
-    "Principal Debt", "Gain Debt",
-    "Principal Equity", "Gain Equity",
-    "Principal Other", "Gain Other",
+# The first three are text. The tables and the CSVs both read from here.
+MONTHLY_VALUES = {
+    "Month#":             lambda r: str(r.month_idx + 1),
+    "Cal Month":          lambda r: f"{r.calendar_year}-{r.calendar_month:02d}",
+    "FY Year":            lambda r: str(r.fy_year),
+    "Corpus Debt Start":  lambda r: r.corpus_debt_start,
+    "Corpus Eq Start":    lambda r: r.corpus_equity_start,
+    "Corpus Other Start": lambda r: r.corpus_other_start,
+    "WD Debt":            lambda r: r.wd_debt,
+    "WD Equity":          lambda r: r.wd_equity,
+    "WD Other":           lambda r: r.wd_other,
+    "WD Total":           lambda r: r.wd_debt + r.wd_equity + r.wd_other,
+    "Debt Sold":           lambda r: sold(r.sales, "debt"),
+    "Tax on Debt Sold":    lambda r: r.sales_tax.get("debt", 0.0),
+    "Equity Sold":         lambda r: sold(r.sales, "equity"),
+    "Tax on Equity Sold":  lambda r: r.sales_tax.get("equity", 0.0),
+    "Other Sold":          lambda r: sold(r.sales, "other"),
+    "Tax on Other Sold":   lambda r: r.sales_tax.get("other", 0.0),
+    "Principal Debt":     lambda r: r.principal_debt,
+    "Gain Debt":          lambda r: r.gain_debt,
+    "Principal Equity":   lambda r: r.principal_equity,
+    "Gain Equity":        lambda r: r.gain_equity,
+    "Principal Other":    lambda r: r.principal_other,
+    "Gain Other":         lambda r: r.gain_other,
+    "Ind Tax Paid (Apr)": lambda r: r.ind_tax_paid,
+    "HUF Transfer (Apr)": lambda r: r.huf_transfer_in,
+    "FD Tax Benchmark":   lambda r: r.fd_tax_paid,
+    "Corpus Debt End":    lambda r: r.corpus_debt_end,
+    "Corpus Eq End":      lambda r: r.corpus_equity_end,
+    "Corpus Other End":   lambda r: r.corpus_other_end,
+    "Windfall Personal":  lambda r: r.windfall_personal,
+    "HUF Transfer In":    lambda r: r.huf_transfer_in,
+    "Windfall HUF":       lambda r: r.windfall_huf,
+}
+_HUF_ONLY = ("HUF Transfer In", "Windfall HUF")
+PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in _HUF_ONLY]
+HUF_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in (
     "Ind Tax Paid (Apr)", "HUF Transfer (Apr)", "FD Tax Benchmark",
-    "Corpus Debt End", "Corpus Eq End", "Corpus Other End",
-    "Windfall Personal",
-]
+    "Windfall Personal")]
 
-HUF_MONTHLY_COLS = [
-    "Month#", "Cal Month", "FY Year",
-    "Corpus Debt Start", "Corpus Eq Start", "Corpus Other Start",
-    "WD Debt", "WD Equity", "WD Other", "WD Total",
-    "Principal Debt", "Gain Debt",
-    "Principal Equity", "Gain Equity",
-    "Principal Other", "Gain Other",
-    "Corpus Debt End", "Corpus Eq End", "Corpus Other End",
-    "HUF Transfer In", "Windfall HUF",
-]
+# Column -> the kind of fund its sales are of
+SOLD_COLS = {f"{tax}{kind} Sold": kind.lower()
+             for kind in ("Debt", "Equity", "Other") for tax in ("", "Tax on ")}
+SOLD_TIP = (
+    "Value of all units sold: cash paid out, plus anything sold and put back\n"
+    "into other funds (the March selling, and changes of period).\n"
+    "Point at a figure to see the funds and units.")
+SOLD_TAX_TIP = (
+    "Tax caused by these sales. Tax is worked out on the whole year's gains,\n"
+    "so each month shows its share, by gain. It is paid the following April.\n"
+    "Tax you would owe on your other income alone is not in here.")
 
 # Per-fund breakdown CSV — written as a companion to Personal_Monthly.csv.
 # Each month that has per-fund data produces one row per fund here.
@@ -169,15 +199,35 @@ FUND_DETAIL_COLS = [
 MARCH_TRADE_COLS = ["FY Year", "Purse", "Action", "Fund Name", "Amount (L)",
                     "Gain (L)"]
 
-YEARLY_COLS = [
-    "FY Year",
-    "Corpus Debt (Personal)", "Corpus Equity (Personal)", "Corpus Other (Personal)",
-    "Corpus Debt (HUF)",      "Corpus Equity (HUF)",      "Corpus Other (HUF)",
-    "Tax Personal (L)", "Tax HUF (L)",
-    "Net Cash Personal (L)", "Net Cash HUF (L)",
-    "Net Cash Total (L)",
-    "FD Tax Benchmark (L)", "Tax Saved to HUF (L)",
-]
+YEARLY_VALUES = {
+    "FY Year":                  lambda r: str(r.year),
+    "Corpus Debt (Personal)":   lambda r: r.corpus_debt_personal,
+    "Corpus Equity (Personal)": lambda r: r.corpus_equity_personal,
+    "Corpus Other (Personal)":  lambda r: r.corpus_other_personal,
+    "Corpus Debt (HUF)":        lambda r: r.corpus_debt_huf,
+    "Corpus Equity (HUF)":      lambda r: r.corpus_equity_huf,
+    "Corpus Other (HUF)":       lambda r: r.corpus_other_huf,
+}
+# Column -> (purse, kind of fund)
+YEARLY_SOLD_COLS = {}
+for _purse in ("Personal", "HUF"):
+    for _col, _kind in SOLD_COLS.items():
+        _p, _name = _purse.lower(), f"{_col} ({_purse})"
+        YEARLY_SOLD_COLS[_name] = (_p, _kind)
+        YEARLY_VALUES[_name] = (
+            (lambda r, p=_p, k=_kind: r.sales_tax.get(p, {}).get(k, 0.0))
+            if _col.startswith("Tax") else
+            (lambda r, p=_p, k=_kind: sold(r.sales.get(p, []), k)))
+YEARLY_VALUES.update({
+    "Tax Personal (L)":         lambda r: r.tax_personal,
+    "Tax HUF (L)":              lambda r: r.tax_huf,
+    "Net Cash Personal (L)":    lambda r: r.net_cash_personal,
+    "Net Cash HUF (L)":         lambda r: r.net_cash_huf,
+    "Net Cash Total (L)":       lambda r: r.net_cash_total,
+    "FD Tax Benchmark (L)":     lambda r: r.fd_tax_benchmark,
+    "Tax Saved to HUF (L)":     lambda r: r.tax_saved,
+})
+YEARLY_COLS = list(YEARLY_VALUES)
 
 SENSITIVITY_COLS_BASE = ["FY Year"]
 
@@ -274,6 +324,62 @@ YEARLY_COL_TOOLTIPS = {
 }
 
 
+YEARLY_COL_TOOLTIPS.update({
+    c: SOLD_TAX_TIP if c.startswith("Tax") else SOLD_TIP
+    for c in YEARLY_SOLD_COLS})
+
+
+# ── Shared by the tables and the CSVs ─────────────────────────────────────────
+def _cells(cols: list, values: dict, row) -> list:
+    out = [values[c](row) for c in cols]
+    return [v if isinstance(v, str) else _fmt(v) for v in out]
+
+
+def _shown(cols: list, values: dict, rows: list) -> list:
+    """`cols` without the gold, silver and similar ones, unless some money is
+    or was in such funds. Personal and HUF are judged apart."""
+    def used(group):
+        return any(abs(values[c](r)) >= .005 for c in group for r in rows)
+    other = [c for c in cols if "Other" in c]
+    huf = [c for c in other if "(HUF)" in c]
+    mine = [c for c in other if c not in huf]
+    hide = {c for g in (mine, huf) if not used(g) for c in g}
+    return [c for c in cols if c not in hide]
+
+
+def _rupees(lakh: float) -> str:
+    return f"₹{lakh * 1e5:,.0f}"
+
+
+def _sales_tip(when: str, sales: list, kind: str, tax: float,
+               share_of: Optional[float] = None) -> str:
+    """The hover text of the four Sold and Tax cells: funds and units."""
+    from html import escape
+    mine = [s for s in sales if s.fund_type == kind and s.value >= 1e-5]
+    if not mine:
+        return ""
+    def cell(x, right=True):
+        return f"<td{' align=right' if right else ''} style='padding:1px 8px;white-space:nowrap'>{x}</td>"
+    lines = "".join("<tr>" + cell(escape(s.fund_name), False)
+                    + cell("not known" if s.units is None else f"{s.units:,.3f}")
+                    + cell(_rupees(s.value)) + cell(_rupees(s.gain))
+                    + cell(_rupees(s.reinvested) if s.reinvested >= 1e-5 else "–")
+                    + "</tr>" for s in sorted(mine, key=lambda s: -s.value))
+    head = "".join(cell(f"<b>{h}</b>", i > 0) for i, h in enumerate(
+        ("Fund", "Units sold", "Amount", "Gain in it", "Reinvested")))
+    tax_line = f"Tax on these sales: {_rupees(tax)}"
+    if share_of is not None and share_of >= 1e-5:
+        tax_line += f", this month's share of the year's {_rupees(share_of)}"
+    note = ("Units need fund metrics that hold NAVs. The next refresh brings "
+            "them; then Run Calculations." if any(s.units is None for s in mine)
+            else "Units are at the plan's own future NAVs, so an estimate.")
+    if any(s.reinvested >= 1e-5 for s in mine):
+        note += "<br>Reinvested: sold, then put into funds below their target."
+    return (f"<b>{escape(when)}: {kind} funds sold</b>"
+            f"<table cellspacing=0><tr>{head}</tr>{lines}</table>"
+            f"{tax_line}<br><i>{note}</i>")
+
+
 # ── CSV writing helper ─────────────────────────────────────────────────────────
 def _write_csv(path, headers: list, rows: list):
     """
@@ -299,42 +405,11 @@ def _write_csv(path, headers: list, rows: list):
 
 # ── Row extractors ─────────────────────────────────────────────────────────────
 def _personal_monthly_rows(p_monthly):
-    out = []
-    for r in p_monthly:
-        out.append([
-            r.month_idx + 1,
-            f"{r.calendar_year}-{r.calendar_month:02d}",
-            r.fy_year,
-            _fmt(r.corpus_debt_start), _fmt(r.corpus_equity_start), _fmt(r.corpus_other_start),
-            _fmt(r.wd_debt), _fmt(r.wd_equity), _fmt(r.wd_other),
-            _fmt(r.wd_debt + r.wd_equity + r.wd_other),
-            _fmt(r.principal_debt), _fmt(r.gain_debt),
-            _fmt(r.principal_equity), _fmt(r.gain_equity),
-            _fmt(r.principal_other), _fmt(r.gain_other),
-            _fmt(r.ind_tax_paid), _fmt(r.huf_transfer_in), _fmt(r.fd_tax_paid),
-            _fmt(r.corpus_debt_end), _fmt(r.corpus_equity_end), _fmt(r.corpus_other_end),
-            _fmt(r.windfall_personal),
-        ])
-    return out
+    return [_cells(PERSONAL_MONTHLY_COLS, MONTHLY_VALUES, r) for r in p_monthly]
 
 
 def _huf_monthly_rows(h_monthly):
-    out = []
-    for r in h_monthly:
-        out.append([
-            r.month_idx + 1,
-            f"{r.calendar_year}-{r.calendar_month:02d}",
-            r.fy_year,
-            _fmt(r.corpus_debt_start), _fmt(r.corpus_equity_start), _fmt(r.corpus_other_start),
-            _fmt(r.wd_debt), _fmt(r.wd_equity), _fmt(r.wd_other),
-            _fmt(r.wd_debt + r.wd_equity + r.wd_other),
-            _fmt(r.principal_debt), _fmt(r.gain_debt),
-            _fmt(r.principal_equity), _fmt(r.gain_equity),
-            _fmt(r.principal_other), _fmt(r.gain_other),
-            _fmt(r.corpus_debt_end), _fmt(r.corpus_equity_end), _fmt(r.corpus_other_end),
-            _fmt(r.huf_transfer_in), _fmt(r.windfall_huf),
-        ])
-    return out
+    return [_cells(HUF_MONTHLY_COLS, MONTHLY_VALUES, r) for r in h_monthly]
 
 
 def _fund_detail_rows(p_monthly):
@@ -382,20 +457,7 @@ def _march_trade_rows(p_yearly):
 
 
 def _yearly_rows(p_yearly):
-    out = []
-    for r in p_yearly:
-        out.append([
-            r.year,
-            _fmt(r.corpus_debt_personal), _fmt(r.corpus_equity_personal),
-            _fmt(r.corpus_other_personal),
-            _fmt(r.corpus_debt_huf),      _fmt(r.corpus_equity_huf),
-            _fmt(r.corpus_other_huf),
-            _fmt(r.tax_personal), _fmt(r.tax_huf),
-            _fmt(r.net_cash_personal), _fmt(r.net_cash_huf),
-            _fmt(r.net_cash_total),
-            _fmt(r.fd_tax_benchmark), _fmt(r.tax_saved),
-        ])
-    return out
+    return [_cells(YEARLY_COLS, YEARLY_VALUES, r) for r in p_yearly]
 
 
 def _sensitivity_rows(sens_results: dict):
@@ -472,10 +534,6 @@ class ExpandableMonthlyTable(QTableWidget):
     Clicking expands/collapses per-fund breakdown rows beneath it.
     """
 
-    # How many cols the fund sub-rows use (same as parent; padded with blanks)
-    _PARENT_COLS_PERSONAL = PERSONAL_MONTHLY_COLS
-    _PARENT_COLS_HUF      = HUF_MONTHLY_COLS
-
     def __init__(self, rows: List[MonthlyRow], entity: str = "personal",
                  chunk_boundary_fys: Optional[List[int]] = None, parent=None):
         self.entity   = entity
@@ -489,9 +547,21 @@ class ExpandableMonthlyTable(QTableWidget):
         # data = logical_idx (int) for parent/child; chunk_fy (int) for boundary
         self._row_map: List[tuple] = []
 
-        cols = PERSONAL_MONTHLY_COLS if entity == "personal" else HUF_MONTHLY_COLS
+        self.cols = cols = _shown(
+            PERSONAL_MONTHLY_COLS if entity == "personal" else HUF_MONTHLY_COLS,
+            MONTHLY_VALUES, rows)
+        # fund type -> tax on such sales in each year, for the hover text
+        self._year_tax: dict = {}
+        for r in rows:
+            for kind, tax in r.sales_tax.items():
+                key = (r.fy_year, kind)
+                self._year_tax[key] = self._year_tax.get(key, 0.0) + tax
         super().__init__(0, len(cols), parent)
         self.setHorizontalHeaderLabels(cols)
+        for j, c in enumerate(cols):
+            if c in SOLD_COLS:
+                self.horizontalHeaderItem(j).setToolTip(
+                    SOLD_TAX_TIP if c.startswith("Tax") else SOLD_TIP)
         self.setAlternatingRowColors(False)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -592,80 +662,25 @@ class ExpandableMonthlyTable(QTableWidget):
             toggle_item.setBackground(base_bg or QColor("white"))
         self.setItem(tr, 0, toggle_item)
 
-        if entity == "personal":
-            vals = [
-                None,  # col 0 handled above
-                f"{row.calendar_year}-{row.calendar_month:02d}",
-                str(row.fy_year),
-                _fmt(row.corpus_debt_start),
-                _fmt(row.corpus_equity_start),
-                _fmt(row.corpus_other_start),
-                _fmt(row.wd_debt),
-                _fmt(row.wd_equity),
-                _fmt(row.wd_other),
-                _fmt(row.wd_debt + row.wd_equity + row.wd_other),
-                _fmt(row.principal_debt),
-                _fmt(row.gain_debt),
-                _fmt(row.principal_equity),
-                _fmt(row.gain_equity),
-                _fmt(row.principal_other),
-                _fmt(row.gain_other),
-                _fmt(row.ind_tax_paid),
-                _fmt(row.huf_transfer_in),
-                _fmt(row.fd_tax_paid),
-                _fmt(row.corpus_debt_end),
-                _fmt(row.corpus_equity_end),
-                _fmt(row.corpus_other_end),
-                _fmt(row.windfall_personal),
-            ]
-            for j, v in enumerate(vals):
-                if j == 0:
-                    continue
-                if is_april and j == 16:
-                    bg = CLR_TAX
-                elif is_april and j == 17:
-                    bg = CLR_XFER
-                elif is_april and j == 18:
-                    bg = CLR_TAX
-                elif row.windfall_personal > 0 and j == 22:
-                    bg = CLR_CASH
-                else:
-                    bg = base_bg
-                self.setItem(tr, j, _ro_item(v, bg))
-        else:
-            vals = [
-                None,
-                f"{row.calendar_year}-{row.calendar_month:02d}",
-                str(row.fy_year),
-                _fmt(row.corpus_debt_start),
-                _fmt(row.corpus_equity_start),
-                _fmt(row.corpus_other_start),
-                _fmt(row.wd_debt),
-                _fmt(row.wd_equity),
-                _fmt(row.wd_other),
-                _fmt(row.wd_debt + row.wd_equity + row.wd_other),
-                _fmt(row.principal_debt),
-                _fmt(row.gain_debt),
-                _fmt(row.principal_equity),
-                _fmt(row.gain_equity),
-                _fmt(row.principal_other),
-                _fmt(row.gain_other),
-                _fmt(row.corpus_debt_end),
-                _fmt(row.corpus_equity_end),
-                _fmt(row.corpus_other_end),
-                _fmt(row.huf_transfer_in),
-                _fmt(row.windfall_huf),
-            ]
-            for j, v in enumerate(vals):
-                if j == 0:
-                    continue
-                if is_april and j == 19:
-                    bg = CLR_XFER
-                elif row.windfall_huf > 0 and j == 20:
-                    bg = CLR_CASH
-                else:
-                    bg = base_bg
-                self.setItem(tr, j, _ro_item(v, bg))
+        april = {"Ind Tax Paid (Apr)": CLR_TAX, "FD Tax Benchmark": CLR_TAX,
+                 "HUF Transfer (Apr)": CLR_XFER, "HUF Transfer In": CLR_XFER}
+        for j, (c, v) in enumerate(zip(
+                self.cols, _cells(self.cols, MONTHLY_VALUES, row))):
+            if j == 0:
+                continue
+            bg = base_bg
+            if is_april and c in april:
+                bg = april[c]
+            elif c.startswith("Windfall") and MONTHLY_VALUES[c](row) > 0:
+                bg = CLR_CASH
+            item = _ro_item(v, bg)
+            if c in SOLD_COLS:
+                kind = SOLD_COLS[c]
+                item.setToolTip(_sales_tip(
+                    MONTHLY_VALUES["Cal Month"](row), row.sales, kind,
+                    row.sales_tax.get(kind, 0.0),
+                    self._year_tax.get((row.fy_year, kind), 0.0)))
+            self.setItem(tr, j, item)
 
     def _fill_fund_row(self, tr: int, li: int, fd: "FundWithdrawalDetail"):
         """Fill a fund sub-row. Uses first 7 cols for fund detail, rest blank."""
@@ -688,27 +703,15 @@ class ExpandableMonthlyTable(QTableWidget):
         # Type in col 2
         self.setItem(tr, 2, _ro_item(fd.fund_type.capitalize(), bg))
 
-        # Corpus start in col 3 (debt), 4 (equity), or 5 (other)
-        _cs_col = {"debt": 3, "equity": 4, "other": 5}
-        self.setItem(tr, _cs_col.get(fd.fund_type, 3), _ro_item(_fmt(fd.corpus_start), bg))
-
-        # Withdrawal in col 6 (debt), 7 (equity), 8 (other)
-        _wd_col = {"debt": 6, "equity": 7, "other": 8}
-        self.setItem(tr, _wd_col.get(fd.fund_type, 6), _ro_item(_fmt(fd.withdrawal), bg))
-
-        # Principal/Gain in cols 10,11 (debt) or 12,13 (equity) or 14,15 (other)
-        _pg_col = {"debt": (10, 11), "equity": (12, 13), "other": (14, 15)}
-        pc, gc = _pg_col.get(fd.fund_type, (10, 11))
-        self.setItem(tr, pc, _ro_item(_fmt(fd.principal), bg))
-        self.setItem(tr, gc, _ro_item(_fmt(fd.gain), bg))
-
-        # Corpus end — personal: 19/20/21, HUF: 16/17/18
-        if self.entity == "personal":
-            _ce_col = {"debt": 19, "equity": 20, "other": 21}
-        else:
-            _ce_col = {"debt": 16, "equity": 17, "other": 18}
-        self.setItem(tr, _ce_col.get(fd.fund_type, 19 if self.entity == "personal" else 16),
-                     _ro_item(_fmt(fd.corpus_end), bg))
+        kind = {"debt": "Debt", "equity": "Equity"}.get(fd.fund_type, "Other")
+        short = "Eq" if kind == "Equity" else kind
+        for c, v in ((f"Corpus {short} Start", fd.corpus_start),
+                     (f"WD {kind}", fd.withdrawal),
+                     (f"Principal {kind}", fd.principal),
+                     (f"Gain {kind}", fd.gain),
+                     (f"Corpus {short} End", fd.corpus_end)):
+            if c in self.cols:
+                self.setItem(tr, self.cols.index(c), _ro_item(_fmt(v), bg))
 
         # Fill remaining blanks
         for j in range(n_cols):
@@ -752,15 +755,16 @@ def build_monthly_table(
 
 
 def build_yearly_table(rows: List[YearSummary]) -> QTableWidget:
-    t = QTableWidget(len(rows), len(YEARLY_COLS))
+    cols = _shown(YEARLY_COLS, YEARLY_VALUES, rows)
+    t = QTableWidget(len(rows), len(cols))
     t.setAlternatingRowColors(True)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     hdr = t.horizontalHeader()
     hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
 
-    # Set header labels with ? tooltip on each column
-    for col_idx, col_name in enumerate(YEARLY_COLS):
-        item = QTableWidgetItem(col_name + "  ?")
+    # Pointing at a heading explains the column
+    for col_idx, col_name in enumerate(cols):
+        item = QTableWidgetItem(col_name)
         tip = YEARLY_COL_TOOLTIPS.get(col_name, "")
         if tip:
             item.setToolTip(tip)
@@ -768,10 +772,15 @@ def build_yearly_table(rows: List[YearSummary]) -> QTableWidget:
         item.setFont(QFont("", -1, QFont.Weight.Bold))
         t.setHorizontalHeaderItem(col_idx, item)
 
-    col_bg = {1: CLR_DEBT, 2: CLR_EQUITY, 3: CLR_OTHER,
-              4: CLR_HUF, 5: CLR_HUF, 6: CLR_HUF,
-              7: CLR_TAX, 8: CLR_TAX,
-              9: CLR_CASH, 10: CLR_CASH, 11: CLR_CASH}
+    def colour(c):
+        if c.startswith(("Tax", "Net")) or "Sold" in c:
+            return (CLR_CASH if c.startswith("Net") else
+                    None if c.startswith("Tax Saved") else
+                    CLR_TAX if c.startswith("Tax") else None)
+        if c.startswith("Corpus"):
+            return (CLR_HUF if "(HUF)" in c else CLR_DEBT if "Debt" in c
+                    else CLR_EQUITY if "Equity" in c else CLR_OTHER)
+        return None
 
     # HUF clubbing risk threshold: flag years where HUF net income > personal net income
     # (simplified proxy — real 64(2) is about income from assets transferred to HUF)
@@ -822,38 +831,28 @@ def build_yearly_table(rows: List[YearSummary]) -> QTableWidget:
         ongoing_transfers = (ratio_now > 0.15 and row.tax_saved > 0)
         clubbing_risk = threshold_crossed or ongoing_transfers
 
-        vals = [
-            str(row.year),
-            _fmt(row.corpus_debt_personal),
-            _fmt(row.corpus_equity_personal),
-            _fmt(row.corpus_other_personal),
-            _fmt(row.corpus_debt_huf),
-            _fmt(row.corpus_equity_huf),
-            _fmt(row.corpus_other_huf),
-            _fmt(row.tax_personal),
-            _fmt(row.tax_huf),
-            _fmt(row.net_cash_personal),
-            _fmt(row.net_cash_huf),
-            _fmt(row.net_cash_total),
-            _fmt(row.fd_tax_benchmark),
-            _fmt(row.tax_saved),
-        ]
-        for j, v in enumerate(vals):
-            item = _ro_item(v, col_bg.get(j))
-            if j == 13 and row.tax_saved > 0:
+        for j, (c, v) in enumerate(zip(
+                cols, _cells(cols, YEARLY_VALUES, row))):
+            item = _ro_item(v, colour(c))
+            if c == "Tax Saved to HUF (L)" and row.tax_saved > 0:
                 item.setFont(QFont("", -1, QFont.Weight.Bold))
                 item.setForeground(QColor("#27ae60"))
+            if c in YEARLY_SOLD_COLS:
+                purse, kind = YEARLY_SOLD_COLS[c]
+                item.setToolTip(_sales_tip(
+                    f"FY {row.year}, {'HUF' if purse == 'huf' else 'Personal'}",
+                    row.sales.get(purse, []), kind,
+                    row.sales_tax.get(purse, {}).get(kind, 0.0)))
 
-            # Clubbing risk: colour FY Year cell red, add ? tooltip
+            # Clubbing risk: colour FY Year cell red, with the reason on hover
             if j == 0 and clubbing_risk:
-                item.setText(f"{row.year}  ?")
                 item.setBackground(QColor("#fdecea"))
                 item.setForeground(QColor("#c0392b"))
                 item.setFont(QFont("", -1, QFont.Weight.Bold))
                 item.setToolTip(CLUBBING_TIP)
 
             # Also highlight HUF corpus columns red when risk is flagged
-            if clubbing_risk and j in (4, 5, 6):
+            if clubbing_risk and c.startswith("Corpus") and "(HUF)" in c:
                 item.setBackground(QColor("#fdecea"))
 
             t.setItem(i, j, item)
@@ -954,6 +953,7 @@ class MainWindow(QMainWindow):
         self._setup_menus()
         self._metrics_job = None         # see _look_after_metrics
         self._figures_from = None        # (metrics file, its date) in use
+        self._fetching = None            # the Fetch Fund Metrics window
 
     # ── Active-scenario property ──────────────────────────────────────────────
     # Provides backward compatibility: existing code that uses self.state
@@ -2239,7 +2239,11 @@ class MainWindow(QMainWindow):
         """Open dialog to run get_funds_data.py and save Fund_Metrics_Output.csv."""
         dlg = FetchFundMetricsDialog(self.output_dir, self,
                                      on_done=self._offer_refresh)
-        dlg.exec()
+        self._fetching = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._fetching = None
 
     def _conservative_item(self) -> QWidgetAction:
         """My Plan's last line: a checkbox with a weightage inside it."""
@@ -2391,6 +2395,13 @@ class MainWindow(QMainWindow):
         """Keep the fund metrics fresh for as long as the window is open."""
         self.lbl_metrics = QLabel()
         self.statusBar().addPermanentWidget(self.lbl_metrics)
+        self.lamp = QLabel()
+        self.lamp.setFixedSize(14, 14)
+        self.statusBar().addPermanentWidget(self.lamp)
+        self._lamp_state, self._beats = "", 0
+        blink = QTimer(self)
+        blink.timeout.connect(self._beat)
+        blink.start(500)
         timer = QTimer(self)
         timer.timeout.connect(self._look_after_metrics)
         timer.start(60_000)
@@ -2410,11 +2421,34 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.lbl_metrics.setText("Fund metrics: refresh problem")
             self.lbl_metrics.setToolTip(str(exc))
+            self._lamp_state = "late"
+            self._light("#e02020")
+
+    def _metrics_busy(self) -> bool:
+        """Is the background job, or Fetch Fund Metrics, at work?"""
+        job = self._metrics_job
+        fetch = self._fetching and self._fetching._worker
+        return bool(weekly_metrics.running()
+                    or job is not None and job.poll() is None
+                    or fetch and fetch.isRunning())
+
+    def _beat(self):
+        """Twice a second: blink while busy, and notice a start or an end."""
+        self._beats += 1
+        if self._beats % 4 == 0:
+            busy = self._metrics_busy()
+            if busy != (self._lamp_state == "busy"):
+                # The end of a refresh brings new figures to take over
+                (self._show_metrics_age if busy else self._look_after_metrics)()
+        if self._lamp_state == "busy":
+            self._light("#e02020" if self._beats % 2 else "#f7c6c6")
+
+    def _light(self, colour: str):
+        self.lamp.setStyleSheet(
+            f"background:{colour};border:1px solid #777;border-radius:7px;")
 
     def _show_metrics_age(self):
-        busy = (weekly_metrics.running()
-                or self._metrics_job is not None
-                and self._metrics_job.poll() is None)
+        busy = self._metrics_busy()
         mine = self.output_dir / weekly_metrics.METRICS
         text = "Fund metrics: " + (
             f"{dt.date.fromtimestamp(mine.stat().st_mtime):%d %b %Y}"
@@ -2429,6 +2463,10 @@ class MainWindow(QMainWindow):
                    f"Log: {LOGS_DIR / 'weekly_metrics.log'}")
         self.lbl_metrics.setText(text)
         self.lbl_metrics.setToolTip(tip)
+        self.lamp.setToolTip(tip)
+        self._lamp_state = ("busy" if busy else
+                            "late" if weekly_metrics.due() else "done")
+        self._light("#1e9e3e" if self._lamp_state == "done" else "#e02020")
 
     @staticmethod
     def _stamp(path: Path):
@@ -2680,7 +2718,7 @@ class MainWindow(QMainWindow):
                                              "forward_model", "cycle_low",
                                              "cycle_high", "now_cagr_3",
                                              "half_cycle_months",
-                                             "long_term_cagr",
+                                             "long_term_cagr", "nav",
                                              "trough_cagr", "peak_cagr",
                                              "trough_peak_cagr",
                                              "use_trough_peak",

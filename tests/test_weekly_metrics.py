@@ -14,13 +14,16 @@ from swp_planner.funddata import weekly_metrics as W
 MONDAY = dt.datetime(2026, 12, 21, 8, 0)
 
 
-def write(folder, when, funds=10, ret=.06, weights=True):
+def write(folder, when, funds=10, ret=.06, weights=True,
+          navs=True):
     folder.mkdir(parents=True, exist_ok=True)
     rows = pd.DataFrame({"Fund Name": [f"F{i}" for i in range(funds)],
                          "Pctile_CAGR_3Y": ret})
     if weights:
         for w in TROUGH_WEIGHTS:
             rows[low_high_column(w)] = .05
+    if navs:
+        rows["Latest_NAV"] = 50.0
     path = folder / W.METRICS
     rows.to_csv(path, index=False)
     os.utime(path, (when.timestamp(),) * 2)
@@ -54,6 +57,8 @@ def test_due_from_monday_on(funds, made, now, expected):
 def test_due_without_a_file_or_without_the_weightages(funds):
     assert W.due(MONDAY)
     write(funds, MONDAY, weights=False)
+    assert W.due(MONDAY)
+    write(funds, MONDAY, navs=False)
     assert W.due(MONDAY)
 
 
@@ -212,6 +217,40 @@ def test_a_failure_shows_quietly(window, funds):
     window._look_after_metrics()
     assert not window.started and "failed" in window.lbl_metrics.text()
     assert "no network" in window.lbl_metrics.toolTip()
+
+
+def test_the_light_blinks_red_while_working_and_ends_green(window, funds,
+                                                           monkeypatch):
+    working = [True]
+    monkeypatch.setattr(W, "running", lambda folder=None: working[0])
+    window.start_weekly_metrics()
+    window._look_after_metrics()
+    looks = set()
+    for _ in range(4):
+        window._beat()
+        looks.add(window.lamp.styleSheet())
+    assert len(looks) == 2 and "background" in window.lbl_metrics.text()
+
+    write(funds, dt.datetime.now())
+    working[0] = False
+    for _ in range(4):                      # two seconds, not a minute
+        window._beat()
+    assert "#1e9e3e" in window.lamp.styleSheet()
+    assert figures(window) == pytest.approx([6.0] * 4)
+    assert window.scenarios[0].allocation_chunks[0].funds[0].nav == 50.0
+
+
+def test_the_light_is_steady_red_when_the_last_refresh_failed(window, funds):
+    write(funds, MONDAY - dt.timedelta(days=30))
+    (funds / W.FAILED).write_text(json.dumps(
+        {"when": dt.datetime.now().isoformat(), "why": "no network"}))
+    window.start_weekly_metrics()
+    window._look_after_metrics()
+    looks = set()
+    for _ in range(8):
+        window._beat()
+        looks.add(window.lamp.styleSheet())
+    assert len(looks) == 1 and "#e02020" in looks.pop()
 
 
 def test_every_weightage_is_stored_as_the_plan_works_it_out(monkeypatch):

@@ -256,7 +256,8 @@ class FolioSet:
     archive/rebalance_portfolio.py; they had been dead since bfbf226.
     """
 
-    __slots__ = ("folios", "order", "threshold", "max_cohorts")
+    __slots__ = ("folios", "order", "threshold", "max_cohorts",
+                 "_sold", "_sold_gain")
 
     def __init__(self, folio_id: str = DEFAULT_FOLIO,
                  threshold: float = 0.0, max_cohorts: int = 5):
@@ -266,6 +267,18 @@ class FolioSet:
         #: 0.0 disables splitting -- see _folio_gate().
         self.threshold: float = threshold
         self.max_cohorts: int = max_cohorts
+        self._sold = self._sold_gain = 0.0
+
+    # ── what has been sold, for the tables ───────────────────────────────
+    def _note_sale(self, value: float, gain: float) -> None:
+        self._sold += value
+        self._sold_gain += gain
+
+    def take_sales(self) -> Tuple[float, float]:
+        """(value, gain) sold since the last call, for whatever reason."""
+        out = self._sold, self._sold_gain
+        self._sold = self._sold_gain = 0.0
+        return out
 
     # ── the FIFOBucket surface ───────────────────────────────────────────
     @property
@@ -306,6 +319,13 @@ class FolioSet:
 
     def redeem(self, amount: float, nav: float,
                folio: Optional[str] = None) -> Tuple[float, float]:
+        """(principal, gain) of selling `amount`; see _redeem for the order."""
+        principal, gain = self._redeem(amount, nav, folio)
+        self._note_sale(principal + gain, gain)
+        return principal, gain
+
+    def _redeem(self, amount: float, nav: float,
+                folio: Optional[str] = None) -> Tuple[float, float]:
         """Redeem, FIFO within the chosen folio.
 
         Unnamed redemptions are CASH draws, so they take the cheapest folio --
@@ -575,12 +595,14 @@ class FolioSet:
                     continue
                 if unrealised <= remaining:
                     harvested += unrealised
+                    self._note_sale(lot.units * nav, unrealised)
                     new_lots.append(Lot(lot.units, nav, month))
                 else:
                     fraction = remaining / unrealised
                     harvest_units = lot.units * fraction
                     keep_units = lot.units - harvest_units
                     harvested += remaining
+                    self._note_sale(harvest_units * nav, remaining)
                     new_lots.append(Lot(harvest_units, nav, month))
                     if keep_units > 1e-12:
                         new_lots.append(Lot(keep_units, lot.purchase_nav,
@@ -858,6 +880,54 @@ class FundWithdrawalDetail:
 
 
 @dataclass
+class FundSale:
+    """Everything sold of one fund in a month, or over a year."""
+    fund_name: str
+    fund_type: str
+    value: float                    # Rs lakh
+    gain: float
+    reinvested: float               # the part of `value` not paid out as cash
+    units: Optional[float] = None   # None when the fund's NAV is not known
+
+
+def sold(sales: List[FundSale], fund_type: str) -> float:
+    return fsum(s.value for s in sales if s.fund_type == fund_type)
+
+
+def _add_up(sales: List[FundSale]) -> List[FundSale]:
+    """One FundSale per fund, in the order the funds first appear."""
+    by_fund: Dict[str, List[FundSale]] = {}
+    for s in sales:
+        by_fund.setdefault(s.fund_name, []).append(s)
+    return [FundSale(
+        name, ss[0].fund_type, fsum(s.value for s in ss),
+        fsum(s.gain for s in ss), fsum(s.reinvested for s in ss),
+        None if any(s.units is None for s in ss) else fsum(s.units for s in ss))
+        for name, ss in by_fund.items()]
+
+
+def _month_sales(buckets, navs, funds, withdrawals) -> List[FundSale]:
+    """What left each fund this month: cash paid out, the March sell and
+    rebuy, and moves to the next period's funds."""
+    paid: Dict[str, float] = {}
+    for w in withdrawals:
+        paid[w.fund_name] = paid.get(w.fund_name, 0.0) + w.withdrawal
+    out = []
+    for name, bucket in buckets.items():
+        value, gain = bucket.take_sales()
+        if value <= 1e-9:
+            continue
+        f = funds.get(name)
+        # Plan NAVs start at 1, so times today's NAV they are rupees.
+        price = (f.nav or 0.0) * navs.get(name, 1.0) if f else 0.0
+        out.append(FundSale(
+            name, f.fund_type if f else "debt", value, gain,
+            max(0.0, value - paid.get(name, 0.0)),
+            value * 1e5 / price if price > 0 else None))
+    return out
+
+
+@dataclass
 class MonthlyRow:
     month_idx: int
     calendar_month: int
@@ -889,6 +959,9 @@ class MonthlyRow:
 
     # Per-fund breakdown (populated by Engine when per-fund tracking is active)
     fund_withdrawals: List[FundWithdrawalDetail] = field(default_factory=list)
+    sales: List[FundSale] = field(default_factory=list)
+    #: fund type -> this month's share of the year's tax on such sales
+    sales_tax: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -928,6 +1001,9 @@ class YearSummary:
     # The March sales and purchases of yearly_harvest, by purse:
     # see Engine.harvest_ledger. Empty when it is off.
     march_trades: Dict[str, dict] = field(default_factory=dict)
+    #: purse -> one FundSale per fund, and purse -> fund type -> tax on them
+    sales: Dict[str, List[FundSale]] = field(default_factory=dict)
+    sales_tax: Dict[str, Dict[str, float]] = field(default_factory=dict)
 
 
 # ─── Engine ───────────────────────────────────────────────────────────────────
@@ -1737,8 +1813,14 @@ class Engine:
                 fd_tax = compute_slab_tax(fd_total_income, dc, "individual") if dc else 0.0
 
                 tax_saved = max(0.0, fd_tax - ind_total)
+                # Tax there would be without any sale is not tax on the sales
+                on_sales = dict(
+                    debt=max(0.0, ind_debt_tax - (compute_slab_tax(
+                        assessable_other, dc, "individual") if dc else 0.0)),
+                    equity=ind_eq_tax, other=ind_other_tax)
                 pending[prev_fy + 1]    = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved)
-                pending_by_fy[prev_fy]  = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved)
+                pending_by_fy[prev_fy]  = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved,
+                                               on_sales=on_sales)
 
             prev_fy = fy
 
@@ -2260,6 +2342,8 @@ class Engine:
                 fd_tax_paid=fd_tax_this,
                 huf_transfer_in=huf_xfer_this,
                 fund_withdrawals=fund_details,
+                sales=_month_sales(p_fund_buckets, p_fund_navs, all_funds_map,
+                                   fund_details),
             ))
 
             # ══════════════════════════════════════════════════════════════════
@@ -2583,6 +2667,8 @@ class Engine:
                 windfall_huf=wf_h_this,
                 huf_transfer_in=huf_xfer_this if (cm == 4 and fy >= 2) else 0.0,
                 fund_withdrawals=h_fund_details,
+                sales=_month_sales(h_fund_buckets, p_fund_navs, all_funds_map,
+                                   h_fund_details),
             ))
 
         # ── Filter ────────────────────────────────────────────────────────────
@@ -2594,6 +2680,7 @@ class Engine:
             p_acc, h_acc, pending_by_fy, rebal_gains_by_fy,
             h_rebal_gains_by_fy, glide_costs_by_fy, acc_get,
         )
+        self._attach_sales(yearly, p_rows, h_rows)
 
         # ── Realised-gain ledger, for measurement only ────────────────────────
         # `p_acc`/`h_acc` carry gain_d/gain_e/gain_o per FY and are the only
@@ -2624,6 +2711,28 @@ class Engine:
         return p_rows, yearly, h_rows, h_yearly
 
     # ── Extracted from run(): LTCG harvesting ───────────────────────────
+
+    @staticmethod
+    def _attach_sales(yearly, p_rows, h_rows) -> None:
+        """Each year's sales, and each month's share of the tax on them.
+
+        Tax is worked out on a whole year, so a month carries the share that
+        its gains are of the year's gains of the same kind.
+        """
+        for purse, rows in (("personal", p_rows), ("huf", h_rows)):
+            months: Dict[int, List[MonthlyRow]] = {}
+            for r in rows:
+                months.setdefault(r.fy_year, []).append(r)
+            for y in yearly:
+                mine = months.get(y.year, [])
+                y.sales[purse] = _add_up([s for r in mine for s in r.sales])
+                for kind, tax in y.sales_tax.get(purse, {}).items():
+                    gains = [max(0.0, fsum(s.gain for s in r.sales
+                                           if s.fund_type == kind))
+                             for r in mine]
+                    total = fsum(gains)
+                    for r, g in zip(mine, gains):
+                        r.sales_tax[kind] = tax * g / total if total else 0.0
 
     def _equity_room(self, entity: str, fy: int, acc: dict) -> float:
         ec = self.state.get_equity_tax_chunk(fy, entity)
@@ -2825,12 +2934,14 @@ class Engine:
                     continue
                 if unrealised_gain <= remaining_budget:
                     harvest_total += unrealised_gain
+                    bk._note_sale(lot.units * nav, unrealised_gain)
                     new_lots.append(Lot(lot.units, nav, m))
                 else:
                     fraction = remaining_budget / unrealised_gain
                     harvest_units = lot.units * fraction
                     keep_units    = lot.units - harvest_units
                     harvest_total += remaining_budget
+                    bk._note_sale(harvest_units * nav, remaining_budget)
                     new_lots.append(Lot(harvest_units, nav, m))
                     if keep_units > 1e-12:
                         new_lots.append(Lot(keep_units, lot.purchase_nav, lot.purchase_month))
@@ -2924,6 +3035,10 @@ class Engine:
             huf_other_tax = (compute_ltcg_other_huf(ha["gain_o"], hoc, huf_debt_income, hdc)
                              if (hoc and hdc) else 0.0)
             huf_total_tax = huf_debt_tax + huf_eq_tax + huf_other_tax
+            huf_on_sales = dict(
+                debt=max(0.0, huf_debt_tax - (compute_slab_tax(
+                    huf_assessable_other, hdc, "huf") if hdc else 0.0)),
+                equity=huf_eq_tax, other=huf_other_tax)
 
             # Subtract top-up transferred to personal — that is not HUF's own income.
             ann_topup_h = a.get("topup_from_huf", 0.0)  # same FY's topup
@@ -2954,6 +3069,8 @@ class Engine:
                 other_income_personal=taxable_other + non_taxable_other,
                 march_trades={p: led[fy] for p, led
                               in self.harvest_ledger.items() if fy in led},
+                sales_tax={"personal": this_fy_pend.get("on_sales", {}),
+                           "huf": huf_on_sales},
             ))
 
         return yearly
