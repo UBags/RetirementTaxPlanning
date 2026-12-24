@@ -157,6 +157,19 @@ def test_harvest_sells_oldest_first_and_leaves_units_under_a_year():
     assert new.total_units == 10
 
 
+def test_harvest_looks_past_an_account_with_new_units():
+    """New money in the cheapest account used to stop the whole fund, and a
+    year's tax-free room went unused."""
+    b, done = FolioSet(threshold=.1, max_cohorts=3), {}
+    b.invest(10.0, 1.0, 1)
+    b.invest(19.0, 1.9, 20)                         # opens a second account
+    assert b.order == ["F1", "F2"]
+    assert harvest({"a": b}, {"a": 2.0}, ["a"], 4.0, 25, 12, done) == (
+        pytest.approx(4.0))
+    assert b.folios["F1"].total_units == pytest.approx(6.0)
+    assert b.folios["F2"].total_units == pytest.approx(10.0)
+
+
 def test_harvest_passes_on_what_a_fund_cannot_use():
     a, b = fund((10, 1.9, 1)), fund((10, 1.0, 1))       # gains of 1 and 10
     done = {}

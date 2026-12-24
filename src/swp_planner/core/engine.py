@@ -736,19 +736,22 @@ def _sell_ripe(bk: "FolioSet", nav: float, month: int, min_months: int,
                gain: float, value: float) -> Tuple[float, float]:
     """Sell from one fund until `gain` is realised or `value` is sold.
 
-    Oldest units first, stopping at any under `min_months` old. Returns the
-    value sold and the gain in it.
+    Oldest units first in each folio, passing over folios whose next units
+    are under `min_months` old. Returns the value sold and the gain in it.
     """
     sold = used = 0.0
     while gain - used > 1e-7 and value - sold > 1e-7:
-        lots = bk.folios[bk.pick_for_cash(nav)].lots
-        if not lots or month - lots[0].purchase_month < min_months:
+        ripe = [f for f in bk.order if bk.folios[f].lots
+                and month - bk.folios[f].lots[0].purchase_month >= min_months]
+        if not ripe:
             break
+        folio = min(ripe, key=lambda f: bk.gain_fraction(f, nav))
+        lots = bk.folios[folio].lots
         v, g = lots[0].units * nav, 1.0 - lots[0].purchase_nav / nav
         v = min(v, value - sold)
         if g > 1e-9:
             v = min(v, (gain - used) / g)
-        pr, gn = bk.redeem(v, nav)
+        pr, gn = bk.redeem(v, nav, folio)
         if pr + gn <= 0.0:
             break                               # too small to sell
         sold += pr + gn
