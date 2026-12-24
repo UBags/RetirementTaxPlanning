@@ -113,7 +113,7 @@ class PersonalMonthlyChart(ChartWindow):
         "Corpus Over Time",
         "Monthly Withdrawals (Debt vs Equity)",
         "Principal vs Gain per Month",
-        "Tax & HUF Transfer Events",
+        "Tax Paid each April",
     ]
 
     def __init__(self, rows, parent=None):
@@ -183,14 +183,11 @@ class PersonalMonthlyChart(ChartWindow):
             april_rows = [r for r in rows if r.calendar_month == 4 and r.fy_year >= 2]
             fy_labels = [f"FY{r.fy_year}" for r in april_rows]
             tax_vals   = [r.ind_tax_paid   for r in april_rows]
-            xfer_vals  = [r.huf_transfer_in for r in april_rows]
             x = range(len(april_rows))
-            w = 0.35
-            ax.bar([xi - w/2 for xi in x], tax_vals,  w, label="Ind Tax Paid",   color=COLOURS[2], alpha=0.85)
-            ax.bar([xi + w/2 for xi in x], xfer_vals, w, label="HUF Transfer",   color=COLOURS[1], alpha=0.85)
+            ax.bar(x, tax_vals, 0.6, label="Ind Tax Paid", color=COLOURS[2], alpha=0.85)
             ax.set_xticks(list(x))
             ax.set_xticklabels(fy_labels, rotation=45, fontsize=8)
-            ax.set_title("April Events: Tax Paid & HUF Transfer (by FY)", fontweight="bold")
+            ax.set_title("Tax Paid each April (by FY)", fontweight="bold")
             ax.set_ylabel("Rs Lakhs")
             ax.legend(fontsize=9)
             ax.grid(axis="y", alpha=0.3)
@@ -358,7 +355,7 @@ class HUFMonthlyChart(ChartWindow):
         "HUF Corpus Over Time",
         "HUF Monthly Withdrawals",
         "HUF Principal vs Gain",
-        "HUF Transfer Inflows",
+        "HUF Windfalls",
     ]
 
     def __init__(self, rows, parent=None):
@@ -411,18 +408,15 @@ class HUFMonthlyChart(ChartWindow):
             ax.legend(fontsize=9)
 
         elif v == 3:
-            inflow_rows = [r for r in rows if r.huf_transfer_in > 0 or r.windfall_huf > 0]
+            inflow_rows = [r for r in rows if r.windfall_huf > 0]
             fy_labels = [f"FY{r.fy_year}\n{r.calendar_year}-{r.calendar_month:02d}"
                          for r in inflow_rows]
             x = range(len(inflow_rows))
-            w = 0.35
-            ax.bar([xi - w/2 for xi in x], [r.huf_transfer_in for r in inflow_rows],
-                   w, label="Tax Saving Transfer", color=COLOURS[1], alpha=0.85)
-            ax.bar([xi + w/2 for xi in x], [r.windfall_huf for r in inflow_rows],
-                   w, label="Windfall", color=COLOURS[4], alpha=0.85)
+            ax.bar(x, [r.windfall_huf for r in inflow_rows],
+                   0.6, label="Windfall", color=COLOURS[4], alpha=0.85)
             ax.set_xticks(list(x))
             ax.set_xticklabels(fy_labels, rotation=45, fontsize=7)
-            ax.set_title("HUF Inflows: Transfers & Windfalls", fontweight="bold")
+            ax.set_title("HUF Windfalls", fontweight="bold")
             ax.legend(fontsize=9)
 
         ax.set_xlabel("Month #" if v != 3 else "Event")

@@ -204,25 +204,15 @@ def test_aggregate_matches_per_fund_huf(scenario):
 
 
 def test_no_cash_moves_from_personal_to_the_huf(scenario):
-    """
-    Phase 3 removed the transfer: the tax saving stays in the personal
-    corpus. `huf_transfer_in` must therefore be zero in every month.
-
-    This replaces test_transfer_recorded_equals_transfer_reported, which
-    reconciled the transfer against tax_saved. With nothing transferred that
-    test passed vacuously -- it skipped every row on `moved <= 1e-9`. A test
-    that passes because it examines nothing is a hole, not a guard.
-    """
+    """The tax saving stays in the personal corpus, so an HUF that is given
+    no windfall never holds anything."""
     label, state = scenario
-    p_rows, _yearly, _h, _hy = _run(state)
-
-    moved = [(r.fy_year, r.huf_transfer_in) for r in p_rows
-             if abs(r.huf_transfer_in) > 1e-9]
-    assert not moved, (
-        f"{label}: {len(moved)} month(s) moved cash from personal into the "
-        f"HUF. Phase 3 removed the transfer; the saving stays where it is. "
-        f"First few: {moved[:5]}"
-    )
+    s = copy.deepcopy(state)
+    s.windfalls = [w for w in s.windfalls if w.target != "huf"]
+    _p, yearly, _h, _hy = _run(s)
+    assert any(y.tax_saved > 0 for y in yearly), f"{label}: nothing to move"
+    held = [(y.year, _huf(y)) for y in yearly if abs(_huf(y)) > 1e-9]
+    assert not held, f"{label}: money reached the HUF: {held[:5]}"
 
 
 def test_no_entity_holds_negative_corpus(scenario):

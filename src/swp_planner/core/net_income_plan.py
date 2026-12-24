@@ -283,7 +283,7 @@ def project_plan(state, auto_transition: bool = True, **engine_kwargs):
     any year that could not be met.
 
     state.annual_requirements is read as a NET target -- cash the plan must
-    leave in hand after tax and after the transfer into the HUF, which is
+    leave in hand after tax, which is
     what the engine reports as net_cash_total. Targets are pro-rated for a
     short FY1 exactly as every other annual figure is.
 

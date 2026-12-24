@@ -26,11 +26,10 @@ on s0_1chunk.
 THE IDENTITY
 ------------
 Everything redeemed from the personal corpus in a financial year goes to
-exactly three places -- the user, the tax authority, or the HUF:
+exactly two places -- the user or the tax authority:
 
     sum(monthly wd)  ==  cash reaching the user
                        + sum(monthly ind_tax_paid)
-                       + sum(monthly huf_transfer_in)
 
 and the cash reaching the user is what net_cash_personal reports, less the two
 components that never came out of this corpus:
@@ -82,10 +81,7 @@ def test_every_redemption_is_reported_as_a_withdrawal(scenario):
     both sides of this check, which is why it passed while tax was charged
     twice; test_conservation.py::test_tax_costs_the_corpus_once sees it.
 
-    Transfers are likewise inside wd, though that cannot be verified from the
-    current fixtures because Phase 3 drove huf_transfer_in to zero everywhere.
-    If a transfer ever returns and is NOT inside wd, this test fails -- which is
-    the right outcome, since it would mean a new outflow path exists.
+    If a new outflow path ever appears and is NOT inside wd, this test fails.
 
     This check is deliberately weak on its own: both sides come from the same
     accumulators, so it verifies monthly/yearly consistency and little else.

@@ -862,7 +862,7 @@ def run_monte_carlo(
         for fy in range(1, MC_FIXED_HORIZON + 1)])
 
     # ── HUF absolute cash flows (do NOT scale by simulated corp_p) ───────────
-    # HUF inflows and outflows are POLICY-FIXED (tax-savings transfers, windfall,
+    # HUF inflows and outflows are POLICY-FIXED (windfall,
     # scheduled WD) and must not be expressed as a fraction of the simulated
     # personal corpus.  The original fractional approach caused a catastrophic
     # explosion when the personal corpus approached zero (denominator = 1.0 guard
@@ -875,7 +875,7 @@ def run_monte_carlo(
     # huf_inflow[fi]   : new money entering HUF in FY fi
     #   = det_huf_corp[fi] - det_huf_corp[fi-1]*(1+mu_det[fi]) + det_huf_wd[fi]
     #   This is the model-consistent inflow regardless of source
-    #   (tax-savings transfer, windfall, etc.).
+    #   (windfall, etc.).
     #   Clamped to ≥ 0 (tiny negatives arise from monthly-vs-annual compounding).
     det_huf_wd = np.array([
         sum(r.wd_debt + r.wd_equity + r.wd_other for r in h_mon if r.fy_year == fy)
@@ -937,7 +937,7 @@ def run_monte_carlo(
 
         # ── HUF ──────────────────────────────────────────────────────────────
         # HUF grows at the same simulated return, receives fixed absolute
-        # inflows (tax savings transferred + windfall), pays fixed scheduled WD.
+        # inflows (windfalls), pays fixed scheduled WD.
         corp_h = corp_h * (np.float32(1.0) + r) + huf_inflow32[fi]
         # Top up personal shortfall from HUF (mirrors engine logic)
         huf_topup = np.minimum(shortfall, np.maximum(np.float32(0.0),

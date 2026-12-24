@@ -235,3 +235,12 @@ def test_a_shared_heading_spans_exactly_its_columns(qtbot):
         assert band == h.band(mine[0])
         assert band.left() == h.sectionViewportPosition(mine[0])
         assert band.width() == sum(h.sectionSize(i) for i in mine)
+
+
+def test_nothing_says_money_moves_to_the_huf(qtbot):
+    monthly, huf, combined, _, yearly, gui = tables(plan())
+    for t in (monthly, huf, combined, gui.build_annual_table(yearly, "huf")):
+        assert not any("Transfer" in h for h in headings(t))
+        # No year is singled out: the first column has no warning on it
+        assert not any("64(2)" in t.item(i, 0).toolTip()
+                       for i in range(t.rowCount()))

@@ -108,7 +108,6 @@ CLR_TAX    = QColor("#fce8e8")
 CLR_CASH   = QColor("#fff3cd")
 CLR_HUF    = QColor("#e8d5f5")
 CLR_ALT    = QColor("#f5f5f5")
-CLR_XFER   = QColor("#d5f5e3")
 
 
 def _ro_item(text: str, bg: Optional[QColor] = None) -> QTableWidgetItem:
@@ -163,20 +162,16 @@ MONTHLY_VALUES = {
     "Principal Other":    lambda r: r.principal_other,
     "Gain Other":         lambda r: r.gain_other,
     "Ind Tax Paid (Apr)": lambda r: r.ind_tax_paid,
-    "HUF Transfer (Apr)": lambda r: r.huf_transfer_in,
     "FD Tax Benchmark":   lambda r: r.fd_tax_paid,
     "Corpus Debt End":    lambda r: r.corpus_debt_end,
     "Corpus Eq End":      lambda r: r.corpus_equity_end,
     "Corpus Other End":   lambda r: r.corpus_other_end,
     "Windfall Personal":  lambda r: r.windfall_personal,
-    "HUF Transfer In":    lambda r: r.huf_transfer_in,
     "Windfall HUF":       lambda r: r.windfall_huf,
 }
-_HUF_ONLY = ("HUF Transfer In", "Windfall HUF")
-PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in _HUF_ONLY]
+PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c != "Windfall HUF"]
 HUF_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in (
-    "Ind Tax Paid (Apr)", "HUF Transfer (Apr)", "FD Tax Benchmark",
-    "Windfall Personal")]
+    "Ind Tax Paid (Apr)", "FD Tax Benchmark", "Windfall Personal")]
 
 # Column -> the kind of fund its sales are of
 SOLD_COLS = {f"{tax}{kind} Sold": kind.lower()
@@ -693,15 +688,14 @@ class ExpandableMonthlyTable(QTableWidget):
             toggle_item.setBackground(base_bg or QColor("white"))
         self.setItem(tr, 0, toggle_item)
 
-        april = {"Ind Tax Paid (Apr)": CLR_TAX, "FD Tax Benchmark": CLR_TAX,
-                 "HUF Transfer (Apr)": CLR_XFER, "HUF Transfer In": CLR_XFER}
+        april = ("Ind Tax Paid (Apr)", "FD Tax Benchmark")
         for j, (c, v) in enumerate(zip(
                 self.cols, _cells(self.cols, MONTHLY_VALUES, row))):
             if j == 0:
                 continue
             bg = base_bg
             if is_april and c in april:
-                bg = april[c]
+                bg = CLR_TAX
             elif c.startswith("Windfall") and MONTHLY_VALUES[c](row) > 0:
                 bg = CLR_CASH
             item = _ro_item(v, bg)
@@ -864,63 +858,14 @@ def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
         item.setFont(font)
         t.setHorizontalHeaderItem(j, item)
 
-    # HUF clubbing risk threshold: flag years where HUF net income > personal net income
-    # (simplified proxy — real 64(2) is about income from assets transferred to HUF)
-    CLUBBING_TIP = (
-        "Section 64(2) — HUF Clubbing Provision\n\n"
-        "If you (the karta) transfer personal assets to the HUF without adequate\n"
-        "consideration, the income from those assets is CLUBBED back into YOUR\n"
-        "personal income for tax purposes — defeating the purpose of the HUF structure.\n\n"
-        "This year is flagged because the HUF corpus is growing significantly from\n"
-        "tax-saving transfers (which originate from YOUR personal tax savings).\n"
-        "The IT department may treat these as 'indirect transfers' and club the\n"
-        "resulting HUF income with your income.\n\n"
-        "MITIGATION STRATEGIES:\n"
-        "1. Ensure all HUF contributions are via genuine HUF income (gifts from\n"
-        "   non-members, ancestral property income) — NOT from your personal savings.\n"
-        "2. Obtain a formal valuation & legal opinion that the tax-saving diversion\n"
-        "   is HUF income earned through the SWP structure, not a personal transfer.\n"
-        "3. Maintain clean documentation: board of karta resolutions, HUF bank\n"
-        "   account statements separate from personal accounts.\n"
-        "4. Consult a CA specialising in HUF matters to structure contributions\n"
-        "   so they qualify as HUF income rather than transferred assets.\n\n"
-        "Seek professional advice — this is a flag for review, not a definitive finding."
-    )
-
     for i, row in enumerate(rows):
-        # Detect clubbing risk.  Two triggers:
-        #   (A) ORIGINATION: ratio crosses 15% THIS year (was below last year).
-        #       This catches pure windfalls that push HUF over the threshold
-        #       even when tax_saved happens to be zero in that year.
-        #   (B) ONGOING: ratio already above 15% AND tax_saved > 0 this year,
-        #       meaning fresh transfers are still flowing into an already-
-        #       disproportionate HUF, compounding the clubbing exposure.
-        huf_total  = row.corpus_debt_huf + row.corpus_equity_huf + row.corpus_other_huf
-        pers_total = (row.corpus_debt_personal + row.corpus_equity_personal +
-                      row.corpus_other_personal)
-        ratio_now  = (huf_total / pers_total) if pers_total > 0 else 0.0
-
-        if i > 0:
-            prev = rows[i - 1]
-            prev_huf   = prev.corpus_debt_huf + prev.corpus_equity_huf + prev.corpus_other_huf
-            prev_pers  = (prev.corpus_debt_personal + prev.corpus_equity_personal +
-                          prev.corpus_other_personal)
-            ratio_prev = (prev_huf / prev_pers) if prev_pers > 0 else 0.0
-        else:
-            ratio_prev = 0.0
-
-        threshold_crossed = (ratio_now > 0.15 and ratio_prev <= 0.15)
-        ongoing_transfers = (ratio_now > 0.15 and row.tax_saved > 0)
-        clubbing_risk = (which != "personal"
-                         and (threshold_crossed or ongoing_transfers))
-
         for j, c in enumerate(cols):
             v = c.value(row)
             item = _ro_item(v if isinstance(v, str) else _fmt(v), c.colour)
-            bold = item.font()
-            bold.setBold(True)
             if c.name == "Tax Saved" and v > 0:
-                item.setFont(bold)
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
                 item.setForeground(QColor("#27ae60"))
             if c.sale:
                 purse, kind = c.sale
@@ -930,17 +875,6 @@ def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
                     row.sales_tax.get(purse, {}).get(kind, 0.0)))
             elif c.cell_tip:
                 item.setToolTip(c.cell_tip(row))
-
-            # Clubbing risk: colour FY Year cell red, with the reason on hover
-            if j == 0 and clubbing_risk:
-                item.setBackground(QColor("#fdecea"))
-                item.setForeground(QColor("#c0392b"))
-                item.setFont(bold)
-                item.setToolTip(CLUBBING_TIP)
-
-            # Also highlight HUF corpus columns red when risk is flagged
-            if clubbing_risk and c.colour == CLR_HUF:
-                item.setBackground(QColor("#fdecea"))
 
             t.setItem(i, j, item)
 
@@ -1593,7 +1527,7 @@ class MainWindow(QMainWindow):
         hdr = QHBoxLayout()
         hdr.addWidget(QLabel(
             f"Personal SWP - {len(p_monthly)} months (FY 1-{self.state.horizon}).  "
-            "April rows: red = tax paid, green = HUF transfer.  All amounts Rs Lakhs."))
+            "April rows: red = tax paid.  All amounts Rs Lakhs."))
         hdr.addStretch()
         hdr.addWidget(_chart_btn("Show Chart", lambda: self._show_chart_pm(p_monthly)))
         hdr_w = QWidget(); hdr_w.setLayout(hdr)
@@ -1615,7 +1549,7 @@ class MainWindow(QMainWindow):
         # ── HUF Monthly ──
         hdr3 = QHBoxLayout()
         hdr3.addWidget(QLabel(
-            f"HUF - {len(h_monthly)} months.  April rows show transfer-in (green).  Rs Lakhs."))
+            f"HUF - {len(h_monthly)} months.  All amounts Rs Lakhs."))
         hdr3.addStretch()
         hdr3.addWidget(_chart_btn("Show Chart", lambda: self._show_chart_hm(h_monthly)))
         hdr3_w = QWidget(); hdr3_w.setLayout(hdr3)

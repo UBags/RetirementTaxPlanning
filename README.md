@@ -237,7 +237,6 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `Principal Debt/Equity/Other` | Principal component of withdrawal |
 | `Gain Debt/Equity/Other` | Gain component of withdrawal (taxable) |
 | `Ind Tax Paid (Apr)` | Tax paid in April (FY-end settlement) |
-| `HUF Transfer (Apr)` | Amount transferred from HUF in April |
 | `FD Tax Benchmark` | Equivalent tax if invested in FD |
 | `Corpus Debt/Eq/Other End` | Corpus at end of month |
 | `Windfall Personal` | Windfall received this month |

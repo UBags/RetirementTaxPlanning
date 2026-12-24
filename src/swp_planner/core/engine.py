@@ -954,7 +954,6 @@ class MonthlyRow:
     windfall_huf: float = 0.0
 
     ind_tax_paid: float = 0.0
-    huf_transfer_in: float = 0.0
     fd_tax_paid: float = 0.0
 
     # Per-fund breakdown (populated by Engine when per-fund tracking is active)
@@ -1704,7 +1703,7 @@ class Engine:
 
         # ── HUF per-fund FIFO buckets ─────────────────────────────────────────
         # HUF starts with empty buckets (no initial corpus).
-        # Corpus grows exclusively from annual tax-savings transfers and windfalls.
+        # Its money comes only from windfalls.
         # Per-fund NAVs are shared with personal (same funds, same compounding rate).
         # This ensures HUF follows the identical allocation, rebalancing, and
         # glide-path transitions as the personal corpus.
@@ -2040,17 +2039,17 @@ class Engine:
 
             # ── April tax event ───────────────────────────────────────────────
             # Reporting only: last year's liability, settled this April.
-            ind_tax_this = fd_tax_this = huf_xfer_this = 0.0
+            ind_tax_this = fd_tax_this = 0.0
             if cm == 4 and fy >= 2:
                 pend = pending.get(fy, {})
                 if pend:
                     raw_ind_tax   = pend["ind_tax"]
                     fd_tax_this   = pend["fd_tax"]
-                    # Phase 3: no transfer. The tax saving stays in the
+                    # Nothing moves to the HUF: income on money you give it
+                    # is taxed as yours (s.64(2)). The tax saving stays in the
                     # personal corpus, which is where the money already is —
                     # tax not paid is simply tax not withdrawn. tax_saved and
                     # fd_tax_benchmark survive as reported comparisons only.
-                    huf_xfer_this = 0.0
 
                     # NOTHING IS REDEEMED HERE. The solver already draws the
                     # tax as part of the year's withdrawal: net cash is
@@ -2343,7 +2342,6 @@ class Engine:
                 windfall_personal=wf_p_this,
                 ind_tax_paid=ind_tax_this,
                 fd_tax_paid=fd_tax_this,
-                huf_transfer_in=huf_xfer_this,
                 fund_withdrawals=fund_details,
                 sales=_month_sales(p_fund_buckets, p_fund_navs, all_funds_map,
                                    fund_details),
@@ -2473,10 +2471,8 @@ class Engine:
                         h_equity = FIFOBucket(); h_equity.invest(_h_agg_e, h_nav_e, m)
                         h_other  = FIFOBucket(); h_other.invest(_h_agg_o,  h_nav_o, m)
 
-            # ── HUF inflows (April transfer + windfall) ───────────────────────
+            # ── HUF inflows (windfall) ────────────────────────────────────────
             huf_inflow = 0.0
-            if cm == 4 and fy >= 2:
-                huf_inflow += huf_xfer_this
 
             wf_h_this = 0.0
             if fy <= horizon and fy not in seen_h_fy:
@@ -2668,7 +2664,6 @@ class Engine:
                 corpus_debt_end=h_cd_e, corpus_equity_end=h_ce_e,
                 corpus_other_end=h_co_e,
                 windfall_huf=wf_h_this,
-                huf_transfer_in=huf_xfer_this if (cm == 4 and fy >= 2) else 0.0,
                 fund_withdrawals=h_fund_details,
                 sales=_month_sales(h_fund_buckets, p_fund_navs, all_funds_map,
                                    h_fund_details),
