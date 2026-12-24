@@ -120,26 +120,29 @@ def tables(s):
     personal, yearly, huf, *_ = project_plan(s)
     return (gui.build_monthly_table(personal, "personal"),
             gui.build_monthly_table(huf, "huf"),
-            gui.build_yearly_table(yearly), personal, yearly, gui)
+            gui.build_annual_table(yearly, "combined"), personal, yearly, gui)
 
 
 def headings(t):
-    return [t.horizontalHeaderItem(j).text() for j in range(t.columnCount())]
+    """Each heading, with the one it shares with its neighbours in front."""
+    groups = getattr(t.horizontalHeader(), "groups", [""] * t.columnCount())
+    names = [t.horizontalHeaderItem(j).text() for j in range(t.columnCount())]
+    return [f"{g}: {n}" if g else n for g, n in zip(groups, names)]
 
 
 def test_other_columns_only_when_such_funds_are_held(qtbot):
     for kinds, there in (((), False), (("other",), True)):
         monthly, huf, annual, *_ = tables(plan(*kinds))
         for t in (monthly, huf, annual):
-            assert any("Other" in h for h in headings(t)) == there
+            assert any("Other Sold" in h for h in headings(t)) == there
             assert not any("?" in h for h in headings(t))
-            assert any(h.startswith("Equity Sold") for h in headings(t))
+            assert any("Equity Sold" in h for h in headings(t))
     s = plan("other")                        # gold, but no money in the HUF
     s.windfalls, s.huf_withdrawal_chunks = [], []
     _, huf, annual, *_ = tables(s)
     assert not any("Other" in h for h in headings(huf))
-    assert "Corpus Other (Personal)" in headings(annual)
-    assert "Corpus Other (HUF)" not in headings(annual)
+    assert "Personal: Corpus Other" in headings(annual)
+    assert "HUF: Corpus Other" not in headings(annual)
 
 
 def test_pointing_at_a_cell_lists_funds_and_units(qtbot):
@@ -152,10 +155,10 @@ def test_pointing_at_a_cell_lists_funds_and_units(qtbot):
         assert s.fund_name in tip and f"{s.units:,.3f}" in tip
     names = headings(annual)
     i = next(i for i, y in enumerate(yearly) if y.sales_tax["personal"]["debt"])
-    tip = annual.item(i, names.index("Tax on Debt Sold (Personal)")).toolTip()
+    tip = annual.item(i, names.index("Personal: Tax on Debt Sold")).toolTip()
     sold = [s for s in yearly[i].sales["personal"] if s.fund_type == "debt"]
     assert all(s.fund_name in tip for s in sold) and "Units sold" in tip
-    assert annual.item(i, names.index("Tax Personal (L)")).text() == (
+    assert annual.item(i, names.index("Personal: Tax")).text() == (
         f"{yearly[i].tax_personal:,.2f}")
 
 
@@ -175,5 +178,60 @@ def test_csv_has_every_column_and_the_same_figures(qtbot):
                    gui._personal_monthly_rows(personal)[3]))
     assert row["Corpus Other End"] == "0.00"
     assert row["Debt Sold"] == gui._fmt(gui.sold(personal[3].sales, "debt"))
-    row = dict(zip(gui.YEARLY_COLS, gui._yearly_rows(yearly)[3]))
-    assert row["Tax Personal (L)"] == gui._fmt(yearly[3].tax_personal)
+    for which, col in (("personal", "Tax"), ("combined", "Personal: Tax")):
+        names, rows = gui._annual_csv(which, yearly)
+        assert dict(zip(names, rows[3]))[col] == gui._fmt(yearly[3].tax_personal)
+
+
+def test_each_purse_has_its_own_annual_table(qtbot):
+    _, _, combined, _, yearly, gui = tables(plan())
+    mine, huf = (headings(gui.build_annual_table(yearly, w))
+                 for w in ("personal", "huf"))
+    assert not any("HUF" in h for h in mine + huf)
+    assert "Tax Saved" in mine and "Tax Saved" not in huf
+    assert gui._annual_csv("personal", yearly) != gui._annual_csv("huf", yearly)
+    both = combined.horizontalHeader().groups
+    order = [g for i, g in enumerate(both) if g and g != both[i - 1]]
+    assert order == ["Personal", "HUF", "Total Personal Taxable Income",
+                     "Net Cash"]
+    assert headings(combined)[-11:] == [
+        "Other Non-taxable Income", "Other Taxable Income",
+        "Total Personal Taxable Income: Equity Income",
+        "Total Personal Taxable Income: Debt Income",
+        "Total Personal Taxable Income: Total", "Total Tax Paid",
+        "Net Cash: Personal", "Net Cash: HUF", "Net Cash: Total",
+        "FD Tax Benchmark", "Tax Saved"]
+
+
+def test_income_columns_match_the_sales_and_the_tax(qtbot):
+    s = plan("equity", "other")
+    _, yearly, *_ = project_plan(s)
+    for y in yearly:
+        for purse in ("personal", "huf"):
+            got = y.income[purse]
+            for kind in ("debt", "equity", "other"):
+                assert got[kind] == pytest.approx(
+                    fsum(x.gain for x in y.sales[purse] if x.fund_type == kind),
+                    abs=1e-6)
+        if y.year > 1:
+            other, months = s.personal_income, 12
+            assert y.income["personal"]["taxable"] == pytest.approx(
+                other.taxable(y.year, months))
+            assert y.income["personal"]["non_taxable"] == pytest.approx(
+                other.non_taxable(y.year, months))
+            assert y.income["personal"]["assessable"] == pytest.approx(
+                other.assessable(y.year, months, "individual"))
+
+
+def test_a_shared_heading_spans_exactly_its_columns(qtbot):
+    t = tables(plan())[2]
+    qtbot.addWidget(t)
+    t.resize(4000, 400)
+    t.show()
+    h = t.horizontalHeader()
+    for name in ("Personal", "HUF", "Net Cash"):
+        mine = [i for i, g in enumerate(h.groups) if g == name]
+        band = h.band(mine[1])
+        assert band == h.band(mine[0])
+        assert band.left() == h.sectionViewportPosition(mine[0])
+        assert band.width() == sum(h.sectionSize(i) for i in mine)

@@ -1004,6 +1004,9 @@ class YearSummary:
     #: purse -> one FundSale per fund, and purse -> fund type -> tax on them
     sales: Dict[str, List[FundSale]] = field(default_factory=dict)
     sales_tax: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: purse -> the year's income: other income as received ("taxable",
+    #: "non_taxable") and as taxed ("assessable"), and the gains by fund type
+    income: Dict[str, Dict[str, float]] = field(default_factory=dict)
 
 
 # ─── Engine ───────────────────────────────────────────────────────────────────
@@ -3071,6 +3074,14 @@ class Engine:
                               in self.harvest_ledger.items() if fy in led},
                 sales_tax={"personal": this_fy_pend.get("on_sales", {}),
                            "huf": huf_on_sales},
+                income={purse: dict(taxable=cash, non_taxable=free,
+                                    assessable=taxed, debt=acc["gain_d"],
+                                    equity=acc["gain_e"], other=acc["gain_o"])
+                        for purse, cash, free, taxed, acc in (
+                            ("personal", taxable_other, non_taxable_other,
+                             assessable_other, a),
+                            ("huf", huf_taxable_other, huf_nontax_other,
+                             huf_assessable_other, ha))},
             ))
 
         return yearly

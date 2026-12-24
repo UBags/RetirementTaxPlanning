@@ -206,7 +206,7 @@ class PersonalAnnualChart(ChartWindow):
         "Corpus Growth (Debt + Equity)",
         "Net Cash Available per Year",
         "Tax: Personal vs FD Benchmark",
-        "Tax Saved to HUF per Year",
+        "Tax Saved per Year",
         "Corpus + Net Cash Overview",
     ]
 
@@ -248,9 +248,6 @@ class PersonalAnnualChart(ChartWindow):
         elif v == 1:
             ax.bar(yrs, [r.net_cash_personal for r in rows],
                    color=COLOURS[1], alpha=0.85, label="Personal Net Cash")
-            ax.plot(yrs, [r.net_cash_total for r in rows],
-                    color=COLOURS[2], linewidth=2, marker="o", markersize=4,
-                    label="Total Net Cash (incl HUF)")
             ax.set_title("Net Cash Available per Year", fontweight="bold")
             ax.legend(fontsize=9)
 
@@ -274,7 +271,7 @@ class PersonalAnnualChart(ChartWindow):
             ax.plot(yrs, [sum(r2.tax_saved for r2 in rows[:i+1]) for i, _ in enumerate(rows)],
                     color=COLOURS[2], linewidth=2, marker="o", markersize=3,
                     label="Cumulative Saved")
-            ax.set_title("Annual Tax Saved (diverted to HUF)", fontweight="bold")
+            ax.set_title("Annual Tax Saved vs FD", fontweight="bold")
             ax2 = ax.twinx()
             ax2.plot(yrs, [sum(r2.tax_saved for r2 in rows[:i+1]) for i, _ in enumerate(rows)],
                      color=COLOURS[2], linewidth=2)
@@ -321,6 +318,36 @@ class PersonalAnnualChart(ChartWindow):
         ax.set_ylabel("Rs Lakhs")
         ax.grid(alpha=0.3)
         ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:.1f}"))
+        self._draw()
+
+
+# ── HUF Annual Chart ──────────────────────────────────────────────────────────
+
+class HUFAnnualChart(ChartWindow):
+    """Corpus, and cash with tax, side by side."""
+
+    def __init__(self, rows, parent=None):
+        super().__init__("HUF Annual Summary – Chart View", parent)
+        yrs = [r.year for r in rows]
+        left, right = self.fig.add_subplot(121), self.fig.add_subplot(122)
+        stacks = [([r.corpus_debt_huf for r in rows], "Debt", COLOURS[0]),
+                  ([r.corpus_equity_huf for r in rows], "Equity", COLOURS[1]),
+                  ([r.corpus_other_huf for r in rows], "Other", "#e67e22")]
+        stacks = [x for x in stacks if max(x[0], default=0) > .01] or stacks[:1]
+        left.stackplot(yrs, *[x[0] for x in stacks],
+                       labels=[x[1] for x in stacks],
+                       colors=[x[2] for x in stacks], alpha=0.8)
+        left.set_title("HUF Corpus", fontweight="bold")
+        right.bar(yrs, [r.net_cash_huf for r in rows], color=COLOURS[1],
+                  alpha=0.85, label="Net Cash")
+        right.plot(yrs, [r.tax_huf for r in rows], color=COLOURS[2],
+                   linewidth=2, marker="o", markersize=3, label="Tax")
+        right.set_title("HUF Net Cash and Tax", fontweight="bold")
+        for ax in (left, right):
+            ax.legend(fontsize=8)
+            ax.set_xlabel("FY Year")
+            ax.set_ylabel("Rs Lakhs")
+            ax.grid(alpha=0.3)
         self._draw()
 
 

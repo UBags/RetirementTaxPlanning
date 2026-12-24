@@ -256,22 +256,22 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `Gain` | Gain component |
 | `Corpus End` | Fund corpus at end of month |
 
-### `*_Personal_Annual_Summary.csv` / `*_HUF_Annual_Summary.csv`
-30 rows (one per financial year), 15 columns.
+### `*_Personal_Annual_Summary.csv` / `*_HUF_Annual_Summary.csv` / `*_Combined_Annual_Summary.csv`
+One row per financial year, amounts in ₹ lakhs. The first two hold one purse
+each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 
 | Column | Description |
 |---|---|
-| `FY Year` | Financial year index (1–30) |
-| `Corpus Debt/Equity/Other (Personal)` | Year-end corpus by category, Personal |
-| `Corpus Debt/Equity/Other (HUF)` | Year-end corpus by category, HUF |
-| `Tax Personal (L)` | Total personal tax for the year (₹ lakhs) |
-| `Tax HUF (L)` | Total HUF tax for the year |
-| `Net Cash Personal (L)` | Personal spendable cash (SWP - tax + topup) |
-| `SWP Cash Personal (L)` | Raw SWP withdrawal (before tax) |
-| `Net Cash HUF (L)` | HUF net cash |
-| `Net Cash Total (L)` | Combined household cash |
-| `FD Tax Benchmark (L)` | Benchmark: tax if all money were in FD |
-| `Tax Saved to HUF (L)` | Tax saved vs. benchmark due to HUF structure |
+| `FY Year` | Financial year index, from 1 |
+| `Corpus Debt/Equity/Other` | Year-end corpus by category |
+| `Debt/Equity/Other Sold`, `Tax on … Sold` | Units sold in the year and the tax on them |
+| `Tax` | All income tax of that purse for the year |
+| `Net Cash` | Spendable cash after tax |
+| `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
+| `Total Personal Taxable Income: …` | Gains by category, and their total with other taxable income after standard deductions |
+| `Total Tax Paid` | Personal + HUF tax |
+| `FD Tax Benchmark` | Personal tax if the starting corpus were in an FD |
+| `Tax Saved` | Benchmark less personal tax, if positive |
 
 ### `Fund_Metrics_Output.csv`
 742 rows (one per fund), 60 columns. Key columns:
@@ -576,7 +576,8 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **Overrides** | Advanced | Best chunk, return rate chunks, debt:equity split |
 | **Personal Monthly Table** | Main tab | 349-row monthly detail, Personal corpus |
 | **HUF Monthly Table** | Main tab | 349-row monthly detail, HUF corpus |
-| **Annual Summary Table** | Main tab | 30-row FY summary, both entities |
+| **Personal / HUF Annual Summary** | Main tab | One row per FY, one purse each |
+| **Annual Combined Summary** | Main tab | Both purses side by side, income, tax and net cash |
 
 **Show Chart** above any results table opens a non-modal Matplotlib window; this is the Annual Combined Summary's corpus view:
 

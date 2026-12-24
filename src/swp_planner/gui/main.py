@@ -13,6 +13,7 @@ Changes vs v2:
        {prefix}_Personal_Annual_Summary.csv
        {prefix}_HUF_Monthly.csv
        {prefix}_HUF_Annual_Summary.csv
+       {prefix}_Combined_Annual_Summary.csv
        {prefix}_Sensitivity.csv  (if sensitivity has been run)
   3. Each output table has a "Show Chart" button above it that opens a
      non-modal chart pop-up window (using matplotlib).
@@ -23,11 +24,12 @@ import json
 import subprocess
 import sys
 import traceback
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
-from PySide6.QtCore import QDate, QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QDate, QObject, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -118,7 +120,7 @@ def _ro_item(text: str, bg: Optional[QColor] = None) -> QTableWidgetItem:
 
 
 def _fmt(val: float, d: int = 2) -> str:
-    return f"{val:,.{d}f}"
+    return f"{round(val, d) + 0.0:,.{d}f}"        # + 0.0: never "-0.00"
 
 
 def _fund_choice() -> str:
@@ -199,135 +201,7 @@ FUND_DETAIL_COLS = [
 MARCH_TRADE_COLS = ["FY Year", "Purse", "Action", "Fund Name", "Amount (L)",
                     "Gain (L)"]
 
-YEARLY_VALUES = {
-    "FY Year":                  lambda r: str(r.year),
-    "Corpus Debt (Personal)":   lambda r: r.corpus_debt_personal,
-    "Corpus Equity (Personal)": lambda r: r.corpus_equity_personal,
-    "Corpus Other (Personal)":  lambda r: r.corpus_other_personal,
-    "Corpus Debt (HUF)":        lambda r: r.corpus_debt_huf,
-    "Corpus Equity (HUF)":      lambda r: r.corpus_equity_huf,
-    "Corpus Other (HUF)":       lambda r: r.corpus_other_huf,
-}
-# Column -> (purse, kind of fund)
-YEARLY_SOLD_COLS = {}
-for _purse in ("Personal", "HUF"):
-    for _col, _kind in SOLD_COLS.items():
-        _p, _name = _purse.lower(), f"{_col} ({_purse})"
-        YEARLY_SOLD_COLS[_name] = (_p, _kind)
-        YEARLY_VALUES[_name] = (
-            (lambda r, p=_p, k=_kind: r.sales_tax.get(p, {}).get(k, 0.0))
-            if _col.startswith("Tax") else
-            (lambda r, p=_p, k=_kind: sold(r.sales.get(p, []), k)))
-YEARLY_VALUES.update({
-    "Tax Personal (L)":         lambda r: r.tax_personal,
-    "Tax HUF (L)":              lambda r: r.tax_huf,
-    "Net Cash Personal (L)":    lambda r: r.net_cash_personal,
-    "Net Cash HUF (L)":         lambda r: r.net_cash_huf,
-    "Net Cash Total (L)":       lambda r: r.net_cash_total,
-    "FD Tax Benchmark (L)":     lambda r: r.fd_tax_benchmark,
-    "Tax Saved to HUF (L)":     lambda r: r.tax_saved,
-})
-YEARLY_COLS = list(YEARLY_VALUES)
-
 SENSITIVITY_COLS_BASE = ["FY Year"]
-
-# Tooltip text for each column in the annual summary table
-YEARLY_COL_TOOLTIPS = {
-    "FY Year": (
-        "Financial Year number.\n"
-        "FY 1 = the first April-March year starting from your investment date.\n"
-        "FY 30 = the final projection year."
-    ),
-    "Corpus Debt (Personal)": (
-        "End-of-year market value of your personal DEBT fund portfolio (Rs Lakhs).\n"
-        "Grows monthly at the portfolio return rate, reduced by monthly SWP withdrawals.\n"
-        "Uses strict FIFO lot tracking for gain calculations."
-    ),
-    "Corpus Equity (Personal)": (
-        "End-of-year market value of your personal EQUITY/ARBITRAGE fund portfolio (Rs Lakhs).\n"
-        "Grows monthly at the portfolio return rate, reduced by monthly SWP withdrawals.\n"
-        "LTCG taxed at flat 12.5% above the annual exemption limit."
-    ),
-    "Corpus Other (Personal)": (
-        "End-of-year market value of your personal OTHER fund portfolio (Rs Lakhs).\n"
-        "Includes Gold ETFs, International ETFs, and hybrid funds (35-65% equity).\n"
-        "LTCG taxed at flat 12.5% — NO ₹1.25L exemption, NO indexation."
-    ),
-    "Corpus Debt (HUF)": (
-        "End-of-year market value of the HUF's debt fund holdings (Rs Lakhs).\n"
-        "The HUF corpus is funded by:\n"
-        "  * Annual tax savings (FD benchmark tax - actual SWP tax) transferred each April\n"
-        "  * Any windfalls assigned to the HUF\n"
-        "Invested in the same debt:equity split as the personal SWP."
-    ),
-    "Corpus Equity (HUF)": (
-        "End-of-year market value of the HUF's equity fund holdings (Rs Lakhs).\n"
-        "HUF LTCG is first offset by any unused basic exemption (nil slab) before taxation."
-    ),
-    "Corpus Other (HUF)": (
-        "End-of-year market value of the HUF's 'other' fund holdings (Rs Lakhs).\n"
-        "Gold ETFs, International ETFs, etc. LTCG @12.5% flat, no exemption."
-    ),
-    "Tax Personal (L)": (
-        "Individual income tax liability FOR THIS FY (Rs Lakhs).\n"
-        "= Slab tax on (other taxable income + debt fund gains)\n"
-        "  + LTCG tax on equity gains above the annual exemption\n"
-        "  + LTCG tax on 'other' fund gains (12.5% flat, no exemption)\n"
-        "  + 4% health & education cess\n"
-        "  - 87A rebate (if total income <= exempt limit)\n"
-        "This tax is deducted from Net Cash Personal in the same year."
-    ),
-    "Tax HUF (L)": (
-        "HUF income tax liability for this FY (Rs Lakhs).\n"
-        "= Slab tax on (HUF other income + HUF debt gains)\n"
-        "  + LTCG on HUF equity gains, offset by unused basic exemption\n"
-        "  + 4% cess.  HUF has no 87A rebate."
-    ),
-    "Net Cash Personal (L)": (
-        "Cash available to the individual this year (Rs Lakhs).\n\n"
-        "Formula:\n"
-        "  + Annual SWP withdrawal (debt + equity)\n"
-        "  + Other taxable income (salary, interest, pension, rental)\n"
-        "  + Non-taxable income (tax-free interest, other non-taxable)\n"
-        "  - Tax saving diverted to HUF (= FD benchmark tax - SWP tax)\n"
-        "  - Individual income tax for this FY\n\n"
-        "Tax is deducted in the same year it accrues.\n"
-        "Note: From mid-year 2 onward, monthly SWP is split between debt\n"
-        "and equity in proportion to the current corpus value of each."
-    ),
-    "Net Cash HUF (L)": (
-        "Cash available from the HUF this year (Rs Lakhs).\n\n"
-        "Formula:\n"
-        "  + HUF annual withdrawal (from HUF SWP corpus)\n"
-        "  + HUF other taxable income + non-taxable income\n"
-        "  - HUF income tax for this FY"
-    ),
-    "Net Cash Total (L)": (
-        "Combined household cash available this year (Rs Lakhs).\n\n"
-        "= Net Cash Personal + Net Cash HUF\n\n"
-        "Total spendable amount across both entities after all taxes and HUF diversions."
-    ),
-    "FD Tax Benchmark (L)": (
-        "Tax you WOULD have paid if the same corpus were in a Fixed Deposit (Rs Lakhs).\n\n"
-        "FD income = Initial corpus (constant) x FD interest rate (per-year chunk)\n"
-        "FD tax = Slab tax on (FD income + other taxable income)\n\n"
-        "The FD corpus is held constant at the initial investment amount.\n"
-        "FD interest rates are user-configurable per time chunk.\n"
-        "The difference between this and Tax Personal is the annual tax saving."
-    ),
-    "Tax Saved to HUF (L)": (
-        "Tax saving vs FD benchmark, diverted into the HUF corpus (Rs Lakhs).\n\n"
-        "= max(0, FD Tax Benchmark - Tax Personal)\n\n"
-        "Transferred to HUF in April of the FOLLOWING financial year,\n"
-        "where it compounds. Shown in green as it is a structural benefit."
-    ),
-}
-
-
-YEARLY_COL_TOOLTIPS.update({
-    c: SOLD_TAX_TIP if c.startswith("Tax") else SOLD_TIP
-    for c in YEARLY_SOLD_COLS})
-
 
 # ── Shared by the tables and the CSVs ─────────────────────────────────────────
 def _cells(cols: list, values: dict, row) -> list:
@@ -337,14 +211,11 @@ def _cells(cols: list, values: dict, row) -> list:
 
 def _shown(cols: list, values: dict, rows: list) -> list:
     """`cols` without the gold, silver and similar ones, unless some money is
-    or was in such funds. Personal and HUF are judged apart."""
-    def used(group):
-        return any(abs(values[c](r)) >= .005 for c in group for r in rows)
+    or was in such funds."""
     other = [c for c in cols if "Other" in c]
-    huf = [c for c in other if "(HUF)" in c]
-    mine = [c for c in other if c not in huf]
-    hide = {c for g in (mine, huf) if not used(g) for c in g}
-    return [c for c in cols if c not in hide]
+    if any(abs(values[c](r)) >= .005 for c in other for r in rows):
+        return cols
+    return [c for c in cols if c not in other]
 
 
 def _rupees(lakh: float) -> str:
@@ -378,6 +249,169 @@ def _sales_tip(when: str, sales: list, kind: str, tax: float,
     return (f"<b>{escape(when)}: {kind} funds sold</b>"
             f"<table cellspacing=0><tr>{head}</tr>{lines}</table>"
             f"{tax_line}<br><i>{note}</i>")
+
+
+# ── Annual tables: Personal, HUF and combined ─────────────────────────────────
+@dataclass
+class AnnualCol:
+    name: str
+    value: Callable
+    tip: str = ""
+    colour: str = None
+    group: str = ""             # the heading above `name`, if any
+    only_if: str = ""           # columns sharing this appear only when used
+    sale: tuple = ()            # (purse, fund type): lists the units sold
+    cell_tip: Callable = None   # row -> hover text
+
+
+_PURSES = {"personal": "Personal", "huf": "HUF"}
+_KINDS = {"debt": "Debt", "equity": "Equity", "other": "Other"}
+
+_CORPUS_TIPS = {
+    "debt": "Value of the debt funds at the end of the year.",
+    "equity": "Value of the equity and arbitrage funds at the end of the year.",
+    "other": "Value of gold, silver, international and similar funds at the\n"
+             "end of the year."}
+_TAX_TIPS = {
+    "personal": "Your income tax for the year: slab tax on other taxable income\n"
+                "plus debt gains, and tax on equity gains above the yearly\n"
+                "exemption, with cess and the 87A rebate.\n"
+                "It is paid the following April.",
+    "huf": "The HUF's income tax for the year: slab tax on its other income\n"
+           "plus debt gains, and tax on equity gains after any unused basic\n"
+           "exemption, with cess. An HUF has no 87A rebate."}
+_NET_TIPS = {
+    "personal": "Withdrawals + other income, taxable or not + any top-up from\n"
+                "the HUF - the year's tax.",
+    "huf": "HUF withdrawals + HUF other income - any top-up paid to you -\n"
+           "the HUF's tax.",
+    "total": "Personal + HUF: what the household can spend after tax."}
+_FD_TIP = ("Tax you would have paid on the same starting corpus in a fixed\n"
+           "deposit, at the FD rates you set, on top of your other income.")
+_SAVED_TIP = ("FD Tax Benchmark less your own tax for the year, if positive.\n"
+              "A comparison only: no money is moved because of it.")
+_FREE_TIP = "Tax-free interest and other income that is not taxed."
+_OTHER_TIP = ("Salary, pension, rent, interest and other taxable income, as\n"
+              "received. Point at a figure for the amount that is taxed.")
+
+
+def _income(purse: str, what: str) -> Callable:
+    return lambda r: r.income.get(purse, {}).get(what, 0.0)
+
+
+def _taxable_total(r) -> float:
+    return sum(_income("personal", k)(r)
+               for k in ("assessable", "debt", "equity", "other"))
+
+
+def _taxed_tip(purse: str) -> Callable:
+    def tip(r):
+        cash = _income(purse, "taxable")(r)
+        taxed = _income(purse, "assessable")(r)
+        return (f"Received {_rupees(cash)}, less standard deductions "
+                f"{_rupees(cash - taxed)} = taxed on {_rupees(taxed)}")
+    return tip
+
+
+def _total_tip(r) -> str:
+    parts = [("Other taxable income after standard deductions", "assessable"),
+             ("Equity gains", "equity"), ("Debt gains", "debt"),
+             ("Gold and similar gains", "other")]
+    lines = [f"{label}: {_rupees(_income('personal', k)(r))}"
+             for label, k in parts if k != "other"
+             or abs(_income("personal", k)(r)) >= 1e-5]
+    return "\n".join(lines + [f"Total: {_rupees(_taxable_total(r))}"])
+
+
+def _purse_cols(purse: str, group: str = "") -> List[AnnualCol]:
+    """Corpus, sales and tax of one purse."""
+    corpus_colour = {"debt": CLR_DEBT, "equity": CLR_EQUITY, "other": CLR_OTHER}
+    cols = [AnnualCol(
+        f"Corpus {name}", lambda r, k=kind: getattr(r, f"corpus_{k}_{purse}"),
+        _CORPUS_TIPS[kind], CLR_HUF if purse == "huf" else corpus_colour[kind],
+        group, f"{purse} gold" if kind == "other" else "")
+        for kind, name in _KINDS.items()]
+    for kind, name in _KINDS.items():
+        only_if = f"{purse} gold" if kind == "other" else ""
+        cols += [
+            AnnualCol(f"{name} Sold",
+                      lambda r, k=kind: sold(r.sales.get(purse, []), k),
+                      SOLD_TIP, None, group, only_if, (purse, kind)),
+            AnnualCol(f"Tax on {name} Sold",
+                      lambda r, k=kind: r.sales_tax.get(purse, {}).get(k, 0.0),
+                      SOLD_TAX_TIP, CLR_TAX, group, only_if, (purse, kind))]
+    if purse == "huf":
+        cols += [
+            AnnualCol("Other Non-taxable Income", _income("huf", "non_taxable"),
+                      _FREE_TIP, None, group, "huf income"),
+            AnnualCol("Other Taxable Income", _income("huf", "taxable"),
+                      _OTHER_TIP, None, group, "huf income",
+                      cell_tip=_taxed_tip("huf"))]
+    cols.append(AnnualCol("Tax", lambda r: getattr(r, f"tax_{purse}"),
+                          _TAX_TIPS[purse], CLR_TAX, group))
+    return cols
+
+
+_YEAR_COL = AnnualCol("FY Year", lambda r: str(r.year),
+                      "FY 1 is the April-March year your investment date is in.")
+_COMPARED = [
+    AnnualCol("FD Tax Benchmark", lambda r: r.fd_tax_benchmark, _FD_TIP, CLR_TAX),
+    AnnualCol("Tax Saved", lambda r: r.tax_saved, _SAVED_TIP)]
+
+
+def _net_col(who: str, name: str, group: str = "") -> AnnualCol:
+    return AnnualCol(name, lambda r: getattr(r, f"net_cash_{who}"),
+                     _NET_TIPS[who], CLR_CASH, group)
+
+
+_GAINS = "Total Personal Taxable Income"
+ANNUAL_COLS = {
+    "personal": [_YEAR_COL, *_purse_cols("personal"),
+                 _net_col("personal", "Net Cash"), *_COMPARED],
+    "huf": [_YEAR_COL, *_purse_cols("huf"), _net_col("huf", "Net Cash")],
+    "combined": [
+        _YEAR_COL, *_purse_cols("personal", "Personal"),
+        *_purse_cols("huf", "HUF"),
+        AnnualCol("Other Non-taxable Income", _income("personal", "non_taxable"),
+                  "Personal. " + _FREE_TIP),
+        AnnualCol("Other Taxable Income", _income("personal", "taxable"),
+                  "Personal. " + _OTHER_TIP, cell_tip=_taxed_tip("personal")),
+        AnnualCol("Equity Income", _income("personal", "equity"),
+                  "Gains in the equity units sold this year. The part within\n"
+                  "the yearly exemption is not taxed.", CLR_EQUITY, _GAINS),
+        AnnualCol("Debt Income", _income("personal", "debt"),
+                  "Gains in the debt units sold this year.", CLR_DEBT, _GAINS),
+        AnnualCol("Gold etc. Income", _income("personal", "other"),
+                  "Gains in the gold and similar units sold this year.",
+                  CLR_OTHER, _GAINS, "personal gold"),
+        AnnualCol("Total", _taxable_total,
+                  "These gains + other taxable income after standard deductions.",
+                  None, _GAINS, cell_tip=_total_tip),
+        AnnualCol("Total Tax Paid", lambda r: r.tax_personal + r.tax_huf,
+                  "Personal + HUF tax for the year, paid the following April.",
+                  CLR_TAX, cell_tip=lambda r: (
+                      f"Personal {_rupees(r.tax_personal)} + "
+                      f"HUF {_rupees(r.tax_huf)}")),
+        *(_net_col(who, name, "Net Cash") for who, name in
+          (("personal", "Personal"), ("huf", "HUF"), ("total", "Total"))),
+        *_COMPARED],
+}
+
+
+def _annual_shown(which: str, rows: list) -> List[AnnualCol]:
+    """The table's columns, less those for funds or income nobody has."""
+    cols = ANNUAL_COLS[which]
+    used = {c.only_if for c in cols if c.only_if
+            and any(abs(c.value(r)) >= .005 for r in rows)}
+    return [c for c in cols if not c.only_if or c.only_if in used]
+
+
+def _annual_csv(which: str, rows: list) -> tuple:
+    """(headings, rows) with every column, so that files stay comparable."""
+    cols = ANNUAL_COLS[which]
+    cell = lambda v: v if isinstance(v, str) else _fmt(v)  # noqa: E731
+    return ([f"{c.group}: {c.name}" if c.group else c.name for c in cols],
+            [[cell(c.value(r)) for c in cols] for r in rows])
 
 
 # ── CSV writing helper ─────────────────────────────────────────────────────────
@@ -456,10 +490,6 @@ def _march_trade_rows(p_yearly):
     return out
 
 
-def _yearly_rows(p_yearly):
-    return [_cells(YEARLY_COLS, YEARLY_VALUES, r) for r in p_yearly]
-
-
 def _sensitivity_rows(sens_results: dict):
     """sensitivity_results: {name: [YearSummary]}"""
     if not sens_results:
@@ -505,6 +535,7 @@ class PrefixDialog(QDialog):
             "  {prefix}_Personal_Annual_Summary.csv\n"
             "  {prefix}_HUF_Monthly.csv\n"
             "  {prefix}_HUF_Annual_Summary.csv\n"
+            "  {prefix}_Combined_Annual_Summary.csv\n"
             "  {prefix}_Sensitivity.csv  (if available)"))
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -754,33 +785,84 @@ def build_monthly_table(
     return ExpandableMonthlyTable(rows, entity, chunk_boundary_fys=chunk_boundary_fys)
 
 
-def build_yearly_table(rows: List[YearSummary]) -> QTableWidget:
-    cols = _shown(YEARLY_COLS, YEARLY_VALUES, rows)
+class GroupedHeader(QHeaderView):
+    """Column headings with a second line above them, shared by neighbours."""
+
+    def __init__(self, groups: List[str], parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.groups = groups
+        self.setSectionsClickable(True)
+        self.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        if parent is not None:
+            # The shared heading is centred in what is visible of its columns
+            parent.horizontalScrollBar().valueChanged.connect(
+                lambda _: self.viewport().update())
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        if any(self.groups):
+            size.setHeight(size.height() * 2)
+        return size
+
+    def band(self, i: int) -> QRect:
+        """Where the shared heading over column `i` is drawn."""
+        first = last = i
+        while first and self.groups[first - 1] == self.groups[i]:
+            first -= 1
+        while (last + 1 < len(self.groups)
+               and self.groups[last + 1] == self.groups[i]):
+            last += 1
+        left = self.sectionViewportPosition(first)
+        right = self.sectionViewportPosition(last) + self.sectionSize(last)
+        return QRect(left, 0, right - left, self.height() // 2)
+
+    def paintSection(self, painter, rect, i):
+        if not self.groups[i]:
+            super().paintSection(painter, rect, i)
+            return
+        half = self.height() // 2
+        painter.save()
+        super().paintSection(painter, rect.adjusted(0, half, 0, 0), i)
+        painter.restore()
+        band = self.band(i)
+        painter.save()
+        painter.setClipRect(QRect(rect.left(), 0, rect.width(), half))
+        painter.fillRect(band, QColor(GROUP_COLOURS.get(self.groups[i], "#dfe6ee")))
+        painter.setPen(QColor("#8a97a5"))
+        painter.drawRect(band.adjusted(0, 0, -1, -1))
+        painter.setPen(QColor("#1c2b3a"))
+        font = painter.font()
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(band.intersected(self.viewport().rect()),
+                         Qt.AlignmentFlag.AlignCenter, self.groups[i])
+        painter.restore()
+
+
+GROUP_COLOURS = {"Personal": "#bcd9f5", "HUF": "#d6c1ec",
+                 "Net Cash": "#f7e3a1"}
+
+
+def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
+    """`which` is "personal", "huf" or "combined"."""
+    cols = _annual_shown(which, rows)
     t = QTableWidget(len(rows), len(cols))
     t.setAlternatingRowColors(True)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    hdr = t.horizontalHeader()
-    hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    t.setHorizontalHeader(GroupedHeader([c.group for c in cols], t))
+    t.horizontalHeader().setSectionResizeMode(
+        QHeaderView.ResizeMode.ResizeToContents)
+    t.verticalHeader().hide()                   # it only repeated the year
 
     # Pointing at a heading explains the column
-    for col_idx, col_name in enumerate(cols):
-        item = QTableWidgetItem(col_name)
-        tip = YEARLY_COL_TOOLTIPS.get(col_name, "")
-        if tip:
-            item.setToolTip(tip)
+    for j, c in enumerate(cols):
+        item = QTableWidgetItem(c.name)
+        item.setToolTip(c.tip)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        item.setFont(QFont("", -1, QFont.Weight.Bold))
-        t.setHorizontalHeaderItem(col_idx, item)
-
-    def colour(c):
-        if c.startswith(("Tax", "Net")) or "Sold" in c:
-            return (CLR_CASH if c.startswith("Net") else
-                    None if c.startswith("Tax Saved") else
-                    CLR_TAX if c.startswith("Tax") else None)
-        if c.startswith("Corpus"):
-            return (CLR_HUF if "(HUF)" in c else CLR_DEBT if "Debt" in c
-                    else CLR_EQUITY if "Equity" in c else CLR_OTHER)
-        return None
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        t.setHorizontalHeaderItem(j, item)
 
     # HUF clubbing risk threshold: flag years where HUF net income > personal net income
     # (simplified proxy — real 64(2) is about income from assets transferred to HUF)
@@ -829,30 +911,35 @@ def build_yearly_table(rows: List[YearSummary]) -> QTableWidget:
 
         threshold_crossed = (ratio_now > 0.15 and ratio_prev <= 0.15)
         ongoing_transfers = (ratio_now > 0.15 and row.tax_saved > 0)
-        clubbing_risk = threshold_crossed or ongoing_transfers
+        clubbing_risk = (which != "personal"
+                         and (threshold_crossed or ongoing_transfers))
 
-        for j, (c, v) in enumerate(zip(
-                cols, _cells(cols, YEARLY_VALUES, row))):
-            item = _ro_item(v, colour(c))
-            if c == "Tax Saved to HUF (L)" and row.tax_saved > 0:
-                item.setFont(QFont("", -1, QFont.Weight.Bold))
+        for j, c in enumerate(cols):
+            v = c.value(row)
+            item = _ro_item(v if isinstance(v, str) else _fmt(v), c.colour)
+            bold = item.font()
+            bold.setBold(True)
+            if c.name == "Tax Saved" and v > 0:
+                item.setFont(bold)
                 item.setForeground(QColor("#27ae60"))
-            if c in YEARLY_SOLD_COLS:
-                purse, kind = YEARLY_SOLD_COLS[c]
+            if c.sale:
+                purse, kind = c.sale
                 item.setToolTip(_sales_tip(
-                    f"FY {row.year}, {'HUF' if purse == 'huf' else 'Personal'}",
+                    f"FY {row.year}, {_PURSES[purse]}",
                     row.sales.get(purse, []), kind,
                     row.sales_tax.get(purse, {}).get(kind, 0.0)))
+            elif c.cell_tip:
+                item.setToolTip(c.cell_tip(row))
 
             # Clubbing risk: colour FY Year cell red, with the reason on hover
             if j == 0 and clubbing_risk:
                 item.setBackground(QColor("#fdecea"))
                 item.setForeground(QColor("#c0392b"))
-                item.setFont(QFont("", -1, QFont.Weight.Bold))
+                item.setFont(bold)
                 item.setToolTip(CLUBBING_TIP)
 
             # Also highlight HUF corpus columns red when risk is flagged
-            if clubbing_risk and c.startswith("Corpus") and "(HUF)" in c:
+            if clubbing_risk and c.colour == CLR_HUF:
                 item.setBackground(QColor("#fdecea"))
 
             t.setItem(i, j, item)
@@ -1094,6 +1181,7 @@ class MainWindow(QMainWindow):
                 ("pm",    "Personal - Monthly"),
                 ("py",    "Personal - Annual Summary"),
                 ("hm",    "HUF - Monthly"),
+                ("hy",    "HUF - Annual Summary"),
                 ("ann",   "Annual Combined Summary"),
                 ("sens",  "Sensitivity Analysis"),
                 ("mc",    "Monte Carlo"),
@@ -1111,6 +1199,7 @@ class MainWindow(QMainWindow):
                 "pm_l":    "Run calculations to see monthly personal SWP detail.",
                 "py_l":    "Run calculations to see annual personal summary.",
                 "hm_l":    "Run calculations to see monthly HUF detail.",
+                "hy_l":    "Run calculations to see annual HUF summary.",
                 "ann_l":   "Run calculations to see combined annual summary.",
                 "sens_l":  "Use Results → Sensitivity Analysis...",
                 "mc_l":    "Use Results → Monte Carlo Simulation...",
@@ -1218,7 +1307,7 @@ class MainWindow(QMainWindow):
         """
         si = self._active_scenario_idx
         t = self._stabs[si]
-        for key in ('pm', 'py', 'hm', 'ann', 'sens', 'mc', 'drift', 'rebal'):
+        for key in ('pm', 'py', 'hm', 'hy', 'ann', 'sens', 'mc', 'drift', 'rebal'):
             setattr(self, f'tab_{key}_w', t[key + '_w'])
             setattr(self, f'tab_{key}_l', t[key + '_l'])
         # Also alias per-scenario widgets so existing code works
@@ -1496,8 +1585,8 @@ class MainWindow(QMainWindow):
             self.btn_run.setEnabled(True)
 
     def _populate_tabs(self, p_monthly, p_yearly, h_monthly):
-        for l in (self.tab_pm_l, self.tab_py_l, self.tab_hm_l, self.tab_ann_l,
-                  self.tab_drift_l, self.tab_rebal_l):
+        for l in (self.tab_pm_l, self.tab_py_l, self.tab_hm_l, self.tab_hy_l,
+                  self.tab_ann_l, self.tab_drift_l, self.tab_rebal_l):
             self._clear_layout(l)
 
         # ── Personal Monthly ──
@@ -1516,12 +1605,12 @@ class MainWindow(QMainWindow):
         # ── Personal Annual ──
         hdr2 = QHBoxLayout()
         hdr2.addWidget(QLabel(
-            "Annual summary. Tax column = paid in April of the FOLLOWING FY. (Rs Lakhs)"))
+            "Personal - by financial year. Tax is paid the following April. (Rs Lakhs)"))
         hdr2.addStretch()
         hdr2.addWidget(_chart_btn("Show Chart", lambda: self._show_chart_py(p_yearly)))
         hdr2_w = QWidget(); hdr2_w.setLayout(hdr2)
         self.tab_py_l.addWidget(hdr2_w)
-        self.tab_py_l.addWidget(build_yearly_table(p_yearly))
+        self.tab_py_l.addWidget(build_annual_table(p_yearly, "personal"))
 
         # ── HUF Monthly ──
         hdr3 = QHBoxLayout()
@@ -1535,6 +1624,16 @@ class MainWindow(QMainWindow):
         self.tab_hm_l.addWidget(build_monthly_table(h_monthly, "huf",
                                                     chunk_boundary_fys=_h_chunk_bfys))
 
+        # ── HUF Annual ──
+        hdr_hy = QHBoxLayout()
+        hdr_hy.addWidget(QLabel(
+            "HUF - by financial year. Tax is paid the following April. (Rs Lakhs)"))
+        hdr_hy.addStretch()
+        hdr_hy.addWidget(_chart_btn("Show Chart", lambda: self._show_chart_hy(p_yearly)))
+        hdr_hy_w = QWidget(); hdr_hy_w.setLayout(hdr_hy)
+        self.tab_hy_l.addWidget(hdr_hy_w)
+        self.tab_hy_l.addWidget(build_annual_table(p_yearly, "huf"))
+
         # ── Combined Annual ──
         hdr4 = QHBoxLayout()
         hdr4.addWidget(QLabel("30-Year Combined Annual Summary (Rs Lakhs)"))
@@ -1542,7 +1641,7 @@ class MainWindow(QMainWindow):
         hdr4.addWidget(_chart_btn("Show Chart", lambda: self._show_chart_ann(p_yearly)))
         hdr4_w = QWidget(); hdr4_w.setLayout(hdr4)
         self.tab_ann_l.addWidget(hdr4_w)
-        self.tab_ann_l.addWidget(build_yearly_table(p_yearly))
+        self.tab_ann_l.addWidget(build_annual_table(p_yearly, "combined"))
         self._add_kpi_strip(p_yearly)
 
         # ── Allocation Glide Path tab ──
@@ -1684,6 +1783,10 @@ class MainWindow(QMainWindow):
     def _show_chart_hm(self, rows):
         from swp_planner.gui.chart_dialog import HUFMonthlyChart
         self._keep_chart(HUFMonthlyChart(rows, self))
+
+    def _show_chart_hy(self, rows):
+        from swp_planner.gui.chart_dialog import HUFAnnualChart
+        self._keep_chart(HUFAnnualChart(rows, self))
 
     def _show_chart_ann(self, rows):
         from swp_planner.gui.chart_dialog import AnnualSummaryChart
@@ -3092,7 +3195,7 @@ class MainWindow(QMainWindow):
 
                 # 2. Personal Annual Summary
                 p = folder / f"{prefix}_{opt_label}_Personal_Annual_Summary.csv"
-                _write_csv(p, YEARLY_COLS, _yearly_rows(p_yearly))
+                _write_csv(p, *_annual_csv("personal", p_yearly))
                 files.append(p.name)
 
                 # 2b. The March sales and purchases, when yearly_harvest is on
@@ -3116,7 +3219,12 @@ class MainWindow(QMainWindow):
 
                 # 4. HUF Annual Summary
                 p = folder / f"{prefix}_{opt_label}_HUF_Annual_Summary.csv"
-                _write_csv(p, YEARLY_COLS, _yearly_rows(p_yearly))
+                _write_csv(p, *_annual_csv("huf", p_yearly))
+                files.append(p.name)
+
+                # 4b. Combined Annual Summary
+                p = folder / f"{prefix}_{opt_label}_Combined_Annual_Summary.csv"
+                _write_csv(p, *_annual_csv("combined", p_yearly))
                 files.append(p.name)
 
                 # 5. Sensitivity (if available)
