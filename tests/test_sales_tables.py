@@ -314,3 +314,74 @@ def test_reinvested_and_net_columns(qtbot, march_selling):
         assert all(b.fund_name in tip for b in yearly[k].buys[purse])
         assert "Net from Sales" in names
     assert not any("Reinvested" in h for h in headings(combined))
+
+
+# ── several accounts for each fund ───────────────────────────────────────────
+@pytest.fixture
+def accounts(monkeypatch, march_selling):
+    monkeypatch.setitem(config._data, "folio_cohort_threshold", 0.10)
+    monkeypatch.setitem(config._data, "folio_max_cohorts", 3)
+    monkeypatch.setitem(config._data, "folio_names", "B1-FA, B2-FA, B3-FA")
+
+
+def test_actions_can_be_carried_out(accounts):
+    s = plan("equity")
+    personal, yearly, huf, *_ = project_plan(s)
+    assert personal[0].accounts[:2] == ["B1-FA", "B2-FA"]
+    assert huf[0].accounts and all(a.startswith("HUF B") for a in huf[0].accounts)
+    assert not any(r.accounts for r in personal[1:] + huf[1:])
+    for rows, opened in ((personal, personal[0].accounts),
+                         (huf, huf[0].accounts)):
+        held = {}
+        for r in rows:
+            assert fsum(t.value for t in r.trades if t.action == "Sell") == (
+                pytest.approx(fsum(x.value for x in r.sales), abs=1e-3))
+            assert fsum(t.value for t in r.trades if t.action == "Reinvest") == (
+                pytest.approx(fsum(b.value for b in r.buys), abs=1e-3))
+            # Units bought first, or a sale would find its account empty
+            for t in sorted(r.trades, key=lambda t: t.action != "Buy"):
+                key, sign = (t.fund_name, t.account), 1
+                if t.action == "Sell":
+                    sign = -1
+                held[key] = held.get(key, 0.0) + sign * t.units
+                assert held[key] > -.01, (r.month_idx, key)
+                assert t.account in opened
+    assert fsum(t.value for t in personal[0].trades if t.action == "Buy") == (
+        pytest.approx(360.0))
+
+
+def test_an_emptied_account_is_used_again():
+    b = FolioSet(threshold=.1, max_cohorts=2)
+    b.invest(10.0, 1.0, 0, new_money=True)
+    b.invest(5.0, 1.5, 12)                      # the first is 33% gain
+    assert b.order == ["F1", "F2"]
+    b.redeem(15.0, 1.5, folio="F1")
+    b.invest(4.0, 2.0, 24)                      # F2 has gone stale, F1 is empty
+    assert b.order == ["F2", "F1"] and b.folios["F1"].total_units == 2.0
+    b.invest(4.0, 3.0, 36)                      # none is empty: the newest
+    assert b.order == ["F2", "F1"]
+
+
+def test_actions_column(qtbot, accounts):
+    monthly, huf, combined, personal, yearly, gui = tables(plan("equity"))
+    j = headings(monthly).index("Actions")
+    assert monthly.item(0, j).text().startswith(
+        f"Open {len(personal[0].accounts)} accounts,  Buy 6")
+    i = next(i for i, r in enumerate(personal) if r.buys)
+    tip = monthly.item(i, j).toolTip()
+    assert personal[i].trades[0].account in tip
+    monthly.cellDoubleClicked.emit(i, j)
+    d = monthly.findChild(gui.ActionsDialog)
+    assert d.table.rowCount() == len(personal[i].trades)
+    d.copy()
+    lines = gui.QApplication.clipboard().text().split("\n")
+    assert len(lines) == len(personal[i].trades) + 1
+    d.close()
+    one = next(i for i, r in enumerate(personal) if len(r.trades) == 1)
+    t = personal[one].trades[0]
+    assert monthly.item(one, j).text() == gui._trade_text(t)
+    assert t.fund_name in monthly.item(one, j).text()
+    for purse in ("personal", "huf"):
+        assert "Actions" in headings(gui.build_annual_table(yearly, purse))
+    assert "Actions" in headings(huf)
+    assert not any("Actions" in h for h in headings(combined))

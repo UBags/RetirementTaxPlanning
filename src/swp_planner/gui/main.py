@@ -14,6 +14,7 @@ Changes vs v2:
        {prefix}_HUF_Monthly.csv
        {prefix}_HUF_Annual_Summary.csv
        {prefix}_Combined_Annual_Summary.csv
+       {prefix}_Actions.csv
        {prefix}_Sensitivity.csv  (if sensitivity has been run)
   3. Each output table has a "Show Chart" button above it that opens a
      non-modal chart pop-up window (using matplotlib).
@@ -29,7 +30,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QDate, QObject, QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QDate, QEventLoop, QObject, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -69,6 +70,7 @@ from swp_planner.config.chunk_defaults import (
     TROUGH_WEIGHT_RANGE,
     TROUGH_WEIGHT_STEP,
 )
+from swp_planner.core import results_file
 from swp_planner.core.engine import (
     FundWithdrawalDetail,
     MonthlyRow,
@@ -147,6 +149,31 @@ def _bought_text(buys: list) -> str:
                      for b in sorted(buys, key=lambda b: -b.value))
 
 
+def _trade_text(t) -> str:
+    """"Sell 1,234.567 units of Fund A from B1-FA (0.95 L)"."""
+    what = "" if t.units is None else f"{t.units:,.3f} units of "
+    where = "from" if t.action == "Sell" else "in"
+    return f"{t.action} {what}{t.fund_name} {where} {t.account} ({_fmt(t.value)} L)"
+
+
+def _actions_text(accounts: list, trades: list) -> str:
+    """Everything to do, for a CSV cell."""
+    first = [f"Open {', '.join(accounts)}"] if accounts else []
+    return "; ".join(first + [_trade_text(t) for t in trades])
+
+
+def _actions_short(accounts: list, trades: list) -> str:
+    """The same for a table cell: in full if it is one thing, else counted."""
+    if len(trades) == 1 and not accounts:
+        return _trade_text(trades[0])
+    out = [f"Open {len(accounts)} accounts"] if accounts else []
+    for action in ("Buy", "Sell", "Reinvest"):
+        n = sum(t.action == action for t in trades)
+        if n:
+            out.append(f"{action} {n}")
+    return ",  ".join(out)
+
+
 # ASCII-safe column headers (no unicode arrows/rupee signs in CSV headers)
 # The first three are text. The tables and the CSVs both read from here.
 MONTHLY_VALUES = {
@@ -169,6 +196,7 @@ MONTHLY_VALUES = {
     "Reinvested":         lambda r: reinvested(r.buys),
     "Reinvested In":      lambda r: _bought_text(r.buys),
     "Net from Sales":     lambda r: _all_sold(r.sales) - reinvested(r.buys),
+    "Actions":            lambda r: _actions_text(r.accounts, r.trades),
     "Principal Debt":     lambda r: r.principal_debt,
     "Gain Debt":          lambda r: r.gain_debt,
     "Principal Equity":   lambda r: r.principal_equity,
@@ -186,6 +214,10 @@ MONTHLY_VALUES = {
 PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c != "Windfall HUF"]
 HUF_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in (
     "Ind Tax Paid (Apr)", "FD Tax Benchmark", "Windfall Personal")]
+
+ACTIONS_TIP = (
+    "What to buy and sell, and in which account. The first month opens every\n"
+    "account that the plan will use. Double-click a cell for the whole list.")
 
 # Column -> the kind of fund its sales are of
 SOLD_COLS = {f"{tax}{kind} Sold": kind.lower()
@@ -215,6 +247,9 @@ FUND_DETAIL_COLS = [
     "Fund Name", "Fund Type",
     "Corpus Start", "Withdrawal", "Principal", "Gain", "Corpus End",
 ]
+
+ACTION_CSV_COLS = ["Month", "FY Year", "Purse", "Action", "Fund Name",
+                   "Fund Type", "Account", "Units", "Amount (L)"]
 
 MARCH_TRADE_COLS = ["FY Year", "Purse", "Action", "Fund Name", "Amount (L)",
                     "Gain (L)"]
@@ -287,6 +322,83 @@ def _buys_tip(when: str, buys: list) -> str:
     return (f"<b>{escape(when)}: reinvested in</b>"
             f"<table cellspacing=0><tr>{head}</tr>{lines}</table>"
             f"Total: {_rupees(reinvested(mine))}")
+
+
+_ACTION_COLS = ("Action", "Fund", "Account", "Units", "Amount")
+
+
+def _action_cells(t) -> tuple:
+    return (t.action, t.fund_name, t.account,
+            "not known" if t.units is None else f"{t.units:,.3f}",
+            _rupees(t.value))
+
+
+def _actions_tip(when: str, accounts: list, trades: list, most: int = 25) -> str:
+    from html import escape
+    if not accounts and not trades:
+        return ""
+    def cell(x, right=False):
+        return f"<td{' align=right' if right else ''} style='padding:1px 8px;white-space:nowrap'>{x}</td>"
+    lines = "".join(
+        "<tr>" + "".join(cell(escape(x), i > 2)
+                         for i, x in enumerate(_action_cells(t))) + "</tr>"
+        for t in trades[:most])
+    head = "".join(cell(f"<b>{h}</b>", i > 2) for i, h in enumerate(_ACTION_COLS))
+    more = len(trades) - most
+    return (f"<b>{escape(when)}: what to do</b><br>"
+            + (f"Open these accounts: {escape(', '.join(accounts))}<br>"
+               if accounts else "")
+            # Without a width, a long list is drawn too narrow for its columns
+            + f"<table width=720 cellspacing=0><tr>{head}</tr>{lines}</table>"
+            + (f"<i>and {more} more. </i>" if more > 0 else "")
+            + "<i>Double-click for a list you can copy.</i>")
+
+
+class ActionsDialog(QDialog):
+    """Every trade of a month or a year, to work through or to copy."""
+
+    def __init__(self, when: str, accounts: list, trades: list, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f"{when}: what to do")
+        self.resize(900, 560)
+        self._rows = [_action_cells(t) for t in trades]
+        box = QVBoxLayout(self)
+        if accounts:
+            box.addWidget(QLabel("Open these accounts: " + ", ".join(accounts)))
+        t = self.table = QTableWidget(len(self._rows), len(_ACTION_COLS))
+        t.setHorizontalHeaderLabels(_ACTION_COLS)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setAlternatingRowColors(True)
+        t.verticalHeader().hide()
+        t.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        for i, row in enumerate(self._rows):
+            for j, x in enumerate(row):
+                item = QTableWidgetItem(x)
+                if j > 2:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                t.setItem(i, j, item)
+        box.addWidget(t)
+        note = ("Units need fund metrics that hold NAVs; then Run Calculations."
+                if any(x.units is None for x in trades) else
+                "Units are at the plan's own future NAVs. On the day, go by "
+                "the amount.")
+        box.addWidget(QLabel(note))
+        row = QHBoxLayout()
+        row.addStretch()
+        copy_all = QPushButton("Copy")
+        copy_all.clicked.connect(self.copy)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        row.addWidget(copy_all)
+        row.addWidget(close)
+        box.addLayout(row)
+
+    def copy(self):
+        QApplication.clipboard().setText("\n".join(
+            "\t".join(r) for r in (_ACTION_COLS, *self._rows)))
 
 
 def _reinvested_text(buys: list) -> str:
@@ -414,6 +526,9 @@ def _purse_cols(purse: str, group: str = "") -> List[AnnualCol]:
     if not group:                   # the combined table is wide enough already
         def buys(r):
             return r.buys.get(purse, [])
+
+        def todo(r):
+            return r.accounts.get(purse, []), r.trades.get(purse, [])
         cols += [
             AnnualCol("Reinvested", lambda r: reinvested(buys(r)),
                       REINVESTED_TIP, None,
@@ -427,7 +542,11 @@ def _purse_cols(purse: str, group: str = "") -> List[AnnualCol]:
                                  - reinvested(buys(r))),
                       NET_SALES_TIP + ("" if purse == "personal" else
                                        "\nIt includes any top-up paid to you."),
-                      CLR_CASH)]
+                      CLR_CASH),
+            AnnualCol("Actions", lambda r: _actions_text(*todo(r)), ACTIONS_TIP,
+                      cell_tip=lambda r: _actions_tip(
+                          f"FY {r.year}, {_PURSES[purse]}", *todo(r)),
+                      text=lambda r: _actions_short(*todo(r)))]
     if purse == "huf":
         cols += [
             AnnualCol("Other Non-taxable Income", _income("huf", "non_taxable"),
@@ -540,6 +659,20 @@ def _personal_monthly_rows(p_monthly):
     return [_cells(PERSONAL_MONTHLY_COLS, MONTHLY_VALUES, r) for r in p_monthly]
 
 
+def _action_rows(p_monthly, h_monthly) -> list:
+    """One row for each thing to do, both purses, in order of time."""
+    out = []
+    for p, h in zip(p_monthly, h_monthly):
+        for purse, r in (("Personal", p), ("HUF", h)):
+            when = [MONTHLY_VALUES["Cal Month"](r), str(r.fy_year), purse]
+            out += [when + ["Open account", "", "", a, "", ""]
+                    for a in r.accounts]
+            out += [when + [t.action, t.fund_name, t.fund_type, t.account,
+                            "" if t.units is None else f"{t.units:.3f}",
+                            f"{t.value:.5f}"] for t in r.trades]
+    return out
+
+
 def _huf_monthly_rows(h_monthly):
     return [_cells(HUF_MONTHLY_COLS, MONTHLY_VALUES, r) for r in h_monthly]
 
@@ -634,6 +767,7 @@ class PrefixDialog(QDialog):
             "  {prefix}_HUF_Monthly.csv\n"
             "  {prefix}_HUF_Annual_Summary.csv\n"
             "  {prefix}_Combined_Annual_Summary.csv\n"
+            "  {prefix}_Actions.csv\n"
             "  {prefix}_Sensitivity.csv  (if available)"))
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -692,6 +826,8 @@ class ExpandableMonthlyTable(QTableWidget):
             if c in SOLD_COLS:
                 self.horizontalHeaderItem(j).setToolTip(
                     SOLD_TAX_TIP if c.startswith("Tax") else SOLD_TIP)
+            elif c == "Actions":
+                self.horizontalHeaderItem(j).setToolTip(ACTIONS_TIP)
             elif c in ("Reinvested", "Net from Sales"):
                 self.horizontalHeaderItem(j).setToolTip(
                     REINVESTED_TIP if c == "Reinvested" else NET_SALES_TIP)
@@ -700,6 +836,7 @@ class ExpandableMonthlyTable(QTableWidget):
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.verticalHeader().setDefaultSectionSize(22)
         self.verticalHeader().hide()
+        self.cellDoubleClicked.connect(self._show_actions)
 
         self._rebuild()
 
@@ -713,6 +850,18 @@ class ExpandableMonthlyTable(QTableWidget):
             if self.src_rows[logical_idx].fund_withdrawals:
                 self._expanded.add(logical_idx)
         self._rebuild()
+
+    def _when(self, row) -> str:
+        return (f"{MONTHLY_VALUES['Cal Month'](row)}, "
+                f"{'HUF' if self.entity == 'huf' else 'Personal'}")
+
+    def _show_actions(self, tr: int, j: int):
+        kind, li = self._row_map[tr]
+        if kind == "parent" and self.cols[j] == "Actions":
+            row = self.src_rows[li]
+            if row.trades:
+                ActionsDialog(self._when(row), row.accounts, row.trades,
+                              self).open()
 
     # ── Internal rebuild ──────────────────────────────────────────────────────
 
@@ -812,6 +961,10 @@ class ExpandableMonthlyTable(QTableWidget):
                     MONTHLY_VALUES["Cal Month"](row), row.sales, kind,
                     row.sales_tax.get(kind, 0.0),
                     self._year_tax.get((row.fy_year, kind), 0.0)))
+            elif c == "Actions":
+                item.setText(_actions_short(row.accounts, row.trades))
+                item.setToolTip(_actions_tip(self._when(row), row.accounts,
+                                             row.trades))
             elif c == "Reinvested":
                 item.setText(_reinvested_text(row.buys))
                 item.setToolTip(_buys_tip(
@@ -990,6 +1143,14 @@ def build_annual_table(rows: List[YearSummary], which: str) -> QTableWidget:
 
             t.setItem(i, j, item)
 
+    names = [c.name for c in cols]
+    if which in _PURSES:
+        def show(i, j):
+            if names[j] == "Actions" and rows[i].trades.get(which):
+                ActionsDialog(f"FY {rows[i].year}, {_PURSES[which]}",
+                              rows[i].accounts.get(which, []),
+                              rows[i].trades[which], t).open()
+        t.cellDoubleClicked.connect(show)
     return t
 
 
@@ -1033,6 +1194,51 @@ def _chart_btn(label: str, slot) -> QPushButton:
     return btn
 
 
+def _placeholder(words: str) -> QLabel:
+    ph = QLabel(words)
+    ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    ph.setStyleSheet("color:#888;font-size:14px;")
+    return ph
+
+
+class _Job(QThread):
+    """Runs `work` in a thread; then holds its result, or its exception."""
+
+    def __init__(self, work: Callable):
+        super().__init__()
+        self._work, self.result, self.error = work, None, None
+
+    def run(self):
+        try:
+            self.result = self._work()
+        except Exception as exc:
+            self.error = exc
+
+
+def _calculate(state: AppState, minimise: bool) -> tuple:
+    """(personal months, years, HUF months, solution, HUF draws, whether
+    Minimise taxes failed). Touches no widget.
+
+    annual_requirements is a NET target since Phase B -- cash the plan must
+    leave in hand. The withdrawal schedule that delivers it is solved here,
+    then projected.
+    """
+    from swp_planner.core.net_income_plan import project_plan
+    p_monthly, p_yearly, h_monthly, _, solution = project_plan(
+        state, glide_path=state.glide_path)
+    huf_draws, problem = {}, False
+    if minimise:
+        try:
+            p_monthly, p_yearly, h_monthly, solution, huf_draws = (
+                optimize_withdrawal_split(
+                    state, p_monthly, h_monthly, p_yearly, solution,
+                    user_cap=7.5, glide_path=state.glide_path))
+        except Exception:
+            traceback.print_exc()
+            problem = True
+    return p_monthly, p_yearly, h_monthly, solution, huf_draws, problem
+
+
 # ── Main window ────────────────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
     def __init__(self, output_dir: Path = None, user_name: str = ""):
@@ -1061,6 +1267,7 @@ class MainWindow(QMainWindow):
         self._scenario_sensitivity = [None, None, None, None]
         self._scenario_mc = [None, None, None, None]
         self._scenario_huf_draws = [{}, {}, {}, {}]
+        self._scenario_info = [None, None, None, None]
 
         # output_dir is a window-level concept, never stored on AppState
         self._chart_windows = []         # keep references so GC doesn't kill them
@@ -1082,6 +1289,9 @@ class MainWindow(QMainWindow):
             # Each scenario derives its own from its portfolio allocation yields.
         ]
 
+        self._calculating = False
+        self._close_after = False        # closed while calculating
+        self._project_path = None        # where results are kept, see _keep_results
         self._setup_ui()
         self._setup_menus()
         self._metrics_job = None         # see _look_after_metrics
@@ -1201,8 +1411,9 @@ class MainWindow(QMainWindow):
 
             btn_run = QPushButton("Run Calculations")
             btn_run.setStyleSheet(
-                "background:#2ecc71;color:white;font-weight:bold;"
-                "padding:6px 18px;border-radius:4px;")
+                "QPushButton{background:#2ecc71;color:white;font-weight:bold;"
+                "padding:6px 18px;border-radius:4px;}"
+                "QPushButton:disabled{background:#c3c9c6;color:#f4f4f4;}")
             btn_run.clicked.connect(self._run_calculations)
             stbar.addWidget(btn_run)
 
@@ -1214,6 +1425,8 @@ class MainWindow(QMainWindow):
                 "whichever plan pays the least tax over its whole length.\n"
                 "The cash requirement is still met. Takes up to a minute.")
             stbar.addWidget(chk_tax)
+            busy = QLabel("")
+            stbar.addWidget(busy)
 
             stbar.addStretch()
             scenario_l.addLayout(stbar)
@@ -1252,16 +1465,15 @@ class MainWindow(QMainWindow):
                 "drift_l": "Run Advanced → Optimize Sticky Portfolio first, then Run Calculations.",
                 "rebal_l": "Run Advanced → Optimize Sticky Portfolio first, then Run Calculations.",
             }
+            self._placeholders = placeholders
             for key, msg in placeholders.items():
-                ph = QLabel(msg)
-                ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                ph.setStyleSheet("color:#888;font-size:14px;")
-                tabs_dict[key].addWidget(ph)
+                tabs_dict[key].addWidget(_placeholder(msg))
 
             self._stabs[si] = tabs_dict
             self._swidgets[si] = {
                 'btn_run': btn_run,
                 'chk_tax_optimise': chk_tax,
+                'busy': busy,
                 'inner_tabs': inner_tabs,
             }
 
@@ -1360,6 +1572,7 @@ class MainWindow(QMainWindow):
         sw = self._swidgets[si]
         self.btn_run = sw['btn_run']
         self.chk_tax_optimise = sw['chk_tax_optimise']
+        self.lbl_busy = sw['busy']
         self.tabs = sw['inner_tabs']
 
     # ── Helpers ────────────────────────────────────────────────────────────────
@@ -1501,7 +1714,54 @@ class MainWindow(QMainWindow):
             self._update_fd_rate_label()
 
     # ── Calculations ───────────────────────────────────────────────────────────
+    # While the numbers are worked out in another thread, the window goes on
+    # drawing but takes no input: the plan must not change underneath.
+    def _while_busy(self, message: str, work: Callable):
+        """`work()`, with `message` flashing next to Minimise taxes."""
+        job, loop = _Job(work), QEventLoop()
+        parts = self.menuBar(), self.centralWidget()
+        beat = QTimer()
+        shades = ["#c0392b", "#e8b4ae"]
+
+        def flash():
+            shades.reverse()
+            self.lbl_busy.setStyleSheet(
+                f"color:{shades[1]};font-weight:bold;padding-left:12px;")
+        beat.timeout.connect(flash)
+        self._calculating = True
+        self.lbl_busy.setText(message)
+        flash()
+        for part in parts:
+            part.setEnabled(False)
+        try:
+            job.finished.connect(loop.quit)
+            beat.start(500)
+            job.start()
+            loop.exec()
+            job.wait()
+        finally:
+            beat.stop()
+            self._calculating = False
+            self.lbl_busy.setText("")
+            for part in parts:
+                part.setEnabled(True)
+            if self._close_after:
+                QTimer.singleShot(0, self.close)
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def closeEvent(self, event):  # noqa: N802
+        if self._calculating:
+            self._close_after = True
+            self.statusBar().showMessage("Closing when the calculation ends...")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _run_calculations(self):
+        if self._calculating:
+            return
         self.btn_run.setEnabled(False)
         self.statusBar().showMessage("Calculating...")
 
@@ -1572,48 +1832,36 @@ class MainWindow(QMainWindow):
             )
 
         try:
-            # annual_requirements is a NET target since Phase B -- cash the
-            # plan must leave in hand. The withdrawal schedule that delivers
-            # it is solved here, then projected.
-            from swp_planner.core.net_income_plan import project_plan
             # Nothing in the app sets HUF draws by year except the option
             # below, which used to leave its own behind in saved projects.
             self.state.huf_annual_requirements = {}
-            huf_draws = {}
-            p_monthly, p_yearly, h_monthly, _, solution = project_plan(
-                self.state,
-                glide_path=self.state.glide_path,
-            )
-            # ── Tax-optimal HUF–Personal withdrawal split ─────────────────
-            # Only runs when the user has explicitly enabled the checkbox.
-            if (self.chk_tax_optimise.isChecked()
-                    and self.state.huf_withdrawal_chunks):
-                try:
-                    p_monthly, p_yearly, h_monthly, solution, huf_draws = (
-                        optimize_withdrawal_split(
-                            self.state,
-                            p_monthly, h_monthly, p_yearly, solution,
-                            user_cap=7.5,
-                            glide_path=self.state.glide_path,
-                        )
-                    )
-                except Exception:
-                    traceback.print_exc()
-                    QMessageBox.warning(
-                        self, "Tax Optimisation Skipped",
-                        "The tax minimisation optimizer encountered an error "
-                        "and was skipped.\n\n"
-                        "Results shown use the standard (unoptimised) "
-                        "withdrawal schedule.\n\n"
-                        "You can uncheck 'Minimise taxes' or adjust HUF "
-                        "withdrawal settings and try again."
-                    )
+            minimise = bool(self.chk_tax_optimise.isChecked()
+                            and self.state.huf_withdrawal_chunks)
+            (p_monthly, p_yearly, h_monthly, solution, huf_draws,
+             problem) = self._while_busy(
+                f"Calculating the {self.state.horizon}-year cash flow",
+                lambda: _calculate(self.state, minimise))
+            if problem:
+                QMessageBox.warning(
+                    self, "Tax Optimisation Skipped",
+                    "The tax minimisation optimizer encountered an error "
+                    "and was skipped.\n\n"
+                    "Results shown use the standard (unoptimised) "
+                    "withdrawal schedule.\n\n"
+                    "You can uncheck 'Minimise taxes' or adjust HUF "
+                    "withdrawal settings and try again.")
 
             self._scenario_huf_draws[self._active_scenario_idx] = huf_draws
             self._last_yearly  = p_yearly
             self._last_results = (p_monthly, p_yearly, h_monthly, p_yearly)
             self._last_yearly_rows = p_yearly
+            self._scenario_info[self._active_scenario_idx] = dict(
+                print_=results_file.fingerprint(self.state.to_dict()),
+                minimise=self.chk_tax_optimise.isChecked(),
+                saved_at=dt.datetime.now().isoformat(timespec="minutes"))
             self._populate_tabs(p_monthly, p_yearly, h_monthly)
+            self._show_results_age(self._active_scenario_idx)
+            self._keep_results(self._active_scenario_idx)
             self.statusBar().showMessage(
                 f"Done. "
                 f"{len(p_monthly)} personal months, {len(h_monthly)} HUF months.")
@@ -2558,6 +2806,8 @@ class MainWindow(QMainWindow):
 
     def _look_after_metrics(self):
         try:
+            if self._calculating:
+                return                                   # until the next look
             if self._metrics_job is not None:
                 self._metrics_job.poll()                 # leaves no zombie
             if weekly_metrics.should_start():
@@ -2640,6 +2890,8 @@ class MainWindow(QMainWindow):
         if all(a.to_dict() == b.to_dict() for a, b in zip(self.scenarios, new)):
             return
         self.scenarios[:] = new
+        for si in range(4):
+            self._show_results_age(si)
         self.statusBar().showMessage(
             f"Your funds now use the figures of "
             f"{dt.date.fromtimestamp(stamp[1]):%d %b %Y}. Run Calculations to "
@@ -3117,10 +3369,12 @@ class MainWindow(QMainWindow):
             self._scenario_sensitivity = [None, None, None, None]
             self._scenario_mc = [None, None, None, None]
             self._scenario_huf_draws = [{}, {}, {}, {}]
+            self._scenario_info = [None, None, None, None]
             # Sync all per-scenario widgets to defaults
             for si in range(4):
                 sw = self._swidgets[si]
                 sw['chk_tax_optimise'].setChecked(False)
+            self._project_path = None
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
             self._show_conservative()
@@ -3159,6 +3413,7 @@ class MainWindow(QMainWindow):
             self._scenario_sensitivity = [None, None, None, None]
             self._scenario_mc = [None, None, None, None]
             self._scenario_huf_draws = [{}, {}, {}, {}]
+            self._scenario_info = [None, None, None, None]
             # Update output_dir to the folder containing the project file
             project_dir = Path(path).parent
             if project_dir.exists():
@@ -3172,9 +3427,78 @@ class MainWindow(QMainWindow):
             self._show_conservative()
             inv = self.state.investment_date
             self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
-            self.statusBar().showMessage(f"Loaded: {path}")
+            self._project_path = Path(path)
+            found = self._load_results()
+            self.statusBar().showMessage(f"Loaded: {path}{found}")
         except Exception as e:
             QMessageBox.critical(self, "Load Error", str(e))
+
+    # ── Cash flows kept with the project ──────────────────────────────────────
+    def _keep_results(self, si: int):
+        """Write option `si`'s cash flows next to the project file, so that
+        opening the project shows them again. Nothing depends on them, so a
+        full disk or a read-only folder is only mentioned."""
+        if self._project_path is None:
+            return                              # kept when the project is saved
+        path = results_file.path_for(self._project_path, si)
+        results, info = self._scenario_results[si], self._scenario_info[si]
+        try:
+            if results is None or info is None:
+                path.unlink(missing_ok=True)
+            else:
+                results_file.save(
+                    path, info["print_"], info["minimise"], *results[:3],
+                    self._scenario_huf_draws[si], info["saved_at"])
+        except OSError as exc:
+            self.statusBar().showMessage(f"Cash flows not kept: {exc}")
+
+    def _show_results_age(self, si: int):
+        """When option `si`'s cash flows were calculated, and whether from the
+        plan as it is now."""
+        info = self._scenario_info[si]
+        if info is None:
+            return
+        old = info["print_"] != results_file.fingerprint(
+            self.scenarios[si].to_dict())
+        when = dt.datetime.fromisoformat(info["saved_at"])
+        label = self._swidgets[si]['busy']
+        label.setStyleSheet(
+            f"color:{'#c0392b' if old else '#27ae60'};padding-left:12px;")
+        label.setText(f"Calculated {when:%d %b %Y, %H:%M}" + (
+            ". Something has changed since: Run Calculations again"
+            if old else ""))
+
+    def _load_results(self) -> str:
+        """Show the cash flows kept with the project; what was found."""
+        active, found = self._active_scenario_idx, []
+        for si in range(4):
+            kept = results_file.load(
+                results_file.path_for(self._project_path, si))
+            self._active_scenario_idx = si
+            self._update_active_tab_aliases()
+            for key, words in self._placeholders.items():
+                self._clear_layout(self._stabs[si][key])
+                self._stabs[si][key].addWidget(_placeholder(words))
+            self._swidgets[si]['busy'].setText("")
+            self.chk_tax_optimise.setChecked(bool(kept and kept.minimise))
+            if kept is None:
+                continue
+            self._last_results = (kept.p_monthly, kept.p_yearly, kept.h_monthly,
+                                  kept.p_yearly)
+            self._last_yearly = kept.p_yearly
+            self._scenario_huf_draws[si] = kept.huf_draws
+            self._scenario_info[si] = dict(
+                print_=kept.print_, minimise=kept.minimise,
+                saved_at=kept.saved_at)
+            self._populate_tabs(kept.p_monthly, kept.p_yearly, kept.h_monthly)
+            self._show_results_age(si)
+            found.append(si)
+        self._active_scenario_idx = active
+        self._update_active_tab_aliases()
+        if not found:
+            return ""
+        return ("  Cash flows shown for Option "
+                + ", ".join(str(si + 1) for si in found))
 
     def _save_project(self):
         # Default filename in the user's output directory
@@ -3192,6 +3516,9 @@ class MainWindow(QMainWindow):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
             self.statusBar().showMessage(f"Saved: {path}")
+            self._project_path = Path(path)
+            for si in range(4):
+                self._keep_results(si)
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
 
@@ -3271,6 +3598,11 @@ class MainWindow(QMainWindow):
                 # 4b. Combined Annual Summary
                 p = folder / f"{prefix}_{opt_label}_Combined_Annual_Summary.csv"
                 _write_csv(p, *_annual_csv("combined", p_yearly))
+                files.append(p.name)
+
+                # 4c. What to buy and sell, one row each
+                p = folder / f"{prefix}_{opt_label}_Actions.csv"
+                _write_csv(p, ACTION_CSV_COLS, _action_rows(p_monthly, h_monthly))
                 files.append(p.name)
 
                 # 5. Sensitivity (if available)

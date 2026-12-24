@@ -238,6 +238,7 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `Gain Debt/Equity/Other` | Gain component of withdrawal (taxable) |
 | `Reinvested`, `Reinvested In` | The part of the sales that went back into funds, and which funds |
 | `Net from Sales` | Sold less reinvested: the cash that left the funds |
+| `Actions` | What to buy and sell, and in which account |
 | `Ind Tax Paid (Apr)` | Tax paid in April (FY-end settlement) |
 | `FD Tax Benchmark` | Equivalent tax if invested in FD |
 | `Corpus Debt/Eq/Other End` | Corpus at end of month |
@@ -268,6 +269,7 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `Debt/Equity/Other Sold`, `Tax on … Sold` | Units sold in the year and the tax on them |
 | `Reinvested`, `Reinvested In` | The part of the sales that went back into funds, and which funds. Not in the combined file |
 | `Net from Sales` | Sold less reinvested: the cash that left the funds. Not in the combined file |
+| `Actions` | What to buy and sell in the year, and in which account. Not in the combined file |
 | `Tax` | All income tax of that purse for the year |
 | `Net Cash` | Spendable cash after tax, other income included. In the combined file: `Fund Withdrawals` + `Other Income` - `Total Tax Paid` = `Total` |
 | `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
@@ -275,6 +277,14 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `Total Tax Paid` | Personal + HUF tax |
 | `FD Tax Benchmark` | Personal tax if the starting corpus were in an FD |
 | `Tax Saved` | Benchmark less personal tax, if positive |
+
+### `*_Actions.csv`
+One row for each thing to do, both purses, in order of time: month, purse, action (`Open account`, `Buy`, `Sell`, `Reinvest`), fund, account, units and amount in ₹ lakhs. `Buy` is new money; `Reinvest` is paid for by sales. The `Actions` column of the monthly and annual tables shows the same.
+
+A fund is spread over up to `folio_max_cohorts` accounts (config), named by `folio_names`, because units are sold oldest first within each account. Money reinvested in a second account can be drawn on before the older, dearer units in the first. `folio_cohort_threshold = 0.0` keeps every fund in one account.
+
+### `*.option1.results.json.gz` to `*.option4.results.json.gz`
+The last cash flows of each option, next to the project file. Opening the project shows them again; if anything has changed since, the line next to **Minimise taxes** says so. Safe to delete.
 
 ### `Fund_Metrics_Output.csv`
 742 rows (one per fund), 60 columns. Key columns:

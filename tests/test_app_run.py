@@ -182,3 +182,93 @@ def test_the_march_trades_are_exported_when_the_harvest_is_on(
     assert rows[0] == "FY Year,Purse,Action,Fund Name,Amount (L),Gain (L)"
     assert {r.split(",")[1] for r in rows[1:]} == {"Personal", "HUF"}
     assert {r.split(",")[2] for r in rows[1:]} == {"Sell", "Buy"}
+
+
+# ── while it calculates, and afterwards ──────────────────────────────────────
+def test_the_window_waits_and_says_so(window, monkeypatch):
+    seen, real = {}, gui._calculate
+
+    def slow(state, minimise):
+        gui.QThread.msleep(1300)
+        return real(state, minimise)
+    monkeypatch.setattr(gui, "_calculate", slow)
+
+    def look():
+        seen.setdefault("text", window.lbl_busy.text())
+        seen.setdefault("shades", set()).add(window.lbl_busy.styleSheet())
+        seen["button"] = window.btn_run.isEnabled()
+        seen["menus"] = window.menuBar().isEnabled()
+        window._run_calculations()                  # does not start another
+        window.close()                              # waits for the end
+        seen["open"] = window.isVisible()
+    window.show()
+    for ms in (200, 700, 1200):
+        gui.QTimer.singleShot(ms, look)
+    window._run_calculations()
+    assert seen["text"] == "Calculating the 30-year cash flow"
+    assert len(seen["shades"]) == 2                 # it flashes
+    assert not seen["button"] and not seen["menus"] and seen["open"]
+    assert window.btn_run.isEnabled() and window.menuBar().isEnabled()
+    assert window.lbl_busy.text().startswith("Calculated ")
+    assert "again" not in window.lbl_busy.text() and window._last_yearly_rows
+
+
+def test_an_error_in_the_calculation_is_shown(window, monkeypatch):
+    def broken(*a):
+        raise ValueError("no such fund")
+    monkeypatch.setattr(gui, "_calculate", broken)
+    window._run_calculations()
+    assert "no such fund" in window.said[0][2] and window.btn_run.isEnabled()
+
+
+def save_as(window, monkeypatch, path):
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        lambda *a, **k: (str(path), ""))
+    window._save_project()
+
+
+def test_cash_flows_come_back_with_the_project(window, qtbot, tmp_path, monkeypatch):
+    window._run_calculations()
+    results = window._last_results
+    path = tmp_path / "t_project.swp.json"
+    save_as(window, monkeypatch, path)
+    again = gui.MainWindow(output_dir=tmp_path, user_name="t")
+    qtbot.addWidget(again)
+    again.load_project(path)
+    assert again._last_results == results
+    assert again._scenario_results[1] is None
+    assert "Run Calculations" not in again.lbl_busy.text()
+    assert again.tab_pm_l.itemAt(1).widget().rowCount() >= len(results[0])
+
+    # A later run is kept without saving the project again
+    again.chk_tax_optimise.setChecked(True)
+    again._run_calculations()
+    third = gui.MainWindow(output_dir=tmp_path, user_name="t")
+    qtbot.addWidget(third)
+    third.load_project(path)
+    assert third._last_results == again._last_results
+    assert third._scenario_huf_draws == again._scenario_huf_draws
+    assert third.chk_tax_optimise.isChecked()
+
+    # The plan was changed after the run: shown, but not as up to date
+    third.state.annual_requirements = {1: 30.0}
+    save_as(third, monkeypatch, path)
+    again.load_project(path)
+    assert again._last_results == third._last_results
+    assert "Run Calculations again" in again.lbl_busy.text()
+
+    # A project without cash flows does not keep the ones on show
+    save_as(window, monkeypatch, tmp_path / "other.swp.json")
+    for p in tmp_path.glob("other.option*"):
+        p.unlink()
+    again.load_project(tmp_path / "other.swp.json")
+    assert again._last_results is None and again.tab_pm_l.count() == 1
+
+
+def test_a_damaged_results_file_is_ignored(window, tmp_path, monkeypatch):
+    window._run_calculations()
+    path = tmp_path / "t_project.swp.json"
+    save_as(window, monkeypatch, path)
+    (tmp_path / "t_project.option1.results.json.gz").write_bytes(b"\x1f\x8bnot")
+    window.load_project(path)
+    assert window._last_results is None and not window.said

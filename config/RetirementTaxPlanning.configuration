@@ -50,10 +50,16 @@ exit_load_fraction = 0.01
 # huf_withdrawal_chunks schedule applies unchanged. HANDOVER 4.2.
 huf_ration_k = 0.0
 
-folio_cohort_threshold = 0.0
+folio_cohort_threshold = 0.10
 
-# Hard ceiling on simultaneous folios per fund, whatever the threshold implies.
-folio_max_cohorts = 5
+# How many accounts each fund may be spread over. Three saved nearly as much
+# tax as five or nine.
+folio_max_cohorts = 3
+
+# What the Actions column calls them, in the order they come into use. The
+# broker changes first: units in one demat account form a single queue, so two
+# demat accounts at different brokers are the surest way to keep them apart.
+folio_names = B1-FA, B2-FA, B3-FA, B1-FB, B2-FB, B3-FB, B1-FC, B2-FC, B3-FC
 
 # Month index at which Bounded Smart Withdrawal activates (corpus needs time to drift)
 smart_withdrawal_start_month = 18
