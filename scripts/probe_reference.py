@@ -243,7 +243,9 @@ def main() -> None:
 
     for k, folio, label in SWEEP:
         with_gates(k, folio)
-        tax, end = totals(AppState.from_dict(build_a1()))
+        state = AppState.from_dict(build_a1())
+        state.accounts_per_fund = 5 if folio else 1     # as the model has it
+        tax, end = totals(state)
         row = f"{k:>6.2f} {folio:>7.2f} {tax:>9.2f} {end:>10.1f}"
         if not skip_ref:
             rtax, rend = reference(k, folio)

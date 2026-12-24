@@ -72,10 +72,8 @@ def slab_tax(income, chunk, person):
 def done(request, monkeypatch):
     config.get("cess_rate")
     monkeypatch.setitem(config._data, "yearly_harvest", True)
-    monkeypatch.setitem(config._data, "folio_cohort_threshold",
-                        0.1 if request.param > 1 else 0.0)
-    monkeypatch.setitem(config._data, "folio_max_cohorts", request.param)
     s = plan()
+    s.accounts_per_fund = request.param
     personal, yearly, huf, *_ = project_plan(s)
     return s, dict(personal=personal, huf=huf), yearly
 

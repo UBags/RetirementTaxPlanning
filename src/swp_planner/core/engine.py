@@ -56,6 +56,7 @@ from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.configuration import config
 from swp_planner.core.models import (
+    MAX_ACCOUNTS,
     AppState,
     EquityTaxChunk,
     FundEntry,
@@ -282,7 +283,7 @@ class FolioSet:
         self.folios: Dict[str, FIFOBucket] = {folio_id: FIFOBucket()}
         self.order: List[str] = [folio_id]
         #: Front-lot gain fraction past which fresh money starts a new cohort.
-        #: 0.0 disables splitting -- see _folio_gate().
+        #: 0.0 disables splitting -- see new_folio_set().
         self.threshold: float = threshold
         self.max_cohorts: int = max_cohorts
         self._sold = self._sold_gain = self._bought = 0.0
@@ -677,21 +678,6 @@ class FolioSet:
             bucket.lots = new_lots
         return harvested
 
-def _folio_gate():
-    """(threshold, max_cohorts) from config, both safely defaulted.
-
-    Read with config.get so a stale RetirementTaxPlanning.configuration cannot
-    stop the application starting — config raises AttributeError on a missing
-    key, and this one is new.
-
-    threshold 0.0 disables cohort splitting entirely: exactly one folio is ever
-    opened, every FolioSet operation delegates to it, and behaviour is
-    bit-identical to Phase 4a. That is the gate.
-    """
-    return (float(config.get("folio_cohort_threshold", 0.0)),
-            int(config.get("folio_max_cohorts", 5)))
-
-
 def account_name(purse: str, folio: str) -> str:
     """The name the user knows a folio by: `folio_names`, in that order. The
     HUF has a PAN of its own, so its accounts are not the individual's."""
@@ -702,10 +688,19 @@ def account_name(purse: str, folio: str) -> str:
     return f"HUF {name}" if purse == "huf" else name
 
 
-def new_folio_set() -> "FolioSet":
-    """A FolioSet wired to the configured gate."""
-    t, mx = _folio_gate()
-    return FolioSet(threshold=t, max_cohorts=mx)
+#: Front-lot gain fraction past which new money goes to another account,
+#: unless `folio_cohort_threshold` says otherwise.
+STALE = 0.10
+
+
+def new_folio_set(accounts: int = 1) -> "FolioSet":
+    """A fund's holdings, over up to `accounts` accounts (My Plan → Accounts
+    per Fund). With one, no second account can ever open."""
+    if accounts <= 1:
+        return FolioSet(threshold=0.0, max_cohorts=1)
+    threshold = float(config.get("folio_cohort_threshold", STALE))
+    return FolioSet(threshold=threshold if threshold > 0 else STALE,
+                    max_cohorts=accounts)
 
 
 def yearly_harvest() -> bool:
@@ -1715,7 +1710,7 @@ class Engine:
             if v <= 0.0:
                 continue
             if n not in buckets:
-                buckets[n] = new_folio_set()
+                buckets[n] = new_folio_set(self.state.accounts_per_fund)
                 navs[n] = 1.0
                 match = next((f for f in new_active if f.name == n), None)
                 if match is not None:
@@ -1855,7 +1850,7 @@ class Engine:
         p_fund_buckets: Dict[str, FolioSet] = {}
         p_fund_navs:    Dict[str, float]      = {}
         for f in all_active:
-            bk = new_folio_set()
+            bk = new_folio_set(state.accounts_per_fund)
             if f.name in init_fund_names:
                 bk.invest(f.allocation, 1.0, 0, new_money=True)
             p_fund_buckets[f.name] = bk
@@ -1881,7 +1876,7 @@ class Engine:
         # This ensures HUF follows the identical allocation, rebalancing, and
         # glide-path transitions as the personal corpus.
         h_fund_buckets: Dict[str, FolioSet] = {
-            f.name: new_folio_set() for f in all_active
+            f.name: new_folio_set(state.accounts_per_fund) for f in all_active
         }
 
         # HUF aggregate buckets — kept for backward-compat with h_acc and
@@ -2080,7 +2075,8 @@ class Engine:
                             target_val = curr_total_val * (f.allocation / new_total)
                             if f.name not in p_fund_buckets:
                                 # New fund never seen — create bucket with fresh NAV
-                                p_fund_buckets[f.name] = new_folio_set()
+                                p_fund_buckets[f.name] = new_folio_set(
+                                    state.accounts_per_fund)
                                 p_fund_navs[f.name] = 1.0
                                 # Register in all_funds_map so it gets per-fund growth
                                 all_funds_map[f.name] = f
@@ -2592,7 +2588,8 @@ class Engine:
                         for f in new_active_h:
                             target_val = curr_total_h * (f.allocation / new_total_h)
                             if f.name not in h_fund_buckets:
-                                h_fund_buckets[f.name] = new_folio_set()
+                                h_fund_buckets[f.name] = new_folio_set(
+                                    state.accounts_per_fund)
                                 all_funds_map.setdefault(f.name, f)
                             bk        = h_fund_buckets[f.name]
                             nav       = p_fund_navs.get(f.name, 1.0)
@@ -2660,7 +2657,8 @@ class Engine:
                 for fn, alloc_h in fy_alloc_h.items():
                     share_h = alloc_h / fy_total_h if fy_total_h > 0 else 0.0
                     if fn not in h_fund_buckets:
-                        h_fund_buckets[fn] = new_folio_set()
+                        h_fund_buckets[fn] = new_folio_set(
+                            state.accounts_per_fund)
                     h_fund_buckets[fn].invest(
                         huf_inflow * share_h, p_fund_navs.get(fn, 1.0), m,
                         new_money=True)
@@ -2899,7 +2897,7 @@ class Engine:
                 used = {t.account for r in rows for t in r.trades}
                 rows[0].accounts = [
                     a for a in (account_name(purse, f"F{i}")
-                                for i in range(1, _folio_gate()[1] + 1))
+                                for i in range(1, MAX_ACCOUNTS + 1))
                     if a in used]
             for r in rows:
                 months.setdefault(r.fy_year, []).append(r)
@@ -2968,7 +2966,7 @@ class Engine:
                             weights, fy + 1, w.lo, w.fy)
         for n, f in then.items():
             if n not in buckets:
-                buckets[n] = new_folio_set()
+                buckets[n] = new_folio_set(self.state.accounts_per_fund)
                 navs.setdefault(n, 1.0)
                 fund_types.setdefault(n, f.fund_type)
         held = {n: b.current_value(navs[n]) for n, b in buckets.items()}

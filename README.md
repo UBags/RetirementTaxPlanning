@@ -281,7 +281,7 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 ### `*_Actions.csv`
 One row for each thing to do, both purses, in order of time: month, purse, action (`Open account`, `Buy`, `Sell`, `Reinvest`), fund, account, units and amount in ₹ lakhs. `Buy` is new money; `Reinvest` is paid for by sales. The `Actions` column of the monthly and annual tables shows the same.
 
-A fund is spread over up to `folio_max_cohorts` accounts (config), named by `folio_names`, because units are sold oldest first within each account. Money reinvested in a second account can be drawn on before the older, dearer units in the first. `folio_cohort_threshold = 0.0` keeps every fund in one account.
+**My Plan → Accounts per Fund** sets how many accounts a fund may be held in: 1 (the default), 2 or 3. More than one can lower tax, because units are sold oldest first within each account: money reinvested in a second account can be drawn on before the older, dearer units in the first. It also means more trades, and often a smaller final corpus, because the plan stays closer to its target mix. `folio_names` in the configuration names the accounts.
 
 ### `*.option1.results.json.gz` to `*.option4.results.json.gz`
 The last cash flows of each option, next to the project file. Opening the project shows them again; if anything has changed since, the line next to **Minimise taxes** says so. Safe to delete.
@@ -578,6 +578,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
+| **Accounts per Fund** | 1. My Plan | 1, 2 or 3 accounts for each fund, for all four options; see `*_Actions.csv` |
 | **Use conservative returns derived from 36-month rolling window with … weightage for minima** | 1. My Plan | A checkbox and a number from 0.2 to 0.8 in steps of 0.05 (0.5 to begin with), which take effect on leaving the menu. Adds one more candidate to each fund's expected return, which is always the lowest candidate: weightage × the first major low of its 36-month rolling return + (1 − weightage) × the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too. Debt funds with a forward curve (below) grow along that instead |
 | **Fetch** | 2. Fund Data | Download scheme names; work out the metrics of every fund in the database. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period. **Vol%≤** and **Fall%≤** limit the volatility and worst fall of the whole portfolio, **FStd%≤** and **FDD%≤** those of any one fund. If the return asked for does not fit the portfolio limits, it chooses nothing and gives the highest return that does |

@@ -202,4 +202,5 @@ def _state_with_distinctive_values() -> AppState:
         allocation_params={"total_money": 1500.0},
         conservative_36m=True,
         trough_weight=0.7,
+        accounts_per_fund=3,
     )

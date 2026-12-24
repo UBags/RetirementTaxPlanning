@@ -75,7 +75,7 @@ def optional_switches_off():
     from swp_planner.config.configuration import config
     config.get("cess_rate")                     # make sure it is loaded
     for key in ("min_credit_score", "category_quality", "yearly_harvest",
-                "folio_cohort_threshold", "folio_max_cohorts"):
+                "folio_cohort_threshold"):
         config._data.pop(key, None)
 
 

@@ -320,13 +320,17 @@ def test_reinvested_and_net_columns(qtbot, march_selling):
 # ── several accounts for each fund ───────────────────────────────────────────
 @pytest.fixture
 def accounts(monkeypatch, march_selling):
-    monkeypatch.setitem(config._data, "folio_cohort_threshold", 0.10)
-    monkeypatch.setitem(config._data, "folio_max_cohorts", 3)
     monkeypatch.setitem(config._data, "folio_names", "B1-FA, B2-FA, B3-FA")
 
 
-def test_actions_can_be_carried_out(accounts):
+def three_accounts():
     s = plan("equity")
+    s.accounts_per_fund = 3
+    return s
+
+
+def test_actions_can_be_carried_out(accounts):
+    s = three_accounts()
     personal, yearly, huf, *_ = project_plan(s)
     assert personal[0].accounts[:2] == ["B1-FA", "B2-FA"]
     assert huf[0].accounts and all(a.startswith("HUF B") for a in huf[0].accounts)
@@ -364,7 +368,7 @@ def test_an_emptied_account_is_used_again():
 
 
 def test_actions_column(qtbot, accounts):
-    monthly, huf, combined, personal, yearly, gui = tables(plan("equity"))
+    monthly, huf, combined, personal, yearly, gui = tables(three_accounts())
     j = headings(monthly).index("Actions")
     assert monthly.item(0, j).text().startswith(
         f"Open {len(personal[0].accounts)} accounts,  Buy 6")

@@ -442,6 +442,17 @@ def tax_category(amfi_fund_type: str) -> str:
     return "debt"
 
 
+MAX_ACCOUNTS = 3        # five or nine saved hardly any more tax
+
+
+def clamp_accounts(value) -> int:
+    """1 for anything that is not a number, as in files from before this."""
+    try:
+        return min(MAX_ACCOUNTS, max(1, int(value)))
+    except (TypeError, ValueError):
+        return 1
+
+
 def clamp_trough_weight(value) -> float:
     """The nearest weightage on offer; the default if there is none."""
     if value is None:
@@ -725,6 +736,10 @@ class AppState:
     # The low's share of that figure; the high after it has the rest.
     trough_weight: float = TROUGH_WEIGHT
 
+    # My Plan → Accounts per Fund: how many accounts one fund may be held in.
+    # Units are sold oldest first within each account.
+    accounts_per_fund: int = 1
+
     # Number of years centred on each chunk boundary over which the glide-path
     # interpolation spreads the rebalance.  Only used in Mode B.
     rebalance_spread_years: int = 4
@@ -956,6 +971,7 @@ class AppState:
             "allocation_mode", "rebalance_spread_years",
             "selected_robustness_rank", "bi_tolerances",
             "allocation_params", "conservative_36m", "trough_weight",
+            "accounts_per_fund",
         }
         d = {k: v for k, v in d.items() if k in known_keys}
 
@@ -989,6 +1005,7 @@ class AppState:
             allocation_params=d.get("allocation_params", None),
             conservative_36m=bool(d.get("conservative_36m", False)),
             trough_weight=clamp_trough_weight(d.get("trough_weight")),
+            accounts_per_fund=clamp_accounts(d.get("accounts_per_fund")),
         )
         # ── Migration: populate missing chunks from older save files ─────
         # These span the whole plan, so they are keyed to the horizon rather

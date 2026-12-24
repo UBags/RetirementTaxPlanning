@@ -80,18 +80,11 @@ def _single_folio(lots) -> FolioSet:
 
 # ── the gate ─────────────────────────────────────────────────────────────────
 
-def test_the_gate_opens_exactly_one_folio():
-    """Every "inert" claim across six Phase 4 commits rests on this.
-
-    At folio_cohort_threshold = 0.0 a FolioSet must open exactly one folio no
-    matter how it is invested, so every len(bk.order) > 1 guard in the engine
-    is unreachable and no snapshot can move. Nothing asserted it until now.
-    """
-    assert config.get("folio_cohort_threshold", 0.0) == 0.0, (
-        "The gate is open. These inertness assumptions no longer hold, and the "
-        "engine's guarded multi-folio branches are live -- which is the point "
-        "at which the golden snapshots must be reviewed, not regenerated.")
-    fs = new_folio_set()
+def test_one_account_never_becomes_two(monkeypatch):
+    """One account must stay one, whatever is invested and whatever the
+    configuration says, so that nothing about several accounts can touch it."""
+    monkeypatch.setitem(config._data, "folio_cohort_threshold", 0.1)
+    fs = new_folio_set(1)
     rng = random.Random(1)
     for k in range(60):
         fs.invest(rng.uniform(1.0, 50.0), 1.0 + 0.07 * k, k * 6)

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import QDate, QEventLoop, QObject, QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -80,7 +80,13 @@ from swp_planner.core.engine import (
     run_sensitivity,
     sold,
 )
-from swp_planner.core.models import AppState, clamp_trough_weight, default_state, tax_category
+from swp_planner.core.models import (
+    MAX_ACCOUNTS,
+    AppState,
+    clamp_trough_weight,
+    default_state,
+    tax_category,
+)
 from swp_planner.funddata import weekly_metrics
 from swp_planner.gui.fund_dialog import FundAllocationDialog
 from swp_planner.gui.metrics_file import describe, lacks_low_and_high, newer_metrics, use_metrics
@@ -166,7 +172,7 @@ def _actions_short(accounts: list, trades: list) -> str:
     """The same for a table cell: in full if it is one thing, else counted."""
     if len(trades) == 1 and not accounts:
         return _trade_text(trades[0])
-    out = [f"Open {len(accounts)} accounts"] if accounts else []
+    out = [f"Open {len(accounts)} account{'s' if len(accounts) > 1 else ''}"] if accounts else []
     for action in ("Buy", "Sell", "Reinvest"):
         n = sum(t.action == action for t in trades)
         if n:
@@ -1542,6 +1548,7 @@ class MainWindow(QMainWindow):
         self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
         self._act(m, "FD Rates (tax comparison)...", self._open_fd_rate_chunks)
         m.addSeparator()
+        self._accounts_menu(m)
         m.addAction(self._conservative_item())
         # The tick and the weightage take effect together, once, on leaving
         # the menu: it stays open while the two are being set.
@@ -1576,6 +1583,41 @@ class MainWindow(QMainWindow):
         self._act(m, "Evaluate && Apply Best Chunk...", self._evaluate_best_chunk)
         self._act(m, "Return Rate Chunks...",        self._open_return_rate)
         self._act(m, "Debt:Equity Split...",         self._open_split)
+
+    def _accounts_menu(self, menu):
+        sub = menu.addMenu("Accounts per Fund")
+        sub.setToolTipsVisible(True)
+        group = QActionGroup(self)
+        self._accounts_actions = {}
+        for n in range(1, MAX_ACCOUNTS + 1):
+            a = sub.addAction(f"{n} account{'s' if n > 1 else ''}")
+            a.setCheckable(True)
+            a.setToolTip(
+                "Each fund stays in one account." if n == 1 else
+                f"Each fund may be held in up to {n} accounts. Units are sold\n"
+                "oldest first in each account, so money reinvested in another\n"
+                "one can be drawn on before older units with more gain.\n"
+                "Less tax, but more trades, and often a smaller corpus.")
+            a.triggered.connect(lambda _=False, n=n: self._set_accounts(n))
+            group.addAction(a)
+            self._accounts_actions[n] = a
+        self._show_accounts()
+
+    def _show_accounts(self):
+        self._accounts_actions[self.state.accounts_per_fund].setChecked(True)
+
+    def _set_accounts(self, n: int):
+        """For all four options at once."""
+        if all(s.accounts_per_fund == n for s in self.scenarios):
+            return
+        for s in self.scenarios:
+            s.accounts_per_fund = n
+        self._show_accounts()
+        for si in range(4):
+            self._show_results_age(si)
+        self.statusBar().showMessage(
+            f"Up to {n} account{'s' if n > 1 else ''} for each fund. "
+            "Run Calculations on each option to see the effect.")
 
     def _act(self, menu, label, slot):
         a = QAction(label, self)
@@ -3410,6 +3452,7 @@ class MainWindow(QMainWindow):
             self._update_active_tab_aliases()
             self._update_fd_rate_label()
             self._show_conservative()
+            self._show_accounts()
 
     def _open_project(self):
         start_dir = str(self.output_dir)
@@ -3457,6 +3500,9 @@ class MainWindow(QMainWindow):
             for s in self.scenarios:
                 s.set_conservative_36m(on, weight)
             self._show_conservative()
+            for s in self.scenarios:
+                s.accounts_per_fund = self.state.accounts_per_fund
+            self._show_accounts()
             inv = self.state.investment_date
             self.date_edit.setDate(QDate(inv.year, inv.month, inv.day))
             self._project_path = Path(path)

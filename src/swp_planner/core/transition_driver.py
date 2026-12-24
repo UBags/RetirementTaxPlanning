@@ -85,7 +85,7 @@ def _cache_key(state: AppState, margin: float, damping: float,
              or getattr(state, "user_id", None))
     payload = json.dumps(state.to_dict(), sort_keys=True, default=str)
     gates = (config.get("huf_ration_k", 0.0),
-             config.get("folio_cohort_threshold", 0.0))
+             config.get("folio_cohort_threshold"))
     # The search parameters belong in the key too. They change the answer, so
     # a key without them hands a damped plan back to an undamped caller --
     # caught by `test_undamped_iteration_does_not_settle` the moment the cache
