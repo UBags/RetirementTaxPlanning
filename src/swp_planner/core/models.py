@@ -11,6 +11,7 @@ from math import fsum
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHT_RANGE
+from swp_planner.core import forward_return
 
 # Plan length in financial years for a state that does not say otherwise --
 # both the dataclass default and the value a pre-horizon save file loads as.
@@ -151,7 +152,7 @@ class AllocationChunk:
         total = weight = 0.0
         for f in self.funds:
             if f.allocation > 0:
-                cagr = f.expected_return(default=7.0)
+                cagr = f.return_over(self.year_from, self.year_to, default=7.0)
                 total  += cagr * f.allocation
                 weight += f.allocation
         return (total / weight / 100) if weight > 0 else 0.07
@@ -168,7 +169,7 @@ class AllocationChunk:
         for fname, w in self.target_weights.items():
             f = fund_map.get(fname)
             if f and w > 0:
-                cagr = f.expected_return(default=7.0)
+                cagr = f.return_over(self.year_from, self.year_to, default=7.0)
                 total  += cagr * w
                 weight += w
         return (total / weight / 100) if weight > 0 else self.portfolio_yield()
@@ -219,7 +220,7 @@ class AllocationChunk:
         total = weight = 0.0
         for f in self.funds:
             if f.allocation > 0 and f.fund_type == fund_type:
-                cagr = f.expected_return(default=7.0)
+                cagr = f.return_over(self.year_from, self.year_to, default=7.0)
                 total  += cagr * f.allocation
                 weight += f.allocation
         return (total / weight / 100) if weight > 0 else None
@@ -286,6 +287,37 @@ class FundEntry:
     # fund_type is the TAX category ("debt"/"equity"/"other");
     # amfi_fund_type is the AMFI regulatory sub-category.
     amfi_fund_type: Optional[str] = None
+    # Inputs of core/forward_return.py, percent and months. None until fund
+    # metrics that have them are imported: every year then earns
+    # expected_return(), as before.
+    forward_model: Optional[str] = None
+    cycle_low: Optional[float] = None
+    cycle_high: Optional[float] = None
+    now_cagr_3: Optional[float] = None
+    half_cycle_months: Optional[float] = None
+    long_term_cagr: Optional[float] = None
+
+    def yearly_returns(self) -> Optional[tuple]:
+        """This fund's return in year 1, 2, ... in percent, or None."""
+        if self.forward_model is None:
+            return None
+        return forward_return.yearly_returns(
+            self.forward_model, self.cycle_low, self.cycle_high,
+            self.now_cagr_3, self.half_cycle_months, self.long_term_cagr,
+            self.expected_return())
+
+    def return_in_year(self, year: int) -> Optional[float]:
+        """What the engine grows this fund at in plan year `year`, percent."""
+        ahead = self.yearly_returns()
+        return (self.expected_return() if ahead is None
+                else forward_return.in_year(ahead, year))
+
+    def return_over(self, first: int, last: int,
+                    default: Optional[float] = None) -> Optional[float]:
+        """The same as one yearly figure for plan years `first` to `last`."""
+        ahead = self.yearly_returns()
+        return (self.expected_return(default=default) if ahead is None
+                else forward_return.over_years(ahead, first, last))
 
     def expected_return(self, default: Optional[float] = None) -> Optional[float]:
         """This fund's expected annual return, in PERCENT.
@@ -1165,6 +1197,14 @@ class AppState:
                               ("trough_peak_cagr", "Trough_Peak_CAGR_3Y")):
                 v = _f(col)
                 setattr(fund, attr, v * 100 if v is not None else None)
+            fund.forward_model = (row.get("Forward_Model") or "").strip() or None
+            for attr, col in (("cycle_low", "Cycle_Low_3Y"),
+                              ("cycle_high", "Cycle_High_3Y"),
+                              ("now_cagr_3", "Now_CAGR_3Y"),
+                              ("long_term_cagr", "Long_Term_CAGR")):
+                v = _f(col)
+                setattr(fund, attr, v * 100 if v is not None else None)
+            fund.half_cycle_months = _f("Half_Cycle_Months")
             # The AMFI regulatory sub-category. Present in column 1 of the CSV
             # since the beginning and never read until now, so amfi_fund_type
             # was always None -- which is why liquid funds had to be
@@ -1276,14 +1316,16 @@ class AppState:
         chunks = self.allocation_chunks if self.allocation_chunks else []
         if not chunks:
             # Single flat fund list — treat as one chunk
-            chunks_to_eval = [(f"Years 1-{self.horizon}", self.funds)]
+            chunks_to_eval = [(f"Years 1-{self.horizon}", self.funds,
+                               (1, self.horizon))]
         else:
             chunks_to_eval = [
-                (f"Chunk {i+1} (Yr {ac.year_from}-{ac.year_to})", ac.funds)
+                (f"Chunk {i+1} (Yr {ac.year_from}-{ac.year_to})", ac.funds,
+                 (ac.year_from, ac.year_to))
                 for i, ac in enumerate(chunks)
             ]
 
-        for label, funds in chunks_to_eval:
+        for label, funds, years in chunks_to_eval:
             active = [f for f in funds if f.allocation > 0]
             total_alloc = fsum(f.allocation for f in active)
             if total_alloc == 0:
@@ -1294,7 +1336,7 @@ class AppState:
             debt_alloc = eq_alloc = 0.0
             for f in active:
                 w = f.allocation / total_alloc
-                cagr = f.expected_return(default=7.0)  # percentages
+                cagr = f.return_over(*years, default=7.0)  # percentages
                 w_return   += w * cagr
                 w_sharpe   += w * f.sharpe
                 w_combined += w * f.combined_ratio
@@ -1403,7 +1445,7 @@ class AppState:
         weight = 0.0
         for f in self.funds:
             if f.allocation > 0:
-                cagr = f.expected_return(default=7.0)
+                cagr = f.return_over(1, self.horizon, default=7.0)
                 total += cagr * f.allocation
                 weight += f.allocation
         return (total / weight / 100) if weight > 0 else 0.07
@@ -1414,7 +1456,7 @@ class AppState:
         total = weight = 0.0
         for f in self.funds:
             if f.allocation > 0 and f.fund_type == fund_type:
-                cagr = f.expected_return(default=7.0)
+                cagr = f.return_over(1, self.horizon, default=7.0)
                 total += cagr * f.allocation
                 weight += f.allocation
         return (total / weight / 100) if weight > 0 else None

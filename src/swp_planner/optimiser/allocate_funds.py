@@ -120,6 +120,7 @@ from swp_planner.config.chunk_defaults import (
     TROUGH_WEIGHT,
 )
 from swp_planner.config.configuration import config, get_project_root
+from swp_planner.core import forward_return
 from swp_planner.fund_filters.fund_score import sharpe_percentiles
 
 if TYPE_CHECKING:                       # never executed
@@ -205,6 +206,19 @@ def drop_weak_credit(df: pd.DataFrame, min_credit: float,
     return df.drop(df.index[[i for i, _ in out]])
 
 
+def _average_ahead(row: dict, years: int = 30) -> float:
+    """Yearly return that Run Calculations gives this fund over the plan."""
+    def pct(col, scale=100):
+        v = pd.to_numeric(row.get(col), errors="coerce")
+        return None if pd.isna(v) else float(v) * scale
+    ahead = forward_return.yearly_returns(
+        str(row["Forward_Model"]), pct("Cycle_Low_3Y"), pct("Cycle_High_3Y"),
+        pct("Now_CAGR_3Y"), pct("Half_Cycle_Months", 1), pct("Long_Term_CAGR"),
+        pct("plan_ret"))
+    return (row["plan_ret"] if ahead is None
+            else forward_return.over_years(ahead, 1, years) / 100)
+
+
 def load_and_filter(csv_path: str, min_history_months: int,
                     category_quality: bool = False,
                     min_credit: float = 0.0,
@@ -282,6 +296,8 @@ def load_and_filter(csv_path: str, min_history_months: int,
             df[_c] = pd.concat([df[_c], _tp], axis=1).min(axis=1)
         print(f"  Returns: {trough_weight:.2f} x the 36-month low + "
               f"{1 - trough_weight:.2f} x the high after it also counts")
+    if "Forward_Model" in df.columns:
+        df["plan_ret"] = [_average_ahead(r) for r in df.to_dict("records")]
 
     # adj_std: worst-case std dev = max of Max_Std_Dev rolling columns (3Y/5Y/7Y/10Y).
     # Max_Std_Dev_XY is the highest std dev seen in any rolling XY window,

@@ -1021,6 +1021,10 @@ class Engine:
     def _fund_annual_return(self, fund: FundEntry, fy: int) -> float:
         """Per-fund annual return from its own CAGR data.
 
+        A fund whose metrics hold a forward model (core/forward_return.py)
+        earns a different return each year; the text below is about the others,
+        and about the usual figure that model starts from for equity.
+
         Historical mode (default):
             Uses min(Avg_CAGR_3Y, Avg_CAGR_5Y, Avg_CAGR_7Y, Avg_CAGR_10Y) —
             the worst of the four rolling-average windows.  This is the same
@@ -1062,7 +1066,7 @@ class Engine:
         # Historical mode — HANDOVER 2.1: standardise on min(Avg_CAGR_*).
         # Same metric as AllocationChunk.optimized_yield(), which feeds
         # return_chunks, the UI, and the Monte Carlo deterministic mean.
-        _pct = fund.expected_return()
+        _pct = fund.return_in_year(fy)
         if _pct is not None:
             return _pct / 100.0
         # Fallback: the pre-2.1 chain, kept verbatim so a FundEntry loaded

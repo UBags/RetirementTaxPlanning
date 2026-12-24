@@ -91,6 +91,7 @@ import requests
 from scipy import stats
 from tqdm import tqdm
 
+from swp_planner.core import forward_return
 from swp_planner.fund_filters.maturity import maturity
 from swp_planner.funddata import nav_adjust
 from swp_planner.funddata.amfi_format import canonical_category, split_nav_line
@@ -1818,6 +1819,11 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
     _floor = _MIN_READINGS.get(_label, 12)
     _pctile = float(np.percentile(cagrs, _pct)) if len(cagrs) >= _floor else None
     _low, _high = trough_and_peak(cagrs if len(cagrs) >= _floor else [])
+    _cycle = {}
+    if len(cagrs) >= _floor:
+        _i, _j = forward_return.last_cycle(cagrs)
+        _cycle = {"low": cagrs[_i], "high": cagrs[_j], "now": cagrs[-1],
+                  "half_cycle": _j - _i}
 
     return {
         "avg_cagr":     float(np.mean(cagrs)),
@@ -1826,6 +1832,7 @@ def _rolling_stats(nav: pd.Series, ret: pd.Series, window_months: int) -> dict:
         "pctile_used":  _pct,
         "trough_cagr":  _low,
         "peak_cagr":    _high,
+        "_cycle":       _cycle,          # see core/forward_return.py
         # Window end dates, aligned 1:1 with _cagrs below.
         "_cagr_dates":  [str(d.date()) if hasattr(d, "date") else str(d)
                          for d in cagr_dates],
@@ -1987,6 +1994,27 @@ def _metrics_for_window(
     }
 
 
+def _forward_model(fund_type: str, fund_name: str) -> str:
+    """Debt funds follow the rate cycle; the rest grow. Gold and silver are on
+    the debt benchmark for want of a better one, but have no rate cycle."""
+    kind = benchmark_kind(fund_type, fund_name)
+    if kind != "debt":
+        return kind
+    metal = re.search(r"\b(gold|silver)\b", f"{fund_type} {fund_name}", re.I)
+    return forward_return.HYBRID if metal else forward_return.CYCLE
+
+
+def _long_term(nav: pd.Series, rolling: dict) -> float:
+    """The lowest of the return since inception and the average 5, 7 and
+    10-year rolling returns; blank under five years."""
+    years = (len(nav) - 1) / 12
+    if years < 5 or nav.iloc[0] <= 0:
+        return np.nan
+    averages = [(rolling.get(w) or {}).get("avg_cagr") for w in ("5Y", "7Y", "10Y")]
+    return min([float((nav.iloc[-1] / nav.iloc[0]) ** (1 / years) - 1)]
+               + [a for a in averages if a is not None and np.isfinite(a)])
+
+
 def compute_metrics(eom: pd.DataFrame, fund_type: str,
                     fund_name: str = "") -> dict:
     """
@@ -2108,6 +2136,15 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str,
 
     out["Trough_CAGR_3Y"] = _r(rolling["3Y"].get("trough_cagr"))
     out["Peak_CAGR_3Y"]   = _r(rolling["3Y"].get("peak_cagr"))
+
+    # What core/forward_return.py needs.
+    cycle = rolling["3Y"].get("_cycle") or {}
+    out["Forward_Model"]      = _forward_model(fund_type, fund_name)
+    out["Cycle_Low_3Y"]       = _r(cycle.get("low"))
+    out["Cycle_High_3Y"]      = _r(cycle.get("high"))
+    out["Now_CAGR_3Y"]        = _r(cycle.get("now"))
+    out["Half_Cycle_Months"]  = _r(cycle.get("half_cycle"))
+    out["Long_Term_CAGR"]     = _r(_long_term(nav, rolling))
 
     # Side-channel: raw rolling series for chart popup.
     # Stored under "_rolling_series" key — stripped before CSV export.
@@ -2478,6 +2515,8 @@ def main():
         "Max_Std_Dev_5Y",  "Worst_Max_DD_5Y",
         "Avg_CAGR_3Y",     "Min_CAGR_3Y",     "Pctile_CAGR_3Y",
         "Trough_CAGR_3Y",  "Peak_CAGR_3Y",
+        "Forward_Model",   "Cycle_Low_3Y",    "Cycle_High_3Y",
+        "Now_CAGR_3Y",     "Half_Cycle_Months", "Long_Term_CAGR",
         "Avg_Std_Dev_3Y",
         "Max_Std_Dev_3Y",  "Worst_Max_DD_3Y",
         "Combined_Ratio_10Y", "Combined_Ratio_7Y",

@@ -2305,6 +2305,11 @@ class MainWindow(QMainWindow):
                      "average of minima and maxima.\n\n"
                      "Run Fund Data → Fetch Fund Metrics and choose Yes when it offers to update "
                      "your funds.")
+        if any(f.forward_model == "cycle" and f.name in held
+               for s in self.scenarios for f in s._every_fund()):
+            text += ("\n\nDebt funds grow along their own 36-month cycle. For "
+                     "them this setting only affects which funds Allocate "
+                     "Capital picks.")
         text += ("\n\nPress Run Calculations on each option to see the "
                  "effect.\n\nThe funds themselves were chosen without this "
                  "change. Allocate Capital will take it into account."
@@ -2586,6 +2591,10 @@ class MainWindow(QMainWindow):
                                              "combined_ratio", "cagr_1", "cagr_3",
                                              "cagr_5", "cagr_10", "worst_exp_ret",
                                              "amfi_fund_type",
+                                             "forward_model", "cycle_low",
+                                             "cycle_high", "now_cagr_3",
+                                             "half_cycle_months",
+                                             "long_term_cagr",
                                              "trough_cagr", "peak_cagr",
                                              "trough_peak_cagr",
                                              "use_trough_peak",

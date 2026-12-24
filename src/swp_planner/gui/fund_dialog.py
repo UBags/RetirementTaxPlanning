@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from swp_planner.core.models import SCORE_COLUMNS, AppState, FundEntry, _first_available
+from swp_planner.core import forward_return as fr
+from swp_planner.core.models import SCORE_COLUMNS, AppState, FundEntry
 
 SORT_OPTIONS = [c[1] for c in SCORE_COLUMNS]
 SORT_KEYS    = [c[0] for c in SCORE_COLUMNS]
@@ -222,7 +223,9 @@ class FundAllocationDialog(QDialog):
             # ── "Used" values: what the allocator and engine actually use ──────
             # CAGR Used: what the engine compounds this fund at, and the basis
             #   of the Yield% in the header.
-            _used = fund.expected_return()
+            #   The yearly average over this chunk, for a fund whose return
+            #   changes from year to year.
+            _used = fund.return_over(*self._years())
             _cagr_used_str = f"{_used:.2f}%" if _used else "–"
             # Std Used = fund.std_dev = max(Std_Dev_10Y/5Y/3Y) loaded at import:
             #   worst-case rolling std dev; used as adj_std in portfolio constraint
@@ -331,6 +334,13 @@ class FundAllocationDialog(QDialog):
         self._update_chunk_yield_label()
         self._filter()
 
+    def _years(self) -> tuple:
+        """First and last plan year of the funds on show."""
+        if not self._chunks:
+            return 1, self.state.horizon
+        ac = self._chunks[self._chunk_idx]
+        return ac.year_from, ac.year_to
+
     def _update_chunk_yield_label(self):
         if not self._chunks:
             return
@@ -342,7 +352,7 @@ class FundAllocationDialog(QDialog):
         wtd_std = wtd_dd = 0.0
         for f in funds:
             if f.allocation > 0:
-                cagr = _first_available(f.cagr_5, f.cagr_3, f.cagr_1, default=7.0)
+                cagr = f.return_over(*self._years(), default=7.0)
                 total  += cagr * f.allocation
                 weight += f.allocation
                 # Weighted std_dev and max_dd
@@ -421,7 +431,7 @@ class FundAllocationDialog(QDialog):
         gpos   = self.table.viewport().mapToGlobal(rect.topRight())
         if self._chart_popup is None:
             self._chart_popup = RollingChartPopup(self)
-        self._chart_popup.update_chart(fund.name, rolling)
+        self._chart_popup.update_chart(fund.name, rolling, fund)
         self._chart_popup.move(gpos.x() + 8, gpos.y())
         self._chart_popup.show()
         self._chart_popup.raise_()
@@ -472,10 +482,13 @@ class RollingChartPopup(QWidget):
       CHART 2    : Rolling Std Dev % (line per window)
       X-AXIS 2   : month numbers
       LEGEND BAR : coloured line + label per window
+      CHART 3    : 36-month return since its latest low, the half sine wave
+                   to the high after it, and the return assumed ahead
     """
 
     WIDTH   = 780
     HEIGHT  = 520
+    AHEAD_H = 200   # the third chart, for funds with a forward model
 
     # Colours per window label
     WINDOW_COLORS = {
@@ -504,9 +517,13 @@ class RollingChartPopup(QWidget):
         )
         self._fund_name = ""
         self._series: dict = {}
+        self._fund = None
 
-    def update_chart(self, fund_name: str, rolling: dict):
+    def update_chart(self, fund_name: str, rolling: dict, fund=None):
         self._fund_name = fund_name
+        self._fund = fund
+        ahead = fund is not None and fund.yearly_returns() is not None
+        self.setFixedSize(self.WIDTH, self.HEIGHT + self.AHEAD_H * ahead)
         self._series = rolling
         self.update()
 
@@ -652,4 +669,67 @@ class RollingChartPopup(QWidget):
             p.setPen(QColor("#ecf0f1"))
             p.drawText(lx + 28, leg_y + 9, wk)
             lx += 68
+        self._draw_ahead(p)
         p.end()
+
+    def _ahead(self) -> list:
+        """[(label, colour, dashed, [(month, %)])]; month 0 is today."""
+        f = self._fund
+        yearly = f.yearly_returns() if f is not None else None
+        if yearly is None:
+            return []
+        lines = []
+        past = self._series.get("3Y", {}).get("cagrs", [])
+        if f.forward_model == fr.CYCLE and past:
+            low, high = fr.last_cycle(past)
+            end = len(past) - 1
+            lines = [("36-month return", "#e74c3c", False,
+                      [(i - end, past[i]) for i in range(low, end + 1)]),
+                     ("half wave", "#f1c40f", True,
+                      [(low - end + i, v) for i, v in enumerate(
+                          fr.half_wave(past[low], past[high], high - low))])]
+        if f.forward_model == fr.CYCLE:
+            ahead = [(m, fr.cycle_ahead(f.cycle_low, f.cycle_high, f.now_cagr_3,
+                                        f.half_cycle_months, m))
+                     for m in range(0, 121, 2)]
+        else:
+            ahead = [(12 * y + m, yearly[y]) for y in range(10) for m in (0, 12)]
+        return lines + [("assumed ahead", "#1abc9c", False, ahead)]
+
+    def _draw_ahead(self, p):
+        from PySide6.QtGui import QPen
+        lines = self._ahead()
+        if not lines:
+            return
+        top, bottom = self.HEIGHT + 24, self.HEIGHT + self.AHEAD_H - 26
+        points = [q for *_, pts in lines for q in pts]
+        x0, x1 = min(q[0] for q in points), max(q[0] for q in points)
+        lo, hi = min(q[1] for q in points), max(q[1] for q in points)
+        lo, hi = lo - .2, hi + .2
+
+        def at(month, value):
+            return (self.PAD_L + int((month - x0) / (x1 - x0)
+                                     * (self.WIDTH - self.PAD_L - self.PAD_R)),
+                    bottom - int((value - lo) / (hi - lo) * (bottom - top)))
+        font = self.font()
+        font.setPointSize(7)
+        p.setFont(font)
+        x = self.PAD_L
+        for label, colour, dashed, pts in lines:
+            pen = QPen(QColor(colour), 2)
+            if dashed:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            xy = [at(*q) for q in pts]
+            for a, b in zip(xy, xy[1:]):
+                p.drawLine(*a, *b)
+            p.drawText(x, top - 10, label)
+            x += 130
+        p.setPen(QColor("#7f8c8d"))
+        for value in (lo + .2, hi - .2):
+            p.drawText(2, at(x0, value)[1] + 3, f"{value:.2f}")
+        today = at(0, lo)[0]
+        p.drawLine(today, top, today, bottom)
+        p.drawText(today + 3, bottom + 12, "today")
+        for year in range(2, 11, 2):
+            p.drawText(at(12 * year, lo)[0] - 14, bottom + 12, f"yr {year}")
