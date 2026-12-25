@@ -62,9 +62,9 @@ class Search:
             _is_equity,
         )
         from swp_planner.optimiser.best_mix import (
-            _at,
             _find,
             _Universe,
+            earns,
             least_risk,
         )
         self.state, self.periods, self.df = state, periods, df
@@ -79,8 +79,8 @@ class Search:
                     f"Years {c.year_from}-{c.year_to}: too few funds to share "
                     "the money out. Raise the most allowed per fund, type or "
                     "AMC, or lower Min Hist Y or Min Eq%.")
-            self.floor.append(_down(_at(calm[0], u.ret)))
-            self.top.append(_down(_at(most, u.ret)))
+            self.floor.append(_down(earns(calm[0], u, c)))
+            self.top.append(_down(earns(most, u, c)))
         self._tried = {}
 
     def returns(self, first: float) -> List[float]:

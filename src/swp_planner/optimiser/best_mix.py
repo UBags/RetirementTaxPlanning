@@ -24,6 +24,11 @@ risk that earns nothing, and anything tighter has no solution. So:
 5. Within all of those, choose the mixes of all the periods together so that
    the least money has to move from fund to fund between them.
 
+The return asked for is met on the average of the whole plan, which is what
+the funds are compared on. The plan pays each year's own return, and a period
+of a few years can come to less. So it must also earn OWN_YEARS of the return
+asked for in its own years.
+
 Two rules hold throughout. Neither names a figure for volatility or worst fall,
 because no figure suits debt, equity and gold alike: a Sharpe ratio above 1 is
 usual for a money market fund, and no equity fund here has it over ten years.
@@ -53,12 +58,15 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from swp_planner.core.forward_return import over_years
+
 #: In percentage points: what counts as no more risk, to the solver
 SAME = 0.005
 #: See above
 SHARE = 2.0
 OUTLIER = 3.0
 CALMER = 0.1
+OWN_YEARS = 0.9925
 #: In percentage points: the least gain for which better_mix() moves money
 WORTH = 0.05
 LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
@@ -67,6 +75,17 @@ LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
 def _up(x: float) -> float:
     """To two decimals and never below."""
     return math.ceil(x * 100 - 1e-6) / 100
+
+
+def _in_years(ret: dict, ahead: dict, c) -> dict:
+    """The funds' yearly returns in the period's own years, percent."""
+    return {i: r if ahead.get(i) is None
+            else over_years(ahead[i], c.year_from, c.year_to)
+            for i, r in ret.items()}
+
+
+def _ahead(df: pd.DataFrame) -> dict:
+    return df["_ahead"].to_dict() if "_ahead" in df else {}
 
 
 class _Universe:
@@ -81,6 +100,7 @@ class _Universe:
         std, fall = _latest_risk(df)
         self.names = dict(zip(df.index, df["Fund Name"].astype(str)))
         self.ret = (df["adj_ret"] * 100).to_dict()
+        self.ahead = _ahead(df)
         self.std = (std * 100).to_dict()
         self.fall = (fall * 100).to_dict()
         # With category quality on, a better fund's volatility counts for less
@@ -166,9 +186,13 @@ def _find(u: _Universe, c, goal: str, ret: Optional[float] = None,
                        else pulp.LpMinimize)
     w, z = _shares(p, u, c)
     vol, dip = _total(w, u.counted), _total(w, u.fall)
+    own = _total(w, _in_years(u.ret, u.ahead, c))
     worst = pulp.LpVariable("worst", 0)
     if goal == "return":
-        p += _total(w, u.ret)
+        most = pulp.LpVariable("most")
+        p += most
+        p += most <= _total(w, u.ret)
+        p += OWN_YEARS * most <= own
     elif goal in ("std", "fall"):
         # The other one, just enough to choose between equals
         p += (vol + 1e-4 * dip) if goal == "std" else (dip + 1e-4 * vol)
@@ -182,6 +206,7 @@ def _find(u: _Universe, c, goal: str, ret: Optional[float] = None,
             p += (u.std if goal == "fund_std" else u.fall)[i] * z[i] <= worst
     if ret is not None:
         p += _total(w, u.ret) >= ret
+        p += own >= OWN_YEARS * ret
     if std is not None:
         p += vol <= std
     if fall is not None:
@@ -195,6 +220,12 @@ def _find(u: _Universe, c, goal: str, ret: Optional[float] = None,
 
 def _at(x: Dict[int, float], figure: dict) -> float:
     return sum(v * figure[i] for i, v in x.items())
+
+
+def earns(x: Dict[int, float], u: _Universe, c) -> float:
+    """The highest return that can be asked for and `x` still meets."""
+    return min(_at(x, u.ret),
+               _at(x, _in_years(u.ret, u.ahead, c)) / OWN_YEARS)
 
 
 def least_risk(u: _Universe, c, ret: Optional[float]) -> Optional[Tuple[dict, dict]]:
@@ -243,6 +274,7 @@ def _together(u: _Universe, periods: list, seconds: int = 60) -> Optional[list]:
                  and u.fall[i] <= need["fund_fall"]]
         w, _ = _shares(p, u, c, str(k), funds)
         p += _total(w, u.ret) >= ret
+        p += _total(w, _in_years(u.ret, u.ahead, c)) >= OWN_YEARS * ret
         p += _total(w, u.counted) <= need["std"]
         p += _total(w, u.fall) <= need["fall"]
         risk += [_total(w, u.counted), _total(w, u.fall)]
@@ -281,6 +313,7 @@ def better_mix(held: Dict[int, float], df: pd.DataFrame, is_equity,
         return None
     std, fall = _latest_risk(df)
     returns = [(df[k] * 100).to_dict() for k in ("adj_ret", "plan_ret") if k in df]
+    returns.append(_in_years(returns[0], _ahead(df), c))
     debt = df["Fund Type"].map(
         lambda t: float(tax_category(str(t)) == "debt")).to_dict()
     now_std = _at(held, (std * 100).to_dict())
@@ -354,7 +387,7 @@ def best_mixes(periods: list, df: pd.DataFrame, is_equity,
                 "the most allowed per fund, type or AMC, or lower Min Hist Y or "
                 "Min Eq%.")
             continue
-        best = _at(top, u.ret)
+        best = earns(top, u, c)
         got = least_risk(u, c, ret)
         if got is None:
             out[k]["error"] = (
@@ -372,7 +405,9 @@ def best_mixes(periods: list, df: pd.DataFrame, is_equity,
     for c, best, asked in same.values() if table else ():
         say("\n  What a higher or lower return costs")
         say("    Min Ret%    Vol%   Fall%   Riskiest fund: Vol%   Fall%")
-        for r, *x in trade_off(u, c, list(asked), best):
+        whole = copy.copy(c)            # one table for all, over the whole plan
+        whole.year_from, whole.year_to = 1, 30
+        for r, *x in trade_off(u, whole, list(asked), best):
             mark = f"  <- {', '.join(asked[r])}" if r in asked else ""
             say(f"    {r:7.2f} {x[0]:7.2f} {x[1]:7.2f} {x[2]:20.2f} "
                 f"{x[3]:7.2f}{mark}")

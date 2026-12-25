@@ -1569,6 +1569,8 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "Monte Carlo Simulation...", self._run_monte_carlo)
         self._act(m, "Sensitivity Analysis...",   self._run_sensitivity)
+        self._act(m, "Compare Options (return for risk)...",
+                  self._compare_options)
 
         m = mb.addMenu("&Advanced")
         m.addSection("For the option on screen")
@@ -2451,6 +2453,16 @@ class MainWindow(QMainWindow):
         st.huf_annual_requirements = dict(
             self._scenario_huf_draws[self._active_scenario_idx])
         return st
+
+    def _compare_options(self):
+        from swp_planner.gui.compare_dialog import CompareOptionsDialog
+        CompareOptionsDialog(
+            [(state, self._scenario_results[i],
+              bool(info) and info["print_"] != results_file.fingerprint(
+                  state.to_dict()))
+             for i, (state, info) in enumerate(
+                 zip(self.scenarios, self._scenario_info, strict=True))],
+            self).exec()
 
     def _run_sensitivity(self):
         dlg = SensitivityDialog(self.state, self)
@@ -5270,14 +5282,17 @@ class AllocateCapitalDialog(QDialog):
                     new_return_chunks.append(ReturnChunk(
                         new_return_chunks[-1].year_to + 1, 30, last_rate))
                 self.state.return_chunks = new_return_chunks
-                self._log(
-                    "\n  Return rates auto-set from portfolio yields:\n" +
-                    "\n".join(
+                from swp_planner.optimiser.best_mix import OWN_YEARS
+                self._log("\n  What each period earns in its own years:")
+                for c, ac in zip(new_return_chunks, new_alloc_chunks,
+                                 strict=False):
+                    part = c.annual_return / ac.min_return if ac.min_return else 1
+                    self._log(
                         f"    Yrs {c.year_from}–{c.year_to}: "
-                        f"{c.annual_return*100:.3f}%"
-                        for c in new_return_chunks
-                    )
-                )
+                        f"{c.annual_return * 100:.2f}%, asked "
+                        f"{ac.min_return * 100:.2f}%"
+                        + (f"  ⚠ only {part:.2%} of it; the line is "
+                           f"{OWN_YEARS:.2%}" if part < OWN_YEARS - 1e-4 else ""))
 
             self._log(
                 f"\n  state.allocation_chunks: "

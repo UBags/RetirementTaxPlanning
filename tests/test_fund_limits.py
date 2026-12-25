@@ -478,8 +478,9 @@ def test_a_wild_fund_stays_only_if_the_mix_gains_enough(odd_ret, kept):
     u.std = {i: 1.0 for i in calm} | {i: 2.0 for i in rich} | {24: 8.0}
     u.fall = {i: 0.5 for i in calm} | {i: 1.5 for i in rich} | {24: 7.0}
     u.counted, u.types, u.houses, u.equity = u.std, [], [], []
+    u.ahead = {}
     c = SimpleNamespace(max_per_fund=.12, min_per_fund=.02, max_per_type=1,
-                        max_per_amc=1, min_equity_frac=0)
+                        max_per_amc=1, min_equity_frac=0, year_from=1, year_to=30)
     x, need = B.least_risk(u, c, 6.5)
     plain, _ = B._least_risk(u, c, 6.5)
     assert 24 in plain and (24 in x) == kept
@@ -495,6 +496,34 @@ def test_an_odd_one_in_its_category_is_left_out(scale):
         "adj_std": [scale * x / 1000 for x in (6, 6, 7, 7, 8, 8, 9, 25, 7)],
         "adj_dd": [scale * x / -1000 for x in (0, 0, 0, 0, 0, 1, 9, 0, 30)]})
     assert good_of_its_kind(df).tolist() == [True] * 7 + [False, False]
+
+
+@pytest.mark.parametrize("ret, late_ones", [(6.5, True), (7.5, False)])
+def test_a_short_period_earns_its_return_in_its_own_years(ret, late_ones):
+    """Half the funds earn 8% on average, but little in the first five years."""
+    from types import SimpleNamespace
+
+    from swp_planner.optimiser import best_mix as B
+    late = range(12)
+    u = object.__new__(B._Universe)
+    u.names = {i: str(i) for i in range(24)}
+    u.ahead = {i: (5.0,) * 5 + (8.6,) * 55 for i in late}
+    u.ret = {i: 8.0 if i in late else 7.6 for i in u.names}
+    u.std = {i: 1.0 if i in late else 3.0 for i in u.names}
+    u.fall = u.counted = u.std
+    u.types, u.houses, u.equity = [], [], []
+    c = SimpleNamespace(max_per_fund=.12, min_per_fund=.02, max_per_type=1,
+                        max_per_amc=1, min_equity_frac=0, year_from=1, year_to=5)
+    x, _ = B.least_risk(u, c, ret)
+    own = B._at(x, B._in_years(u.ret, u.ahead, c))
+    assert own >= .9925 * ret - 1e-6 and B.earns(x, u, c) >= ret - 1e-6
+    assert (sum(v for i, v in x.items() if i in late) > .3) == late_ones
+    c.year_from, c.year_to = 6, 30          # later they earn it with ease
+    x, _ = B.least_risk(u, c, ret)
+    assert all(i in late for i in x)
+    c.year_from, c.year_to = 1, 5
+    most = B._find(u, c, "return")
+    assert B.earns(most, u, c) < 7.7 and B.least_risk(u, c, 7.7) is None
 
 
 # ── The window ────────────────────────────────────────────────────────────────

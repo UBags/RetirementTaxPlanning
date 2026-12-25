@@ -206,17 +206,16 @@ def drop_weak_credit(df: pd.DataFrame, min_credit: float,
     return df.drop(df.index[[i for i, _ in out]])
 
 
-def _average_ahead(row: dict, years: int = 30) -> float:
-    """Yearly return that Run Calculations gives this fund over the plan."""
+def _returns_ahead(row: dict):
+    """What Run Calculations gives this fund in year 1, 2, ..., percent; None if
+    the same every year."""
     def pct(col, scale=100):
         v = pd.to_numeric(row.get(col), errors="coerce")
         return None if pd.isna(v) else float(v) * scale
-    ahead = forward_return.yearly_returns(
+    return forward_return.yearly_returns(
         str(row["Forward_Model"]), pct("Cycle_Low_3Y"), pct("Cycle_High_3Y"),
         pct("Now_CAGR_3Y"), pct("Half_Cycle_Months", 1), pct("Long_Term_CAGR"),
         pct("plan_ret"))
-    return (row["plan_ret"] if ahead is None
-            else forward_return.over_years(ahead, 1, years) / 100)
 
 
 def load_and_filter(csv_path: str, min_history_months: int,
@@ -305,7 +304,10 @@ def load_and_filter(csv_path: str, min_history_months: int,
         # long averages above can be a point and a half higher for a fund whose
         # good years are behind it, and Min Ret% was met with returns that the
         # plan never paid.
-        df["plan_ret"] = [_average_ahead(r) for r in df.to_dict("records")]
+        df["_ahead"] = [_returns_ahead(r) for r in df.to_dict("records")]
+        df["plan_ret"] = [
+            r if a is None else forward_return.over_years(a, 1, 30) / 100
+            for r, a in zip(df["plan_ret"], df["_ahead"], strict=True)]
         df["adj_ret"] = df["plan_ret"]
 
     # adj_std: worst-case std dev = max of Max_Std_Dev rolling columns (3Y/5Y/7Y/10Y).
