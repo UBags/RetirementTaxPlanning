@@ -43,14 +43,48 @@ def test_cagr_counts_withdrawals(draw):
     assert r.reward == pytest.approx(1.0)
 
 
-def test_risk_counts_by_the_money_exposed_to_it():
+def test_an_early_loss_counts_with_the_growth_it_loses():
+    """Nothing put in or drawn: each month's money comes to the same at the
+    end, so risk counts the same whenever it is taken."""
     rows = months(10, 100, 0, .10)
     early = rate(option((1, 5, 4, 4), (6, 10, 1, 1)), rows, [], .05)
     late = rate(option((1, 5, 1, 1), (6, 10, 4, 4)), rows, [], .05)
-    assert early.risk < 2.5 < late.risk and early.reward > late.reward
-    assert early.worst_risk == late.worst_risk == 4
+    assert early.risk == pytest.approx(late.risk)
+    assert early.risk == pytest.approx(((16 + 1) / 2) ** .5)   # not 2.5
+    assert early.fall_cost == pytest.approx(.04 * early.left)
     assert (early.worst_years, late.worst_years) == ("1–5", "6–10")
-    assert early.biggest_fall < late.biggest_fall
+    # Money added later makes late risk count for more
+    added = months(10, 100, 0, .10)
+    for r in added[60:]:
+        r.corpus_debt_start += 300 * 1.1 ** ((r.month_idx - 60) / 12)
+        r.corpus_debt_end = r.corpus_debt_start
+    added[60].windfall_personal = 300.0
+    early = rate(option((1, 5, 4, 4), (6, 10, 1, 1)), added, [], .05)
+    late = rate(option((1, 5, 1, 1), (6, 10, 4, 4)), added, [], .05)
+    assert early.risk < late.risk and early.cagr == pytest.approx(10)
+
+
+def test_the_spread_is_that_of_simulated_returns():
+    import numpy as np
+    rows = months(10, 100, 0.4, .07)
+    r = rate(option((1, 4, 6, 1), (5, 10, 2, 1)), rows, [], .05)
+    rng, corpus = np.random.default_rng(1), np.full(20000, 100.0)
+    for m in range(120):
+        if m:
+            corpus = corpus * 1.07 ** (1 / 12)
+        yearly = 6 if m < 48 else 2
+        corpus = corpus * (1 + yearly / 100 / 12 ** .5
+                           * rng.standard_normal(20000)) - 0.4
+    assert corpus.mean() == pytest.approx(r.left, rel=.01)
+    assert corpus.std() == pytest.approx(r.spread, rel=.03)
+
+
+def test_options_too_close_to_tell_apart_share_first_place():
+    from swp_planner.core.option_rating import ranks
+    assert ranks([.79, .71, None, .75]) == ["1=", "1=", None, "1="]
+    assert ranks([1.0, .5, .8]) == ["1", "3", "2"]
+    assert ranks([1.0, .9, .5]) == ["1=", "1=", "3"]
+    assert ranks([None]) == [None]
 
 
 def test_nothing_to_rate():

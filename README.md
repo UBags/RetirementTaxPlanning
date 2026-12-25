@@ -591,7 +591,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights. Grouped by sub-category, the highest average combined ratio first, and by amount within each |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |
 | **Monte Carlo Simulation** | 4. Results | Sequence-of-returns stress test; opens fan charts |
-| **Compare Options** | 4. Results | Rates the options by **reward for risk** = (CAGR − risk-free rate) ÷ Risk. CAGR counts every investment, withdrawal and the final corpus. Risk is half of volatility plus half of worst fall, each month counting by the money invested. Also shows the riskiest period and the largest fall in rupees (`core/option_rating.py`) |
+| **Compare Options** | 4. Results | Rates the options by **reward for risk** = (CAGR − risk-free rate) ÷ Risk. CAGR counts every investment, withdrawal and the final corpus. Risk is half of volatility plus half of worst fall, each month counting by what its money grows to by the end. Options within 15% of the best share first place. Also shows the riskiest period, what a worst fall would cost by the end, and the likely range of the final corpus (`core/option_rating.py`) |
 | **Sensitivity Analysis** | 4. Results | Multi-scenario return comparison; opens comparison chart |
 | **Sticky portfolio tools** | Advanced | Optimiser, glide-path parameters and charts, optimisation report, rebalancing audit |
 | **Overrides** | Advanced | Best chunk, return rate chunks, debt:equity split |
