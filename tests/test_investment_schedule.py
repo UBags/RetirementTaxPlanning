@@ -11,12 +11,13 @@ import pytest
 from swp_planner.core.engine import Engine
 from swp_planner.core.inflow_allocator import MIN_BUY, Limits, allocate_inflow
 from swp_planner.core.models import (
-    CORPUS,
     AppState,
     FundEntry,
     IncomeChange,
     OtherIncome,
     WindfallEntry,
+    YearIncome,
+    empty_state,
 )
 from tests.test_independent_audit import plan
 
@@ -91,9 +92,11 @@ def test_no_purchase_is_too_small_and_a_little_money_still_goes_in():
 
 def scheduled():
     s = plan()
+    s.schedule_only = True
     s.investment_date = date(2026, 12, 23)
     s.windfalls = [
-        *(WindfallEntry(2027, 25.0, "personal", m, CORPUS) for m in (2, 5, 8)),
+        WindfallEntry(2026, 275.0, "personal", 12),
+        *(WindfallEntry(2027, 25.0, "personal", m) for m in (2, 5, 8)),
         WindfallEntry(2029, 100.0, "personal", 9),
         WindfallEntry(2031, 120.0, "huf", 7)]
     s.income_changes = [IncomeChange(2027, 8, OtherIncome(
@@ -149,11 +152,48 @@ def test_the_deposit_is_counted_from_the_month_it_is_invested():
         months / 12 * s.get_fd_rate(2) * .1 * 1.04)
 
 
-def test_more_corpus_later_than_there_is_is_refused():
+def test_an_older_plan_turned_into_a_schedule_gives_the_same():
+    old, new = plan(), plan()
+    for s in (old, new):
+        s.investment_date = date(2026, 12, 23)
+    new.to_schedule()
+    assert new.windfalls[0] == WindfallEntry(2026, 350.0, "personal", 12)
+    assert new.personal_income == new.huf_income == OtherIncome()
+    for a, b in zip(Engine(old).run()[:3], Engine(new).run()[:3]):
+        for x, y in zip(a, b, strict=True):
+            x, y = dataclasses.asdict(x), dataclasses.asdict(y)
+            for r in (x, y):            # now shown as invested that month
+                r.pop("windfall_personal", None)
+            assert x == pytest.approx(y) if not any(
+                isinstance(v, (list, dict)) for v in x.values()) else all(
+                y[k] == (pytest.approx(v) if isinstance(v, float) else y[k])
+                for k, v in x.items())
+
+
+def test_an_empty_plan_has_nothing_and_the_huf_can_start_too():
+    s = empty_state()
+    assert s.opening_money("personal") == s.opening_money("huf") == 0
+    assert s.other_income("personal", 1) == YearIncome(0.0, 0.0, 0.0)
     s = scheduled()
-    s.windfalls[0].amount = 400.0
-    with pytest.raises(ValueError, match="starting corpus"):
-        Engine(s).run()
+    s.windfalls = [WindfallEntry(2026, 100.0, "huf", 12)]
+    p, _, h, _ = Engine(s).run()
+    assert p[0].corpus_debt_start == 0.0 and h[0].windfall_huf == 100.0
+    assert 100 < h[0].corpus_debt_start < 101
+    assert sum(t.value for t in h[0].trades if t.action == "Buy"
+               ) == pytest.approx(100.0)
+    s.windfalls[0].target = "personal"
+    assert Engine(s).run()[0][0].corpus_debt_start == pytest.approx(
+        h[0].corpus_debt_start)
+
+
+def test_a_file_with_a_later_part_of_the_starting_corpus():
+    d = plan().to_dict()
+    del d["schedule_only"]
+    d["windfalls"] = [dict(year=2027, month=2, amount=50.0, target="personal",
+                           source="corpus")]
+    s = AppState.from_dict(d)
+    assert s.schedule_only
+    assert [w.amount for w in s.windfalls] == [300.0, 50.0]
 
 
 def test_a_project_without_months_is_as_it_was():
@@ -183,57 +223,67 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def test_repeating_rows_and_asking_for_income(app, monkeypatch):
+def test_rows_and_the_income_from_each(app, monkeypatch):
     from swp_planner.gui import schedule_dialog as sd
-    s = plan()
+    s = empty_state()
     s.investment_date = date(2026, 12, 23)
-    before = list(s.windfalls)
     dlg = sd.InvestmentScheduleDialog(s)
-    assert [r.date for r in dlg.rows] == [(2029, 4), (2031, 4)]
-    dlg._save()                                     # nothing changed
-    assert s.windfalls == before and s.income_changes == []
-
-    dlg = sd.InvestmentScheduleDialog(s)
-    dlg.table.selectRow(0)
+    dlg._add()                                  # the first is the first month
+    assert [r.date for r in dlg.rows] == [(2026, 12)]
+    dlg.table.cellWidget(0, 2).setValue(100.0)
     dlg._repeat(3, 2)
     assert [r.date for r in dlg.rows] == [
-        (2029, 4), (2029, 6), (2029, 8), (2029, 10), (2031, 4)]
+        (2026, 12), (2027, 2), (2027, 4), (2027, 6)]
     dlg.table.cellWidget(1, 2).setValue(40.0)
-    dlg.table.cellWidget(2, 0).setCurrentIndex(8)               # September
-    asked = []
+    dlg.table.cellWidget(2, 0).setCurrentIndex(4)               # May
+    dlg.table.cellWidget(3, 3).setCurrentIndex(1)               # HUF
 
-    def answer(self, *a, **k):
-        asked.append(self.windowTitle()[-8:])
-        if len(asked) == 1:
-            self.income = (OtherIncome(pension=2.0), OtherIncome())
+    shown = []
+
+    def enter(row, **values):
+        def answer(self):
+            shown.append(self._shown)
+            if values:
+                self.income = (OtherIncome(**values), shown[-1][1])
             return 1
-        return self.SAME_FOR_ALL
-    monkeypatch.setattr(sd.IncomeFromDialog, "exec", answer)
+        monkeypatch.setattr(sd.IncomeFromDialog, "exec", answer)
+        dlg.table.cellWidget(row, 4).click()
+
+    text = lambda: [dlg.table.cellWidget(i, 4).text().split(": ")[1]  # noqa: E731
+                    for i in range(4)]
+    assert text() == ["none"] * 4
+    enter(0, pension=2.0, pension_growth=10.0)
+    enter(2)                                    # looked at, not changed
+    assert text() == ["changed here"] + ["as before"] * 3
+    enter(3, pension=1.0)
+    assert [x[0].pension for x in shown] == [0.0, 2.2, 2.2]
+    dlg._add()
+    dlg.rows[-1].entry.year = 2040              # no money and no income: gone
     dlg._save()
-    assert asked == ["Jun 2029", "Sep 2029"]
-    assert [(w.year, w.month, w.amount) for w in s.windfalls] == [
-        (2029, 4, 100.0), (2029, 6, 40.0), (2029, 9, 100.0),
-        (2029, 10, 100.0), (2031, 4, 120.0)]
-    assert [(c.year, c.month) for c in s.income_changes] == [(2029, 6)]
-    # Asked for later, the figures offered have grown since then
-    s.income_changes[0].personal.pension_growth = 10.0
+    assert [(w.year, w.month, w.amount, w.target) for w in s.windfalls] == [
+        (2026, 12, 100.0, "personal"), (2027, 2, 40.0, "personal"),
+        (2027, 5, 100.0, "personal"), (2027, 6, 100.0, "huf")]
+    assert [(c.year, c.month, c.personal.pension) for c in s.income_changes
+            ] == [(2026, 12, 2.0), (2027, 6, 1.0)]
+    # The same again, and back to the row before
     dlg = sd.InvestmentScheduleDialog(s)
-    assert dlg._income_on((2031, 4))[0].pension == pytest.approx(2.42)
+    monkeypatch.setattr(sd.IncomeFromDialog, "exec",
+                        lambda self: self.AS_ABOVE)
+    dlg.table.cellWidget(3, 4).click()
+    dlg._save()
+    assert len(s.income_changes) == 1 and len(s.windfalls) == 4
 
 
-def test_rows_outside_the_plan_or_beyond_the_corpus_are_refused(app, monkeypatch):
+def test_rows_outside_the_plan_are_refused(app, monkeypatch):
     from swp_planner.gui import schedule_dialog as sd
     said = []
     monkeypatch.setattr(sd.QMessageBox, "warning",
                         lambda *a: said.append(a[2]))
     s = scheduled()
-    for change in (dict(year=2026, month=3), dict(amount=500.0)):
-        dlg = sd.InvestmentScheduleDialog(s)
-        for k, v in change.items():
-            setattr(dlg.rows[0].entry, k, v)
-        dlg._save()
-        assert not dlg.result()
-    assert "Mar 2026" in said[0] and "₹550.00 L" in said[1]
+    dlg = sd.InvestmentScheduleDialog(s)
+    dlg.rows[0].entry.month = 3
+    dlg._save()
+    assert not dlg.result() and "Mar 2026" in said[0]
     assert s.windfalls == scheduled().windfalls
 
 
@@ -266,8 +316,7 @@ def test_the_simulation_gets_the_personal_money_too():
     s.annual_requirements = {1: 0.0}
     s.huf_withdrawal_chunks = []
     r = run_monte_carlo(s, n_sims=2000, use_bootstrap=False)
-    # Before and after each amount. Not closer, because the simulation takes
-    # the short first year for a whole one.
+    # Before and after each amount, and at the end of the short first year
     for fy in (1, 2, 4, 8):
         assert r.corpus_p50[fy - 1] == pytest.approx(r.corpus_det[fy - 1],
-                                                     rel=.06)
+                                                     rel=.03)

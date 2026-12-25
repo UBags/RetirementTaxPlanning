@@ -610,22 +610,15 @@ class YearIncome:
     assessable: float            # what a tax slab is applied to
 
 
-#: WindfallEntry.source
-NEW_MONEY, CORPUS = "new", "corpus"
-
-
 @dataclass
 class WindfallEntry:
-    """Money that goes into the plan after it starts: one row of the
-    investment schedule."""
+    """Money that goes into the plan: one row of the investment schedule."""
     #: The calendar year; with `month` 0, as in older projects, the plan year,
     #: and the money arrives in its first month.
     year: int
     amount: float                # Rs lakhs
     target: str                  # "personal" or "huf"
     month: int = 0               # 1-12
-    #: CORPUS is a part of the starting corpus not invested at the start.
-    source: str = NEW_MONEY
 
 @dataclass
 class HUFWithdrawalChunk:
@@ -750,7 +743,13 @@ class AppState:
     personal_income: OtherIncome = field(default_factory=OtherIncome)
     huf_income: OtherIncome = field(default_factory=OtherIncome)
 
-    # Investment schedule: windfalls, and the starting corpus in instalments
+    # The plan starts with nothing: all its money, and other income, come from
+    # the schedule, and fund allocations only say in what shares to buy. False
+    # is a plan from before that, which starts with the money allocated to
+    # funds and with personal_income and huf_income. The app converts those:
+    # see to_schedule().
+    schedule_only: bool = False
+    # Investment schedule
     windfalls: List[WindfallEntry] = field(default_factory=list)
     # Other income once some of that money has gone in. Before the first of
     # these, personal_income and huf_income hold.
@@ -964,7 +963,8 @@ class AppState:
             valid = {f.name for f in fields(OtherIncome)}
             return OtherIncome(**{k: v for k, v in d2.items() if k in valid})
         def make_windfalls(lst):
-            return [WindfallEntry(**w) for w in lst]
+            return [WindfallEntry(w["year"], w["amount"], w["target"],
+                                  w.get("month", 0)) for w in lst]
         def make_income_changes(lst):
             return [IncomeChange(c["year"], c["month"],
                                  make_income(c.get("personal")),
@@ -1016,6 +1016,7 @@ class AppState:
             "huf_other_chunks",
             "return_chunks", "split_chunks", "annual_requirements",
             "personal_income", "huf_income", "windfalls", "income_changes",
+            "schedule_only",
             "huf_withdrawal_chunks", "fd_rate", "fd_rate_chunks",
             "huf_annual_requirements",
             "allocation_mode", "rebalance_spread_years",
@@ -1045,6 +1046,7 @@ class AppState:
             huf_income=make_income(d.get("huf_income")),
             windfalls=make_windfalls(d.get("windfalls", [])),
             income_changes=make_income_changes(d.get("income_changes", [])),
+            schedule_only=bool(d.get("schedule_only", False)),
             huf_withdrawal_chunks=make_huf_wd(d.get("huf_withdrawal_chunks", [])),
             huf_annual_requirements={int(k): v for k, v in d.get("huf_annual_requirements", {}).items()},
             fd_rate_chunks=make_fd_rate_chunks(d.get("fd_rate_chunks", [])),
@@ -1083,6 +1085,11 @@ class AppState:
             result.individual_other_chunks = [OtherTaxChunk(1, _h, 0.125)]
         if not result.huf_other_chunks:
             result.huf_other_chunks = [OtherTaxChunk(1, _h, 0.125)]
+        # For a short time a row could be a later part of the starting corpus
+        later = fsum(w["amount"] for w in d.get("windfalls", [])
+                     if w.get("source") == "corpus")
+        if later:
+            result.to_schedule(later)
         return result
 
     def get_requirement(self, year: int) -> float:
@@ -1145,17 +1152,31 @@ class AppState:
         return 0 if fy <= 1 else (months_in_fy(self.investment_date, 1)
                                   + (fy - 2) * 12)
 
-    def corpus_held_back(self) -> float:
-        """How much of the starting corpus is invested after the start."""
-        later = fsum(w.amount for w in self.windfalls if w.source == CORPUS)
-        total = self.total_allocation()
-        if later > total + 1e-6:
-            raise ValueError(
-                f"The investment schedule has \u20b9{later:,.2f} L of the "
-                f"starting corpus still to come, but the corpus is only "
-                f"\u20b9{total:,.2f} L. Change one of them: My Plan \u2192 "
-                "Investment Schedule, or Allocate Capital.")
-        return min(later, total)
+    def opening_money(self, purse: str) -> float:
+        """What this purse has invested on the first day."""
+        if not self.schedule_only:
+            return self.total_allocation() if purse == "personal" else 0.0
+        return fsum(w.amount for w in self.windfalls
+                    if (w.target == "personal") == (purse == "personal")
+                    and self.inflow_month(w) == 0)
+
+    def to_schedule(self, later: float = 0.0) -> None:
+        """Turn a plan that starts with money and income into one where both
+        are in the first month's row. The results stay the same. `later` is
+        how much of the starting money other rows already hold."""
+        if self.schedule_only:
+            return
+        self.schedule_only = True
+        d = self.investment_date
+        start = self.total_allocation() - later
+        if start > 0:
+            self.windfalls.insert(
+                0, WindfallEntry(d.year, start, "personal", d.month))
+        none = OtherIncome()
+        if (self.personal_income, self.huf_income) != (none, none):
+            self.income_changes.insert(0, IncomeChange(
+                d.year, d.month, self.personal_income, self.huf_income))
+        self.personal_income, self.huf_income = OtherIncome(), OtherIncome()
 
     def other_income(self, purse: str, fy: int) -> YearIncome:
         """Other income in financial year `fy`, whatever changes within it."""
@@ -1686,3 +1707,10 @@ def default_state() -> AppState:
         fd_rate=default_fd_benchmark_chunks()[0][2],
     )
     return state
+
+
+def empty_state() -> AppState:
+    """What the app starts a new project with: no money and no income."""
+    s = default_state()
+    s.schedule_only = True
+    return s

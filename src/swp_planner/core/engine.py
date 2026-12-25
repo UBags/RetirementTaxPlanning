@@ -1844,9 +1844,15 @@ class Engine:
             key = ("personal" if wf.target == "personal" else "huf",
                    state.inflow_month(wf))
             inflows.setdefault(key, [0.0, 0.0])[bool(wf.month)] += wf.amount
-        # Starting corpus still to come goes in under its own dates
-        at_start = (1.0 - state.corpus_held_back() / state.total_allocation()
-                    if state.corpus_held_back() else 1.0)
+        # The first day's money buys the first period's mix as it stands, before
+        # the first month's growth. As a share of the amounts allocated:
+        opening = {p: state.opening_money(p) for p in ("personal", "huf")}
+        at_start = {p: v / (state.total_allocation() or 1.0)
+                    for p, v in opening.items()}
+        if state.schedule_only:
+            inflows = {k: v for k, v in inflows.items() if k[1] > 0}
+        else:
+            opening = dict.fromkeys(opening, 0.0)       # not in the schedule
 
         def invest_inflow(purse, m, fy, buckets) -> Dict[str, float]:
             """Buy funds with the money due this month; what went into each
@@ -1883,7 +1889,7 @@ class Engine:
         for f in all_active:
             bk = new_folio_set(state.accounts_per_fund)
             if f.name in init_fund_names:
-                bk.invest(f.allocation * at_start, 1.0, 0, new_money=True)
+                bk.invest(f.allocation * at_start["personal"], 1.0, 0, new_money=True)
             p_fund_buckets[f.name] = bk
             p_fund_navs[f.name]    = 1.0
 
@@ -1891,9 +1897,9 @@ class Engine:
         p_debt_agg   = FIFOBucket()
         p_equity_agg = FIFOBucket()
         p_other_agg  = FIFOBucket()
-        p_debt_agg.invest(total_debt * at_start,     1.0, 0)
-        p_equity_agg.invest(total_equity * at_start, 1.0, 0)
-        p_other_agg.invest(total_other * at_start,   1.0, 0)
+        p_debt_agg.invest(total_debt * at_start["personal"],     1.0, 0)
+        p_equity_agg.invest(total_equity * at_start["personal"], 1.0, 0)
+        p_other_agg.invest(total_other * at_start["personal"],   1.0, 0)
         p_nav_d = p_nav_e = p_nav_o = 1.0
 
         _log.debug(f"  Aggregate buckets invested: D={total_debt:.2f}  E={total_equity:.2f}  "
@@ -1901,14 +1907,17 @@ class Engine:
         _log.debug(f"  p_other_agg units after invest: {p_other_agg.current_value(1.0):.4f}")
 
         # ── HUF per-fund FIFO buckets ─────────────────────────────────────────
-        # HUF starts with empty buckets (no initial corpus).
-        # Its money comes only from windfalls.
         # Per-fund NAVs are shared with personal (same funds, same compounding rate).
         # This ensures HUF follows the identical allocation, rebalancing, and
         # glide-path transitions as the personal corpus.
         h_fund_buckets: Dict[str, FolioSet] = {
             f.name: new_folio_set(state.accounts_per_fund) for f in all_active
         }
+        if at_start["huf"]:
+            for f in all_active:
+                if f.name in init_fund_names:
+                    h_fund_buckets[f.name].invest(
+                        f.allocation * at_start["huf"], 1.0, 0, new_money=True)
 
         # HUF aggregate buckets — kept for backward-compat with h_acc and
         # YearSummary fields (corpus_debt_huf etc.).  Rebuilt every April
@@ -1916,6 +1925,9 @@ class Engine:
         h_debt   = FIFOBucket()
         h_equity = FIFOBucket()
         h_other  = FIFOBucket()
+        h_debt.invest(total_debt * at_start["huf"],     1.0, 0)
+        h_equity.invest(total_equity * at_start["huf"], 1.0, 0)
+        h_other.invest(total_other * at_start["huf"],   1.0, 0)
         h_nav_d  = h_nav_e = h_nav_o = 1.0
 
         # Track which FYs we have already rebalanced the HUF portfolio
@@ -2191,7 +2203,7 @@ class Engine:
 
             # ── New money, personal ───────────────────────────────────────────
             got = invest_inflow("personal", m, fy, p_fund_buckets)
-            wf_p_this = got.get("total", 0.0)
+            wf_p_this = got.get("total", 0.0 if m else opening["personal"])
             if got:
                 p_debt_agg.invest(got["debt"],     p_nav_d, m)
                 p_equity_agg.invest(got["equity"], p_nav_e, m)
@@ -2639,7 +2651,7 @@ class Engine:
 
             # ── New money, HUF ────────────────────────────────────────────────
             got = invest_inflow("huf", m, fy, h_fund_buckets)
-            wf_h_this = got.get("total", 0.0)
+            wf_h_this = got.get("total", 0.0 if m else opening["huf"])
             if got:
                 h_debt.invest(got["debt"],     h_nav_d, m)
                 h_equity.invest(got["equity"], h_nav_e, m)
@@ -3137,10 +3149,8 @@ class Engine:
     def _fd_tax(self, purse: str, fy: int) -> float:
         """Tax in `fy` had this purse kept its money in fixed deposits.
 
-        The deposit is what the purse was given: the starting corpus, which is
-        personal, and its own new money, each from the month it is invested.
-        Until then it earns what the user has put under other income. The
-        deposit neither grows nor shrinks, because the interest is taken to be
+        The deposit is the money that the purse was given, each amount from
+        the month it is invested. The deposit neither grows nor shrinks, because the interest is taken to be
         spent. The interest comes on top of the purse's other taxable income,
         at its own slabs, for the months the year actually spans.
         """
@@ -3150,8 +3160,8 @@ class Engine:
         if dc is None:
             return 0.0
         first, months = state._first_month(fy), self.months_in_fy(fy)
-        parts = [0.0 if huf else (state.total_allocation()
-                                  - state.corpus_held_back()) * months]
+        parts = [0.0 if huf or state.schedule_only
+                 else state.total_allocation() * months]
         for w in state.windfalls:
             if (w.target != "personal") == huf:
                 late = max(0, state.inflow_month(w) - first)

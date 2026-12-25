@@ -478,35 +478,6 @@ def income_tabs(personal: OtherIncome, huf: OtherIncome) -> tuple:
     return tabs, lambda: tuple(g() for g in getters)
 
 
-class IncomeDialog(QDialog):
-    def __init__(self, state: AppState, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Other Income Sources")
-        self.resize(500, 500)
-        self.state = state
-
-        layout = QVBoxLayout(self)
-        if state.income_changes:
-            c = min(state.income_changes, key=lambda c: (c.year, c.month))
-            note = QLabel(
-                f"<b>Until {date(c.year, c.month, 1):%B %Y}.</b> Other income "
-                "from then on is in My Plan \u2192 Investment Schedule.")
-            note.setWordWrap(True)
-            layout.addWidget(note)
-        tabs, self.getter = income_tabs(state.personal_income,
-                                        state.huf_income)
-        layout.addWidget(tabs)
-
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self._save)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-    def _save(self):
-        self.state.personal_income, self.state.huf_income = self.getter()
-        self.accept()
-
-
 # ─────────────────────────────────────────────────────────────
 # HUF withdrawals
 # ─────────────────────────────────────────────────────────────

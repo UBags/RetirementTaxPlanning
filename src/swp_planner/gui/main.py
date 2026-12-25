@@ -84,7 +84,7 @@ from swp_planner.core.models import (
     MAX_ACCOUNTS,
     AppState,
     clamp_trough_weight,
-    default_state,
+    empty_state,
     tax_category,
 )
 from swp_planner.funddata import weekly_metrics
@@ -101,7 +101,6 @@ except ImportError:
     _OPT_REPORT_AVAILABLE = False
 from swp_planner.gui.dialogs import (
     HUFWithdrawalDialog,
-    IncomeDialog,
     MonteCarloDialog,
     RequirementsDialog,
     ReturnRateDialog,
@@ -451,8 +450,8 @@ _NET_TIPS = {
            "the HUF's tax.",
     "total": "Personal + HUF: what the household can spend after tax."}
 _FD_TIPS = {
-    "personal": "Tax you would have paid with your starting corpus, and your own\n"
-                "new money, each from the month it is invested, in fixed deposits\n"
+    "personal": "Tax you would have paid with your money in fixed deposits, each\n"
+                "amount from the month it is invested,\n"
                 "at the FD rates you set, on top of your other income.",
     "huf": "Tax the HUF would have paid with its new money in fixed deposits,\n"
            "from the month it is invested, at the FD rates you set and the HUF's\n"
@@ -1295,7 +1294,7 @@ class MainWindow(QMainWindow):
 
         # ── 4-scenario state model ────────────────────────────────────────────
         import copy as _copy
-        _s0 = default_state()
+        _s0 = empty_state()
         self.scenarios: list = [_s0, _copy.deepcopy(_s0),
                                 _copy.deepcopy(_s0), _copy.deepcopy(_s0)]
         self._active_scenario_idx: int = 0
@@ -1320,7 +1319,7 @@ class MainWindow(QMainWindow):
             'huf_debt_chunks', 'huf_equity_chunks', 'huf_other_chunks',
             'annual_requirements',
             'personal_income', 'huf_income',
-            'windfalls', 'income_changes',
+            'windfalls', 'income_changes', 'schedule_only',
             'huf_withdrawal_chunks', 'huf_annual_requirements',
             'fd_rate_chunks', 'fd_rate',
             # NOTE: return_chunks and split_chunks are deliberately NOT shared.
@@ -1541,7 +1540,6 @@ class MainWindow(QMainWindow):
         m.addSection("Shared by all four options")
         self._act(m, "Plan Period (start && length)...", self._open_plan_period)
         self._act(m, "Annual Withdrawals...",  self._open_requirements)
-        self._act(m, "Other Income...",        self._open_income)
         self._act(m, "Investment Schedule...", self._open_schedule)
         self._act(m, "HUF Withdrawals...",     self._open_huf_withdrawals)
         m.addSeparator()
@@ -1722,9 +1720,6 @@ class MainWindow(QMainWindow):
         self._propagate_shared_fields()
     def _open_return_rate(self):    ReturnRateDialog(self.state, parent=self).exec()
     def _open_split(self):          SplitDialog(self.state, self).exec()
-    def _open_income(self):
-        IncomeDialog(self.state, self).exec()
-        self._propagate_shared_fields()
     def _open_schedule(self):
         InvestmentScheduleDialog(self.state, self).exec()
         self._propagate_shared_fields()
@@ -1835,6 +1830,13 @@ class MainWindow(QMainWindow):
 
     def _run_calculations(self):
         if self._calculating:
+            return
+        if self.state.schedule_only and not any(
+                w.amount > 0 for w in self.state.windfalls):
+            QMessageBox.information(
+                self, "Run Calculations",
+                "The plan has no money yet. Enter when it goes in, and how "
+                "much, in My Plan \u2192 Investment Schedule.")
             return
         self.btn_run.setEnabled(False)
         self.statusBar().showMessage("Calculating...")
@@ -3435,7 +3437,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         ) == QMessageBox.StandardButton.Yes:
             import copy as _copy
-            _s0 = default_state()
+            _s0 = empty_state()
             self.scenarios = [_s0, _copy.deepcopy(_s0),
                               _copy.deepcopy(_s0), _copy.deepcopy(_s0)]
             self._scenario_results = [None, None, None, None]
@@ -3482,6 +3484,7 @@ class MainWindow(QMainWindow):
             # The app no longer offers the one-portfolio mode.
             for s in self.scenarios:
                 s.allocation_mode = "chunked_sticky"
+                s.to_schedule()
             # Reset results
             self._scenario_results = [None, None, None, None]
             self._scenario_yearly  = [None, None, None, None]
@@ -4265,13 +4268,16 @@ class AllocateCapitalDialog(QDialog):
 
         # ── Corpus ────────────────────────────────────────────────────────────
         top = QHBoxLayout()
-        top.addWidget(QLabel("Total corpus (Rs lakhs):"))
+        top.addWidget(QLabel("Amount to divide (Rs lakhs):"))
         self.w_total = QDoubleSpinBox()
         self.w_total.setRange(1.0, 100000.0)
         self.w_total.setDecimals(1)
         self.w_total.setSingleStep(10.0)
         self.w_total.setValue(350.0)
         self.w_total.setFixedWidth(100)
+        self.w_total.setToolTip(
+            "The plan uses the share of each fund. How much is invested, and\n"
+            "when, is in My Plan \u2192 Investment Schedule.")
         top.addWidget(self.w_total)
 
         top.addStretch()

@@ -835,6 +835,7 @@ def run_monte_carlo(
 
     # ── Deterministic base from engine ───────────────────────────────────────
     from swp_planner.core.engine import Engine
+    from swp_planner.core.pro_rated_utils import months_in_fy
     # The deterministic spine every simulated path is scaled against. It has
     # to use the same withdrawal schedule the paths do, or the baseline and
     # the simulation are describing different plans.
@@ -859,6 +860,7 @@ def run_monte_carlo(
     # bootstrap snapshots were taken under.
     det_req      = np.array([
         (gross_schedule or {}).get(fy, state.get_requirement(fy))
+        * months_in_fy(state.investment_date, fy) / 12
         for fy in range(1, MC_FIXED_HORIZON + 1)])
 
     # ── HUF absolute cash flows (do NOT scale by simulated corp_p) ───────────
@@ -895,7 +897,7 @@ def run_monte_carlo(
     pers_inflow = np.zeros(30)
     last = {r.fy_year: r.month_idx for r in p_mon}
     for r in p_mon:
-        if r.windfall_personal and r.fy_year <= 30:
+        if r.windfall_personal and r.month_idx > 0 and r.fy_year <= 30:
             pers_inflow[r.fy_year - 1] += r.windfall_personal * (
                 1.0 + mu_det[r.fy_year - 1]) ** (
                 (last[r.fy_year] - r.month_idx) / 12)
@@ -920,8 +922,7 @@ def run_monte_carlo(
     # (corpus_all + cash_all = 480 MB float64 → swap), making the run take
     # 10–20× longer than necessary.  float32 precision (7 significant digits)
     # is more than sufficient for corpus values in lakhs.
-    init_p = float(state.total_debt_allocation() + state.total_equity_allocation() +
-                   state.total_other_allocation() - state.corpus_held_back())
+    init_p = state.opening_money("personal")
 
     r32            = r_sim.astype(np.float32)
     det_req32      = det_req   .astype(np.float32)
@@ -937,6 +938,11 @@ def run_monte_carlo(
     corp_h      = np.zeros(n_sims, dtype=np.float32)
     ever_ruined = np.zeros(n_sims, dtype=bool)
     ruin_by_fy  = np.zeros(30, dtype=np.float64)
+
+    # The first year runs from the start of the plan to March
+    first_year = months_in_fy(state.investment_date, 1) / 12
+    if first_year < 1:
+        r32[:, 0] = (1.0 + r32[:, 0]) ** np.float32(first_year) - 1.0
 
     for fi in range(30):
         r = r32[:, fi]

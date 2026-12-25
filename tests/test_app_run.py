@@ -39,6 +39,7 @@ def plan():
     s.personal_income = OtherIncome(taxable_interest=6.0, tax_free_interest=9.0)
     s.windfalls = [WindfallEntry(5, 190.0, "huf")]
     s.huf_withdrawal_chunks = [HUFWithdrawalChunk(1, 30, 0.0)]
+    s.to_schedule()                     # as the app does on opening a file
     return s
 
 
@@ -272,3 +273,33 @@ def test_a_damaged_results_file_is_ignored(window, tmp_path, monkeypatch):
     (tmp_path / "t_project.option1.results.json.gz").write_bytes(b"\x1f\x8bnot")
     window.load_project(path)
     assert window._last_results is None and not window.said
+
+
+def test_a_new_project_has_no_money_until_the_schedule_does(qtbot, tmp_path, monkeypatch):
+    w = gui.MainWindow(output_dir=tmp_path, user_name="t")
+    qtbot.addWidget(w)
+    said = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda *a: said.append(a[2]))
+    w._run_calculations()
+    assert "Investment Schedule" in said[0] and w._last_results is None
+    d = w.state.investment_date
+    for s in w.scenarios:
+        s.windfalls = [WindfallEntry(d.year, 300.0, "personal", d.month)]
+    w._run_calculations()
+    first = w._last_results[0][0]
+    assert first.windfall_personal == 300.0
+    assert first.corpus_debt_start + first.corpus_equity_start == pytest.approx(
+        300, rel=.02)
+
+
+def test_an_older_file_opens_with_its_money_in_a_row(window, tmp_path):
+    old = plan()
+    old.schedule_only, old.windfalls = False, []
+    d = old.to_dict()
+    del d["schedule_only"]
+    path = tmp_path / "old.swp.json"
+    path.write_text(json.dumps(d))
+    window.load_project(path)
+    assert all(s.schedule_only and [w.amount for w in s.windfalls]
+               == [pytest.approx(350.0)] for s in window.scenarios)

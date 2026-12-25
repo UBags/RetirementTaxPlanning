@@ -1,6 +1,6 @@
 # Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
 # See LICENSE in the project root for license information.
-"""My Plan -> Investment Schedule: money that goes in after the plan starts."""
+"""My Plan -> Investment Schedule: the money that goes into the plan."""
 from __future__ import annotations
 
 import calendar
@@ -27,8 +27,6 @@ from PySide6.QtWidgets import (
 )
 
 from swp_planner.core.models import (
-    CORPUS,
-    NEW_MONEY,
     AppState,
     IncomeChange,
     OtherIncome,
@@ -62,8 +60,6 @@ class _Row:
     entry: WindfallEntry
     #: Other income of both purses from this month on; None: as before
     income: Optional[Tuple[OtherIncome, OtherIncome]] = None
-    #: Whether the user has been asked for it
-    asked: bool = False
 
     @property
     def date(self) -> Date:
@@ -71,36 +67,35 @@ class _Row:
 
 
 class IncomeFromDialog(QDialog):
-    """Other income from the month that some money goes in."""
-    SAME, SAME_FOR_ALL = 2, 3
+    """Other income of both purses from the month of a row on."""
+    AS_ABOVE = 2
 
-    def __init__(self, date: Date, money: str, now, parent=None,
-                 more: bool = False):
+    def __init__(self, date: Date, now, own: bool, huf: bool, parent=None):
+        """`now` is what applies from this month as things stand; `own` says
+        that it was entered here; `huf` opens the HUF's page."""
         super().__init__(parent)
         self.setWindowTitle(f"Other Income from {_name(date)}")
-        self.resize(520, 560)
+        self.resize(520, 480)
         layout = QVBoxLayout(self)
         text = QLabel(
-            f"<b>{money} goes into the plan in {_name(date)}.</b><br>"
-            "What will the other income be from then on? For instance, "
-            "interest stops on a deposit that this money comes from. "
-            "Amounts are per year; the figures shown are those that would "
-            "apply without a change.")
+            f"Other income from <b>{_name(date)}</b> until a later row changes "
+            "it. Amounts are per year."
+            + ("" if own else " It starts with what the row before gives, "
+               "grown to this year."))
         text.setWordWrap(True)
         layout.addWidget(text)
         tabs, self._getter = income_tabs(*now)
+        tabs.setCurrentIndex(int(huf))
         self._shown = self._getter()
         layout.addWidget(tabs)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self._ok)
         btns.rejected.connect(self.reject)
-        same = btns.addButton("No change", QDialogButtonBox.ButtonRole.ActionRole)
-        same.clicked.connect(lambda: self.done(self.SAME))
-        if more:
-            rest = btns.addButton("No change, now or for later dates",
-                                  QDialogButtonBox.ButtonRole.ActionRole)
-            rest.clicked.connect(lambda: self.done(self.SAME_FOR_ALL))
+        if own:
+            b = btns.addButton("Same as Row Before",
+                               QDialogButtonBox.ButtonRole.ActionRole)
+            b.clicked.connect(lambda: self.done(self.AS_ABOVE))
         layout.addWidget(btns)
         self.income = None
 
@@ -110,9 +105,9 @@ class IncomeFromDialog(QDialog):
         except ValueError as exc:
             QMessageBox.warning(self, "Other Income", str(exc))
             return
-        self.income = got
-        self.done(self.SAME if got == self._shown
-                  else QDialog.DialogCode.Accepted)
+        if got != self._shown:
+            self.income = got
+        self.accept()
 
 
 class InvestmentScheduleDialog(QDialog):
@@ -131,17 +126,21 @@ class InvestmentScheduleDialog(QDialog):
         self.rows: List[_Row] = []
         for w in state.windfalls:
             e = self._dated(w)
-            self.rows.append(_Row(e, tables.get((e.year, e.month)), True))
+            self.rows.append(_Row(e, tables.get((e.year, e.month))))
+        dates = {r.date for r in self.rows}
+        for (y, m) in tables.keys() - dates:        # income without a row
+            income = tables[y, m]
+            self.rows.append(_Row(WindfallEntry(y, 0.0, "personal", m), income))
         self._before = [copy.deepcopy(r.entry) for r in self.rows]
 
         layout = QVBoxLayout(self)
         text = QLabel(
-            "One row for each time money goes in after the plan starts: new "
-            "money, such as a windfall, or a part of the starting corpus that "
-            "is not invested on the first day. The plan chooses which funds "
-            "to buy, given what is held by then. Until it is invested, enter "
-            "what the money earns under Other Income; you will be asked for "
-            "the other income from each date on.")
+            f"The plan starts in {_name(self._first)} with no money and no "
+            "other income. Add a row for each time money goes in. The plan "
+            "chooses which funds to buy, given what is held by then. "
+            "<b>Other Income</b> sets the income from that month on; until "
+            "you change it, a row carries on from the one before it. For a "
+            "change of income without new money, leave the amount at 0.")
         text.setWordWrap(True)
         layout.addWidget(text)
 
@@ -158,10 +157,9 @@ class InvestmentScheduleDialog(QDialog):
         bar.addStretch()
         layout.addLayout(bar)
 
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
-            ["Month", "Year", "Amount", "For", "From",
-             "Other income from then"])
+            ["Month", "Year", "Amount", "For", "Other income from then"])
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(
@@ -206,11 +204,6 @@ class InvestmentScheduleDialog(QDialog):
             target.addItem("Personal", "personal")
             target.addItem("HUF", "huf")
             target.setCurrentIndex(target.findData(e.target))
-            source = QComboBox()
-            source.addItem("New money", NEW_MONEY)
-            source.addItem("Starting corpus", CORPUS)
-            source.setCurrentIndex(source.findData(e.source))
-            target.setEnabled(e.source != CORPUS)
             income = QPushButton()
             income.setAutoDefault(False)
 
@@ -220,12 +213,9 @@ class InvestmentScheduleDialog(QDialog):
             amount.valueChanged.connect(lambda v, e=e: self._set(e, amount=v))
             target.currentIndexChanged.connect(
                 lambda _, e=e, c=target: self._set(e, target=c.currentData()))
-            source.currentIndexChanged.connect(
-                lambda _, e=e, c=source, t=target: self._set_source(e, c, t))
             income.clicked.connect(
-                lambda _=False, row=row: self._ask(row, more=False))
-            for col, w in enumerate((month, year, amount, target, source,
-                                     income)):
+                lambda _=False, row=row: self._ask(row))
+            for col, w in enumerate((month, year, amount, target, income)):
                 self.table.setCellWidget(i, col, w)
         if select is not None and self.rows:
             self.table.selectRow(min(select, len(self.rows) - 1))
@@ -236,14 +226,6 @@ class InvestmentScheduleDialog(QDialog):
             setattr(entry, k, v)
         self._describe()
 
-    def _set_source(self, entry, source, target):
-        entry.source = source.currentData()
-        # The starting corpus is personal
-        if entry.source == CORPUS:
-            target.setCurrentIndex(target.findData("personal"))
-        target.setEnabled(entry.source != CORPUS)
-        self._describe()
-
     def _above(self) -> int:
         i = self.table.currentRow()
         return i if 0 <= i < len(self.rows) else len(self.rows) - 1
@@ -252,7 +234,7 @@ class InvestmentScheduleDialog(QDialog):
         if self.rows:
             date = _add_months(*max(r.date for r in self.rows), 1)
         else:
-            date = _add_months(*self._first, 1)
+            date = self._first
         self.rows.append(_Row(WindfallEntry(date[0], 0.0, "personal", date[1])))
         self._refresh(len(self.rows) - 1)
 
@@ -296,23 +278,18 @@ class InvestmentScheduleDialog(QDialog):
 
     def _describe(self):
         for i, row in enumerate(self.rows):
-            b = self.table.cellWidget(i, 5)
+            b = self.table.cellWidget(i, 4)
             if b:
-                like = [r for r in self.rows if r.date == row.date]
-                b.setText("Changed" if any(r.income for r in like) else
-                          "No change" if any(r.asked for r in like)
-                          else "Not set yet")
-        total = self.state.total_allocation()
-        later = fsum(r.entry.amount for r in self.rows
-                     if r.entry.source == CORPUS)
+                changed = any(r.income for r in self.rows if r.date == row.date)
+                before = any(r.income for r in self.rows if r.date < row.date)
+                b.setText("Other Income: " + (
+                    "changed here" if changed else
+                    "as before" if before else "none"))
         new = {p: fsum(r.entry.amount for r in self.rows
-                       if r.entry.source != CORPUS and r.entry.target == p)
-               for p in ("personal", "huf")}
+                       if r.entry.target == p) for p in ("personal", "huf")}
         self.summary.setText(
-            f"Starting corpus ₹{total:,.2f} L: ₹{total - later:,.2f} L "
-            f"invested in {_name(self._first)}, ₹{later:,.2f} L later.  "
-            f"New money: ₹{new['personal']:,.2f} L personal, "
-            f"₹{new['huf']:,.2f} L HUF.")
+            f"Money in: \u20b9{new['personal']:,.2f} L personal, "
+            f"\u20b9{new['huf']:,.2f} L HUF.")
 
     # ── Other income ──────────────────────────────────────────────────────────
     def _income_on(self, date: Date) -> Tuple[OtherIncome, OtherIncome]:
@@ -327,23 +304,18 @@ class InvestmentScheduleDialog(QDialog):
                 since, now = fy(r.date), r.income
         return tuple(_grown(x, fy(date) - since) for x in now)
 
-    def _ask(self, row: _Row, more: bool) -> int:
+    def _ask(self, row: _Row):
         like = [r for r in self.rows if r.date == row.date]
-        money = " and ".join(
-            f"₹{r.entry.amount:,.2f} L "
-            + ("of the starting corpus" if r.entry.source == CORPUS else
-               "of new money" + (" for the HUF" if r.entry.target == "huf"
-                                 else "")) for r in like)
-        dlg = IncomeFromDialog(row.date, money, self._income_on(row.date),
-                               self, more)
+        dlg = IncomeFromDialog(row.date, self._income_on(row.date),
+                               any(r.income for r in like),
+                               row.entry.target == "huf", self)
         got = dlg.exec()
-        if got:
-            for r in like:
-                r.asked = True
-                if dlg.income and got == QDialog.DialogCode.Accepted:
-                    r.income = dlg.income
+        for r in like:              # one income for each month
+            if got == IncomeFromDialog.AS_ABOVE:
+                r.income = None
+            elif got and dlg.income:
+                r.income = dlg.income
         self._describe()
-        return got
 
     # ── Saving ────────────────────────────────────────────────────────────────
     def _problem(self) -> str:
@@ -354,35 +326,16 @@ class InvestmentScheduleDialog(QDialog):
                     f"{_name(self._last)}. Outside it: "
                     f"{', '.join(map(_name, bad[:6]))}"
                     f"{' and more' if len(bad) > 6 else ''}.")
-        later = fsum(r.entry.amount for r in self.rows
-                     if r.entry.source == CORPUS)
-        total = self.state.total_allocation()
-        if later > total + 1e-6:
-            return (f"The rows from the starting corpus add up to "
-                    f"₹{later:,.2f} L, but it is only ₹{total:,.2f} L.")
         return ""
 
     def _save(self):
-        self.rows = [r for r in self.rows if r.entry.amount > 0]
+        self.rows = [r for r in self.rows if r.entry.amount > 0 or r.income]
         self.rows.sort(key=lambda r: r.date)        # keeps the order of a day
         self._refresh()
         problem = self._problem()
         if problem:
             QMessageBox.warning(self, "Investment Schedule", problem)
             return
-        for row in self.rows:
-            waiting = {r.date for r in self.rows} - {
-                r.date for r in self.rows if r.asked}
-            if row.date not in waiting:
-                continue
-            got = self._ask(row, more=len(waiting) > 1)
-            if not got:
-                return
-            if got == IncomeFromDialog.SAME_FOR_ALL:
-                for r in self.rows:
-                    r.asked = True
-                self._describe()
-                break
         # Left as it was, an older project keeps its rows, and its results
         if [r.entry for r in self.rows] != self._before:
             self.state.windfalls = [r.entry for r in self.rows]
