@@ -458,17 +458,40 @@ def test_a_mix_of_risky_funds_alone_is_not_refused():
 def test_a_fund_is_judged_against_its_own_kind():
     from swp_planner.optimiser.best_mix import good_of_its_kind
     df = pd.DataFrame({"Sharpe_10Y": [.6, .4, -.1, None], "Sharpe_5Y": .5,
-                       "standing": [.5, .4, .9, .8], "Fund Type": "Equity",
+                       "Fund Type": "Equity",
                        "adj_std": .17, "adj_dd": -.35})
-    # An equity fund's .6 passes; the third earned less than the risk-free rate
-    assert good_of_its_kind(df).tolist() == [True, False, False, True]
+    # An equity fund's .4 passes; the third earned less than the risk-free rate
+    assert good_of_its_kind(df).tolist() == [True, True, False, True]
+
+
+@pytest.mark.parametrize("odd_ret, kept", [(13.5, False), (19.0, True)])
+def test_a_wild_fund_stays_only_if_the_mix_gains_enough(odd_ret, kept):
+    """2% in a fund that can fall by 19% may save a little overall. It has to
+    save more than a hundredth of the mix's risk for each tenth it is wilder."""
+    from types import SimpleNamespace
+
+    from swp_planner.optimiser import best_mix as B
+    calm, rich = range(12), range(12, 24)
+    u = object.__new__(B._Universe)
+    u.names = {i: str(i) for i in range(25)}
+    u.ret = {i: 6.0 for i in calm} | {i: 7.0 for i in rich} | {24: odd_ret}
+    u.std = {i: 1.0 for i in calm} | {i: 2.0 for i in rich} | {24: 8.0}
+    u.fall = {i: 0.5 for i in calm} | {i: 1.5 for i in rich} | {24: 7.0}
+    u.counted, u.types, u.houses, u.equity = u.std, [], [], []
+    c = SimpleNamespace(max_per_fund=.12, min_per_fund=.02, max_per_type=1,
+                        max_per_amc=1, min_equity_frac=0)
+    x, need = B.least_risk(u, c, 6.5)
+    plain, _ = B._least_risk(u, c, 6.5)
+    assert 24 in plain and (24 in x) == kept
+    assert B._at(x, u.ret) >= 6.5 - 1e-6
+    assert need["fund_std"] < (9 if kept else 3)
 
 
 @pytest.mark.parametrize("scale", [1, 10, 60])
 def test_an_odd_one_in_its_category_is_left_out(scale):
     from swp_planner.optimiser.best_mix import good_of_its_kind
     df = pd.DataFrame({
-        "Sharpe_10Y": 1.0, "standing": .6, "Fund Type": "Any",
+        "Sharpe_10Y": 1.0, "Fund Type": "Any",
         "adj_std": [scale * x / 1000 for x in (6, 6, 7, 7, 8, 8, 9, 25, 7)],
         "adj_dd": [scale * x / -1000 for x in (0, 0, 0, 0, 0, 1, 9, 0, 30)]})
     assert good_of_its_kind(df).tolist() == [True] * 7 + [False, False]

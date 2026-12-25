@@ -16,18 +16,23 @@ risk that earns nothing, and anything tighter has no solution. So:
    are the payoff table of the epsilon-constraint method). No weights to set.
 3. Without adding to either, make the riskiest single fund as calm as it can
    be: first its volatility, then its worst fall.
-4. Within all of those, choose the mixes of all the periods together so that
+4. Do 1 to 3 again without that riskiest fund and any as risky, then without
+   the next, and so on. Keep the mix for which the riskiest fund is calm for
+   what it costs: 1% more risk in the mix is accepted for each 10% less in
+   that fund (CALMER). Otherwise 2% in an equity fund that can fall by a fifth
+   is chosen to save a few hundredths of a point overall.
+5. Within all of those, choose the mixes of all the periods together so that
    the least money has to move from fund to fund between them.
 
 Two rules hold throughout. Neither names a figure for volatility or worst fall,
 because no figure suits debt, equity and gold alike: a Sharpe ratio above 1 is
 usual for a money market fund, and no equity fund here has it over ten years.
 
-* Against its own kind: a fund must have beaten the risk-free rate, and a debt
-  or hybrid fund must be in the better half of its AMFI category by Sharpe
-  ratio. Equity funds are not ranked: what did best has not gone on doing so.
-  Nor may its volatility or worst fall be over OUTLIER times the median of its
-  category.
+* Against its own kind: a fund must have beaten the risk-free rate, and neither
+  its volatility nor its worst fall may be over OUTLIER times the median of its
+  AMFI category. Its rank there does not matter: leaving out a calm fund for
+  being below the middle of a good category only makes room for a riskier one
+  from another.
 * Against the rest of the mix: no fund may carry more than SHARE times its
   fair share of the risk, fair being the most that may be put in one fund.
   With 8% a fund, that is 16% of all volatility and worst fall. A few percent
@@ -41,6 +46,7 @@ that a few years of returns pin down worst.
 """
 from __future__ import annotations
 
+import copy
 import math
 from typing import Dict, List, Optional, Tuple
 
@@ -51,8 +57,8 @@ import pandas as pd
 SAME = 0.005
 #: See above
 SHARE = 2.0
-BETTER_HALF = 0.5
 OUTLIER = 3.0
+CALMER = 0.1
 #: In percentage points: the least gain for which better_mix() moves money
 WORTH = 0.05
 LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
@@ -92,7 +98,7 @@ def good_of_its_kind(df: pd.DataFrame) -> pd.Series:
     from swp_planner.fund_filters.fund_score import MIN_PEERS
     from swp_planner.optimiser.allocate_funds import _latest_risk
     had = [c for c in ("Sharpe_10Y", "Sharpe_5Y", "Sharpe_3Y") if c in df]
-    if not had or "standing" not in df:
+    if not had:
         return pd.Series(True, index=df.index)
     sharpe = df[had].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
     kind = df["Fund Type"].astype(str)
@@ -103,8 +109,8 @@ def good_of_its_kind(df: pd.DataFrame) -> pd.Series:
     # Most money market funds have never fallen, and three times nothing is
     # nothing: a fall is not odd while it is in line with usual volatility.
     usual_fall = fall.groupby(kind).transform("median").clip(lower=usual_std)
-    return ((sharpe > 0) & (df["standing"] >= BETTER_HALF)
-            & (std <= OUTLIER * usual_std) & (fall <= OUTLIER * usual_fall))
+    return ((sharpe > 0) & (std <= OUTLIER * usual_std)
+            & (fall <= OUTLIER * usual_fall))
 
 
 def _shares(prob, u: _Universe, c, tag: str = "", only=None):
@@ -192,8 +198,26 @@ def _at(x: Dict[int, float], figure: dict) -> float:
 
 
 def least_risk(u: _Universe, c, ret: Optional[float]) -> Optional[Tuple[dict, dict]]:
-    """(the mix of steps 1 to 3, what it needs): None if `ret` is too high.
-    Without `ret`, the calmest mix there is."""
+    """(the mix of steps 1 to 4, what it needs): None if `ret` is too high.
+    Without `ret`, the calmest mix there is, by steps 1 to 3."""
+    got = best = _least_risk(u, c, ret)
+    lowest = math.inf
+    while got and ret is not None:
+        x = got[0]
+        worst = max(u.std[i] + u.fall[i] for i in x)
+        cost = (math.log(max(_at(x, u.std) + _at(x, u.fall), SAME))
+                + CALMER * math.log(max(worst, SAME)))
+        if cost < lowest - 1e-6:
+            lowest, best = cost, got
+        u = copy.copy(u)
+        u.names = {i: n for i, n in u.names.items()
+                   if u.std[i] + u.fall[i] < worst - 1e-6}
+        got = _least_risk(u, c, ret) if u.names else None
+    return best
+
+
+def _least_risk(u: _Universe, c, ret: Optional[float]) -> Optional[Tuple[dict, dict]]:
+    """Steps 1 to 3."""
     calm = _find(u, c, "std", ret)
     level = _find(u, c, "fall", ret) if calm else None
     if not calm or not level:
@@ -210,7 +234,7 @@ def least_risk(u: _Universe, c, ret: Optional[float]) -> Optional[Tuple[dict, di
 
 
 def _together(u: _Universe, periods: list, seconds: int = 60) -> Optional[list]:
-    """Step 4: [{fund: share}] for [(period, return, what it needs)]."""
+    """Step 5: [{fund: share}] for [(period, return, what it needs)]."""
     import pulp
     p = pulp.LpProblem("Periods", pulp.LpMinimize)
     all_w, moved, risk = [], [], []

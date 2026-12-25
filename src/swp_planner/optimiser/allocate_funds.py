@@ -251,9 +251,10 @@ def load_and_filter(csv_path: str, min_history_months: int,
     print(f"  Input CSV: {Path(csv_path).resolve()}")
     df.columns = [c.strip() for c in df.columns]
 
-    # Before any filter, so that a fund's standing does not depend on which
-    # others the plan happens to exclude.
-    df["standing"] = sharpe_percentiles(df.to_dict("records"))
+    if category_quality:
+        # Before any filter, so that a fund's standing does not depend on which
+        # others the plan happens to exclude.
+        df["standing"] = sharpe_percentiles(df.to_dict("records"))
     if "Forward_Model" in df.columns:
         from swp_planner.funddata.fund_kind import model_of_row
         df["Forward_Model"] = [model_of_row(r) for r in df.to_dict("records")]

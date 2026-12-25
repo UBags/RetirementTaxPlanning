@@ -4305,7 +4305,8 @@ class AllocateCapitalDialog(QDialog):
             "each period")
         self.chk_auto.setToolTip(
             "Ticked: you set the return, and Run Allocation finds the mix that\n"
-            "earns it with the least volatility and worst fall. The four\n"
+            "earns it with the least volatility and worst fall. A risky fund\n"
+            "that hardly helps the mix is left out. The four\n"
             "limits are its results, and appear in the table. The log shows\n"
             "what a higher or lower return would cost in risk.\n\n"
             "Not ticked: you set the four limits yourself. After the run the\n"
