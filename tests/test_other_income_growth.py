@@ -174,7 +174,7 @@ def test_the_optimiser_resolves_income_inside_the_fy_loop(project_root):
     start = src.find("def optimize_withdrawal_split(")
     assert start != -1, "optimize_withdrawal_split has been renamed or removed"
     body = src[start:]
-    m = re.search(r"pi\.(taxable|assessable)\(\s*\n?\s*fy\b", body)
+    m = re.search(r"other_income\(\s*\"personal\",\s*fy\)", body)
     assert m, "the optimiser does not resolve income per FY"
     idx = m.start()
     # Match the loop by what it is, not by one spelling of it. This used to

@@ -26,7 +26,8 @@ from swp_planner.core import engine
 _ROW_LISTS = {"fund_withdrawals": engine.FundWithdrawalDetail,
               "sales": engine.FundSale, "buys": engine.FundBuy,
               "trades": engine.FundTrade}
-_SOURCES = ("engine.py", "net_income_plan.py", "forward_return.py", "models.py",
+_SOURCES = ("engine.py", "inflow_allocator.py", "net_income_plan.py",
+            "forward_return.py", "models.py", "pro_rated_utils.py",
             "transition_plan.py", "transition_driver.py", "tax_allocator.py")
 
 

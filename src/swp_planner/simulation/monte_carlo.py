@@ -838,7 +838,7 @@ def run_monte_carlo(
     # The deterministic spine every simulated path is scaled against. It has
     # to use the same withdrawal schedule the paths do, or the baseline and
     # the simulation are describing different plans.
-    _, det_y, h_mon, _ = Engine(state, gross_schedule=gross_schedule,
+    p_mon, det_y, h_mon, _ = Engine(state, gross_schedule=gross_schedule,
                               transition_plan=transition_plan).run()
     det_corpus   = np.array([r.corpus_debt_personal + r.corpus_equity_personal +
                               r.corpus_other_personal for r in det_y])
@@ -889,6 +889,17 @@ def run_monte_carlo(
                            + det_huf_wd[_fi])
     huf_inflow = np.maximum(huf_inflow, 0.0)  # clamp rounding artefacts
 
+    # Money that goes into the personal purse after the start, with what it
+    # earns by the end of that year. It cannot be backed out of the corpus as
+    # the HUF's is: withdrawals run through the same year.
+    pers_inflow = np.zeros(30)
+    last = {r.fy_year: r.month_idx for r in p_mon}
+    for r in p_mon:
+        if r.windfall_personal and r.fy_year <= 30:
+            pers_inflow[r.fy_year - 1] += r.windfall_personal * (
+                1.0 + mu_det[r.fy_year - 1]) ** (
+                (last[r.fy_year] - r.month_idx) / 12)
+
     # ── Fixed (non-SWP) personal cash component ──────────────────────────────
     # Captures pension, rental, tax-free interest, minus taxes — everything that
     # is NOT the simulated SWP withdrawal and NOT the HUF scheduled withdrawal.
@@ -910,10 +921,11 @@ def run_monte_carlo(
     # 10–20× longer than necessary.  float32 precision (7 significant digits)
     # is more than sufficient for corpus values in lakhs.
     init_p = float(state.total_debt_allocation() + state.total_equity_allocation() +
-                   state.total_other_allocation())
+                   state.total_other_allocation() - state.corpus_held_back())
 
     r32            = r_sim.astype(np.float32)
     det_req32      = det_req   .astype(np.float32)
+    pers_inflow32  = pers_inflow.astype(np.float32)
     huf_inflow32   = huf_inflow.astype(np.float32)
     det_huf_wd32   = det_huf_wd.astype(np.float32)
     pers_fixed32   = personal_fixed.astype(np.float32)
@@ -930,7 +942,7 @@ def run_monte_carlo(
         r = r32[:, fi]
 
         # ── Personal ─────────────────────────────────────────────────────────
-        corp_p    = corp_p * (np.float32(1.0) + r)
+        corp_p    = corp_p * (np.float32(1.0) + r) + pers_inflow32[fi]
         p_can_pay = np.minimum(det_req32[fi], corp_p)
         shortfall = det_req32[fi] - p_can_pay
         corp_p    = np.maximum(np.float32(0.0), corp_p - p_can_pay)

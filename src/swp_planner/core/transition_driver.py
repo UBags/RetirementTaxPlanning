@@ -131,14 +131,11 @@ def _spare(state: AppState, eng: Engine) -> Dict[str, Dict[int, float]]:
     led = eng.gain_ledger
     out: Dict[str, Dict[int, float]] = {p: {} for p in PURSES}
     for fy in state.fy_range():
-        months = eng.months_in_fy(fy)
         for purse in PURSES:
             entity = _ENTITY[purse]
-            income = (state.personal_income if purse == "personal"
-                      else state.huf_income)
             gross = free_gain_capacity(
                 state.get_debt_tax_chunk(fy, entity), entity,
-                income.assessable(fy, months, entity))
+                state.other_income(purse, fy).assessable)
             total_d = led[purse].get(fy, {}).get("gain_d", 0.0)
             rebal_d = led[_LEDGER_KEY[purse]].get(fy, {}).get("d", 0.0)
             withdrawal_d = max(0.0, total_d - rebal_d)

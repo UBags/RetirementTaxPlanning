@@ -7,7 +7,7 @@ Fund selection and allocation dialog.
 import copy
 import json
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QFont
@@ -28,9 +28,36 @@ from PySide6.QtWidgets import (
 from swp_planner.core import forward_return as fr
 from swp_planner.core.models import SCORE_COLUMNS, AppState, FundEntry
 
-SORT_OPTIONS = [c[1] for c in SCORE_COLUMNS]
-SORT_KEYS    = [c[0] for c in SCORE_COLUMNS]
-SORT_DIR     = [c[2] for c in SCORE_COLUMNS]
+# The first groups the funds; the others are plain lists
+SORT_OPTIONS = ["Sub-Category, best first"] + [c[1] for c in SCORE_COLUMNS]
+SORT_KEYS    = [None] + [c[0] for c in SCORE_COLUMNS]
+SORT_DIR     = [None] + [c[2] for c in SCORE_COLUMNS]
+
+
+def sub_category(fund: FundEntry) -> str:
+    """Short AMFI name: "Debt Scheme - Credit Risk Fund" is Credit Risk Fund."""
+    return (fund.amfi_fund_type or "").split(" - ", 1)[-1]
+
+
+def by_sub_category(funds: List[tuple]) -> List[tuple]:
+    """[(name, average combined ratio, [(index, fund)])] of (index, fund).
+
+    Highest average first; within each, the largest amount first. The average
+    is over the funds money goes into, or over all where none has any.
+    """
+    groups: dict = {}
+    for i, f in funds:
+        groups.setdefault(sub_category(f), []).append((i, f))
+    out = []
+    for name, members in groups.items():
+        counted = [f for _, f in members if f.allocation > 0] or [
+            f for _, f in members]
+        out.append((name, sum(f.combined_ratio or 0.0 for f in counted)
+                    / len(counted),
+                    sorted(members, key=lambda x: (-x[1].allocation,
+                                                   -(x[1].combined_ratio or 0.0),
+                                                   x[1].name))))
+    return sorted(out, key=lambda g: (-g[1], g[0]))
 
 
 class FundAllocationDialog(QDialog):
@@ -170,7 +197,8 @@ class FundAllocationDialog(QDialog):
         btns.rejected.connect(self.reject)
         main.addWidget(btns)
 
-        self._row_fund_map: List[int] = []   # row -> index in self.funds
+        # row -> index in self.funds; None for the heading of a sub-category
+        self._row_fund_map: List[Optional[int]] = []
 
     def _populate(self):
         self._filter()
@@ -178,6 +206,7 @@ class FundAllocationDialog(QDialog):
     def _filter(self):
         self.table.blockSignals(True)
         self.table.setRowCount(0)
+        self.table.clearSpans()
         self._row_fund_map = []
         type_filter = self.combo_type.currentText().lower()
 
@@ -191,7 +220,14 @@ class FundAllocationDialog(QDialog):
         def sortval(pair):
             val = getattr(pair[1], sort_key, None)
             return val if val is not None else -1e9
-        candidates.sort(key=sortval, reverse=(sort_dir == "higher"))
+        headings = {}                   # index of a group's first fund -> group
+        if sort_key is None:
+            groups = by_sub_category(candidates)
+            candidates = [c for _, _, members in groups for c in members]
+            headings = {members[0][0]: (name, avg, members)
+                        for name, avg, members in groups}
+        else:
+            candidates.sort(key=sortval, reverse=(sort_dir == "higher"))
 
         # ── Cross-chunk fund presence map (for color coding) ─────────────
         # For each fund name, count how many chunks it appears in (alloc > 0)
@@ -207,6 +243,8 @@ class FundAllocationDialog(QDialog):
         total_alloc = sum(f.allocation for f in self.funds if f.allocation > 0)
 
         for orig_idx, fund in candidates:
+            if orig_idx in headings:
+                self._add_heading(*headings[orig_idx], total_alloc)
             r = self.table.rowCount()
             self.table.insertRow(r)
             self._row_fund_map.append(orig_idx)
@@ -217,9 +255,7 @@ class FundAllocationDialog(QDialog):
                 opt_weight_pct = f"{fund.allocation / total_alloc * 100:.2f}%"
 
             # AMFI sub-category: show a short label (strip "Debt Scheme - " etc.)
-            amfi_sub = fund.amfi_fund_type or ""
-            if " - " in amfi_sub:
-                amfi_sub = amfi_sub.split(" - ", 1)[1]
+            amfi_sub = sub_category(fund)
 
             # ── "Used" values: what the allocator and engine actually use ──────
             # CAGR Used: what the engine compounds this fund at, and the basis
@@ -297,6 +333,23 @@ class FundAllocationDialog(QDialog):
         self.table.blockSignals(False)
         self._update_total()
 
+    def _add_heading(self, name: str, average: float, members: list,
+                     total: float):
+        amount = sum(f.allocation for _, f in members)
+        share = f" ({amount / total * 100:.1f}%)" if total > 0 else ""
+        item = QTableWidgetItem(
+            f"{name or 'No sub-category'}   \u2014   average combined ratio "
+            f"{average:.3f}   \u2014   \u20b9{amount:,.2f} L{share}")
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setBackground(QColor("#34495e"))
+        item.setForeground(QColor("white"))
+        item.setFont(QFont("", -1, QFont.Weight.Bold))
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.table.setItem(r, 0, item)
+        self.table.setSpan(r, 0, 1, self.table.columnCount())
+        self._row_fund_map.append(None)
+
     def _sort(self):
         self._filter()
 
@@ -307,6 +360,8 @@ class FundAllocationDialog(QDialog):
         if row >= len(self._row_fund_map):
             return
         orig_idx = self._row_fund_map[row]
+        if orig_idx is None:
+            return
         try:
             val = float(item.text())
             self.funds[orig_idx].allocation = max(0.0, val)
@@ -419,6 +474,10 @@ class FundAllocationDialog(QDialog):
         if row >= len(self._row_fund_map):
             return
         orig_idx = self._row_fund_map[row]
+        if orig_idx is None:
+            if self._chart_popup:
+                self._chart_popup.hide()
+            return
         fund = self.funds[orig_idx]
         rolling = self._rolling_data.get(fund.name, {})
         if not rolling:

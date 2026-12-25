@@ -357,7 +357,7 @@ class HUFMonthlyChart(ChartWindow):
         "HUF Corpus Over Time",
         "HUF Monthly Withdrawals",
         "HUF Principal vs Gain",
-        "HUF Windfalls",
+        "HUF New Money",
     ]
 
     def __init__(self, rows, parent=None):
@@ -415,10 +415,10 @@ class HUFMonthlyChart(ChartWindow):
                          for r in inflow_rows]
             x = range(len(inflow_rows))
             ax.bar(x, [r.windfall_huf for r in inflow_rows],
-                   0.6, label="Windfall", color=COLOURS[4], alpha=0.85)
+                   0.6, label="New money", color=COLOURS[4], alpha=0.85)
             ax.set_xticks(list(x))
             ax.set_xticklabels(fy_labels, rotation=45, fontsize=7)
-            ax.set_title("HUF Windfalls", fontweight="bold")
+            ax.set_title("HUF New Money", fontweight="bold")
             ax.legend(fontsize=9)
 
         ax.set_xlabel("Month #" if v != 3 else "Event")

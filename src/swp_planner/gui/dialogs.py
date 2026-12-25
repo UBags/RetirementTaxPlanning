@@ -12,7 +12,6 @@ from PySide6.QtGui import QColor, QDoubleValidator, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
@@ -41,7 +40,6 @@ from swp_planner.core.models import (
     OtherIncome,
     ReturnChunk,
     SplitChunk,
-    WindfallEntry,
 )
 
 
@@ -455,6 +453,7 @@ def _income_form(income: OtherIncome) -> tuple:
         growths[key] = edit
 
     grid.setColumnStretch(0, 1)
+    grid.setRowStretch(len(INCOME_STREAMS) + 1, 1)
 
     def getter():
         kw = {k: v.value() for k, v in fields.items()}
@@ -469,6 +468,16 @@ def _income_form(income: OtherIncome) -> tuple:
     return w, getter
 
 
+def income_tabs(personal: OtherIncome, huf: OtherIncome) -> tuple:
+    """(widget, function returning both as edited)."""
+    tabs, getters = QTabWidget(), []
+    for income, name in ((personal, "Individual"), (huf, "HUF")):
+        w, getter = _income_form(income)
+        tabs.addTab(w, name)
+        getters.append(getter)
+    return tabs, lambda: tuple(g() for g in getters)
+
+
 class IncomeDialog(QDialog):
     def __init__(self, state: AppState, parent=None):
         super().__init__(parent)
@@ -477,14 +486,15 @@ class IncomeDialog(QDialog):
         self.state = state
 
         layout = QVBoxLayout(self)
-        tabs = QTabWidget()
-
-        self.ind_widget, self.ind_getter = _income_form(state.personal_income)
-        tabs.addTab(self.ind_widget, "Individual")
-
-        self.huf_widget, self.huf_getter = _income_form(state.huf_income)
-        tabs.addTab(self.huf_widget, "HUF")
-
+        if state.income_changes:
+            c = min(state.income_changes, key=lambda c: (c.year, c.month))
+            note = QLabel(
+                f"<b>Until {date(c.year, c.month, 1):%B %Y}.</b> Other income "
+                "from then on is in My Plan \u2192 Investment Schedule.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        tabs, self.getter = income_tabs(state.personal_income,
+                                        state.huf_income)
         layout.addWidget(tabs)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -493,96 +503,7 @@ class IncomeDialog(QDialog):
         layout.addWidget(btns)
 
     def _save(self):
-        self.state.personal_income = self.ind_getter()
-        self.state.huf_income = self.huf_getter()
-        self.accept()
-
-
-# ─────────────────────────────────────────────────────────────
-# Windfalls
-# ─────────────────────────────────────────────────────────────
-class WindfallDialog(QDialog):
-    def __init__(self, state: AppState, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Windfall Gains (Inheritance, etc.)")
-        self.resize(500, 450)
-        self.state = state
-        self.entries: List[WindfallEntry] = [copy.deepcopy(w) for w in state.windfalls]
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Add one-time windfall amounts by FY year (1–30). Default = 0."))
-
-        btn_bar = QHBoxLayout()
-        btn_add = QPushButton("➕ Add Entry")
-        btn_del = QPushButton("🗑 Remove Selected")
-        btn_add.clicked.connect(self._add)
-        btn_del.clicked.connect(self._remove)
-        btn_bar.addWidget(btn_add)
-        btn_bar.addWidget(btn_del)
-        btn_bar.addStretch()
-        layout.addLayout(btn_bar)
-
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["FY Year", "Amount (L)", "Target"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.setAlternatingRowColors(True)
-        self.table.itemChanged.connect(self._on_changed)
-        layout.addWidget(self.table)
-
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self._save)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-        self._refresh()
-
-    def _refresh(self):
-        self.table.blockSignals(True)
-        self.table.setRowCount(0)
-        for e in self.entries:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            self.table.setItem(r, 0, QTableWidgetItem(str(e.year)))
-            self.table.setItem(r, 1, QTableWidgetItem(f"{e.amount:.2f}"))
-            # Target combo embedded
-            combo = QComboBox()
-            combo.addItems(["personal", "huf"])
-            combo.setCurrentText(e.target)
-            combo.currentTextChanged.connect(lambda txt, row=r: self._set_target(row, txt))
-            self.table.setCellWidget(r, 2, combo)
-        self.table.blockSignals(False)
-
-    def _set_target(self, row, txt):
-        if row < len(self.entries):
-            self.entries[row] = WindfallEntry(self.entries[row].year, self.entries[row].amount, txt)
-
-    def _add(self):
-        self.entries.append(WindfallEntry(5, 0.0, "personal"))
-        self._refresh()
-
-    def _remove(self):
-        rows = set(i.row() for i in self.table.selectedItems())
-        for r in sorted(rows, reverse=True):
-            if r < len(self.entries):
-                self.entries.pop(r)
-        self._refresh()
-
-    def _on_changed(self, item):
-        row, col = item.row(), item.column()
-        if row >= len(self.entries):
-            return
-        e = self.entries[row]
-        try:
-            val = float(item.text())
-        except ValueError:
-            return
-        if col == 0:
-            self.entries[row] = WindfallEntry(int(val), e.amount, e.target)
-        elif col == 1:
-            self.entries[row] = WindfallEntry(e.year, val, e.target)
-
-    def _save(self):
-        self.state.windfalls = [copy.deepcopy(e) for e in self.entries]
+        self.state.personal_income, self.state.huf_income = self.getter()
         self.accept()
 
 

@@ -88,7 +88,9 @@ Paths are relative to `src/swp_planner/`.
 | `funddata/get_amfi_fund_schemes_names.py` | Utility: downloads AMFI master scheme list. |
 | `funddata/reclassify_legacy_funds.py` | Utility: reclassifies fund types in saved project JSON. |
 | `gui/chunk_editor.py` | Reusable PySide6 widget for editing year-range chunk tables. |
-| `gui/dialogs.py` | Various input dialogs (funds, requirements, windfalls, income, splits, returns, sensitivity). |
+| `gui/dialogs.py` | Various input dialogs (funds, requirements, income, splits, returns, sensitivity). |
+| `gui/schedule_dialog.py` | Investment Schedule: money that goes in after the plan starts, and the other income from then on. |
+| `core/inflow_allocator.py` | Which funds to buy when new money arrives, given what is held (a MILP). |
 | `gui/fund_dialog.py` | "View Fund Selection & Allocation" dialog (portfolio stats, fund-level CAGR table). |
 | `gui/chart_dialog.py` | Non-modal chart windows: Corpus/Cash bar charts, Sensitivity Analysis, Monte Carlo fan charts. |
 | `optimiser/optimization_report.py` | Post-optimisation multi-tab report: Glide Path Summary, Fund Selection, Tax Attribution, Robustness. |
@@ -242,7 +244,7 @@ All outputs are written to `<project_root>/outputs/<user_name>/`.
 | `Ind Tax Paid (Apr)` | Tax paid in April (FY-end settlement) |
 | `FD Tax Benchmark` | Equivalent tax if invested in FD |
 | `Corpus Debt/Eq/Other End` | Corpus at end of month |
-| `Windfall Personal` | Windfall received this month |
+| `Invested Personal` | Money from the investment schedule that goes in this month: new money, or a later part of the starting corpus |
 
 ### `*_Personal_Monthly_FundDetail.csv` / `*_HUF_Monthly_FundDetail.csv`
 3822 / 1626 rows (months × funds). Per-fund breakdown.
@@ -275,7 +277,7 @@ each. The combined file puts the group in front of the name, as in `HUF: Tax`.
 | `Other Non-taxable Income`, `Other Taxable Income` | Income besides the funds, as received. Personal in the combined file; the HUF's own are among its columns |
 | `Total Personal Taxable Income: …` | Gains by category, and their total with other taxable income after standard deductions |
 | `Total Tax Paid` | Personal + HUF tax |
-| `FD Tax Benchmark` | Tax if the purse had kept its money in FDs: Personal, the starting corpus and its own windfalls; HUF, its windfalls. Each at its own slabs, on top of its other income. The combined file also has the total |
+| `FD Tax Benchmark` | Tax if the purse had kept its money in FDs: Personal, the starting corpus and its own new money; HUF, its new money, each from the month it is invested. Each at its own slabs, on top of its other income. The combined file also has the total |
 | `Tax Saved` | Benchmark less the tax paid, if positive, for the same purse |
 
 ### `*_Actions.csv`
@@ -349,7 +351,8 @@ The application saves and loads the entire `AppState` as a JSON file (`*.swp.jso
   "annual_requirements": { "1": 12.0, "2": 12.5, ... },
   "personal_income": { "salary": 0, "taxable_interest": 0, ... },
   "huf_income": { ... },
-  "windfalls": [ { "year": 5, "amount_personal": 20.0, "amount_huf": 0.0 } ],
+  "windfalls": [ { "year": 2031, "month": 4, "amount": 20.0, "target": "personal", "source": "new" } ],
+  "income_changes": [ { "year": 2031, "month": 4, "personal": { "taxable_interest": 2.0 }, "huf": {} } ],
   "huf_withdrawal_chunks": [ { "year_from": 1, "year_to": 30, "annual_withdrawal": 6.0 } ],
   "allocation_mode": "chunked_sticky",
   "rebalance_spread_years": 4
@@ -574,7 +577,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **Plan Period** | 1. My Plan | Start month and length of the plan |
 | **Annual Withdrawals** | 1. My Plan | Set SWP withdrawal targets per FY |
 | **Other Income** | 1. My Plan | Salary, pension, rental, interest income |
-| **Windfalls** | 1. My Plan | One-off large inflows in specific years |
+| **Investment Schedule** | 1. My Plan | Money that goes in after the plan starts, by month and year: new money (a windfall, say), for you or the HUF, or a part of the starting corpus not invested on the first day. **Repeat Above Row** copies a row to the next month; **Many Times** does so as often as you like. For each date it asks what the other income is from then on. What the money earns before it is invested belongs under Other Income. The plan chooses the funds: see `core/inflow_allocator.py` |
 | **HUF Withdrawals** | 1. My Plan | HUF scheduled withdrawal chunks |
 | **Tax Rules** | 1. My Plan | Edit slab tables for debt/equity, Personal + HUF |
 | **FD Rates** | 1. My Plan | FD rates used for the tax comparison |
@@ -582,7 +585,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **Use conservative returns derived from 36-month rolling window with … weightage for minima** | 1. My Plan | A checkbox and a number from 0.2 to 0.8 in steps of 0.05 (0.5 to begin with), which take effect on leaving the menu. Adds one more candidate to each fund's expected return, which is always the lowest candidate: weightage × the first major low of its 36-month rolling return + (1 − weightage) × the high after that low. A low is major if the series fell at least half of its own range to reach it and then won back at least half. Allocate Capital uses it too. Debt funds with a forward curve (below) grow along that instead |
 | **Fetch** | 2. Fund Data | Download scheme names; work out the metrics of every fund in the database. After fetching metrics it offers to update the funds already in your options, keeping the funds and amounts |
 | **Allocate Capital** | 3. Allocation | Choose funds and weights for each period. **Vol%≤** and **Fall%≤** limit the volatility and worst fall of the whole portfolio, **FStd%≤** and **FDD%≤** those of any one fund. If the return asked for does not fit the portfolio limits, it chooses nothing and gives the highest return that does |
-| **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights |
+| **View Fund Selection** | 3. Allocation | See and edit the chosen funds and weights. Grouped by sub-category, the highest average combined ratio first, and by amount within each |
 | **Run Calculations** | 4. Results, or the button on each option | Run engine; populates tables |
 | **Monte Carlo Simulation** | 4. Results | Sequence-of-returns stress test; opens fan charts |
 | **Sensitivity Analysis** | 4. Results | Multi-scenario return comparison; opens comparison chart |

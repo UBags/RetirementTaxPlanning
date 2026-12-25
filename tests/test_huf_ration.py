@@ -32,7 +32,7 @@ from swp_planner.core.engine import (
     FolioSet,
     _cash_consumption_order,
 )
-from swp_planner.core.models import TaxChunk, TaxSlab
+from swp_planner.core.models import TaxChunk, TaxSlab, YearIncome
 
 NAV = 2.0
 _SLABS = [TaxSlab(0, 4, 0.0), TaxSlab(4, 8, 0.05), TaxSlab(8, 1e9, 0.30)]
@@ -78,16 +78,11 @@ def test_three_folios_sort_by_front_lot_gain_fraction():
 
 # ── the ration ───────────────────────────────────────────────────────────
 def _engine(k, chunks, override=None):
-    zero = types.SimpleNamespace(
-        assessable=lambda *a, **kw: 0.0,
-        taxable=lambda *a, **kw: 0.0,
-        non_taxable=lambda *a, **kw: 0.0)
     eng = Engine.__new__(Engine)
     eng.state = types.SimpleNamespace(
         huf_withdrawal_chunks=chunks,
         huf_annual_requirements=override or {},
-        huf_income=zero,
-        personal_income=zero,
+        other_income=lambda purse, fy: YearIncome(0.0, 0.0, 0.0),
         # Large by default so the demand ceiling does not bind; the tests that
         # exercise it set it explicitly via _engine_with_demand.
         get_requirement=lambda fy: 1e6,
@@ -196,12 +191,8 @@ def test_an_empty_huf_rations_nothing(monkeypatch):
 def _engine_with_demand(req, oi):
     eng = _engine(1.2, [])
     # split the cash across the two purses so neither is double counted
-    eng.state.personal_income = types.SimpleNamespace(
-        assessable=lambda *a, **kw: 0.0, taxable=lambda *a, **kw: oi,
-        non_taxable=lambda *a, **kw: 0.0)
-    eng.state.huf_income = types.SimpleNamespace(
-        assessable=lambda *a, **kw: 0.0, taxable=lambda *a, **kw: 0.0,
-        non_taxable=lambda *a, **kw: 0.0)
+    eng.state.other_income = lambda purse, fy: YearIncome(
+        oi if purse == "personal" else 0.0, 0.0, 0.0)
     eng.state.get_requirement = lambda fy: req
     return eng
 

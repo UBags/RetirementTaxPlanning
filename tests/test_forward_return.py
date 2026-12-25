@@ -261,7 +261,7 @@ def test_the_hover_chart_is_in_the_middle_of_the_screen(qtbot, plan):
                        for f in plan.allocation_chunks[0].funds}
     d.show()
     middle = d.screen().availableGeometry().center()
-    for row in (0, len(d._row_fund_map) - 1):
+    for row in (1, len(d._row_fund_map) - 1):       # 0 is a heading
         d._on_cell_entered(row, 0)
         popup = d._chart_popup
         off = popup.frameGeometry().center() - middle

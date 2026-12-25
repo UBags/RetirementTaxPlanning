@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHTS
 from swp_planner.core import forward_return
+from swp_planner.core.pro_rated_utils import months_in_fy
 
 # Plan length in financial years for a state that does not say otherwise --
 # both the dataclass default and the value a pre-horizon save file loads as.
@@ -550,7 +551,10 @@ class OtherIncome:
         *entity* -- an HUF has no salary or pension head, so it gets no
         s.16(ia) allowance.  It can own property, so s.24(a) applies to both.
         """
-        from swp_planner.config.configuration import config
+        return self._after_deductions([self._heads(fy, months)], entity)
+
+    def _heads(self, fy: int, months: int) -> Tuple[float, float, float]:
+        """Salary and pension, rent, and the other taxable streams."""
         frac = max(0, int(months)) / 12.0
 
         salary_head = fsum(self._grown(a, g, fy) for a, g in self._SALARY_HEAD) * frac
@@ -559,6 +563,14 @@ class OtherIncome:
                    if (a, g) not in self._SALARY_HEAD
                    and (a, g) not in self._PROPERTY_HEAD) * frac
 
+        return salary_head, property_head, rest
+
+    @staticmethod
+    def _after_deductions(heads: list, entity: str) -> float:
+        """One year's assessable income, from the _heads() of its parts. The
+        salary allowance is for the year, however many parts it is in."""
+        from swp_planner.config.configuration import config
+        salary_head, property_head, rest = (fsum(h) for h in zip(*heads))
         if entity == "individual":
             # Capped at the income itself: the allowance cannot create a loss.
             salary_head = max(0.0, salary_head
@@ -579,10 +591,41 @@ class OtherIncome:
         return self.taxable(fy, months) + self.non_taxable(fy, months)
 
 @dataclass
+class IncomeChange:
+    """Other income of both purses from the first of a calendar month on.
+
+    The amounts are yearly, as in OtherIncome, and grow from the financial
+    year after this month's."""
+    year: int
+    month: int
+    personal: OtherIncome = field(default_factory=OtherIncome)
+    huf: OtherIncome = field(default_factory=OtherIncome)
+
+
+@dataclass(frozen=True)
+class YearIncome:
+    """A purse's other income in one financial year."""
+    taxable: float               # received, from taxable streams
+    non_taxable: float
+    assessable: float            # what a tax slab is applied to
+
+
+#: WindfallEntry.source
+NEW_MONEY, CORPUS = "new", "corpus"
+
+
+@dataclass
 class WindfallEntry:
+    """Money that goes into the plan after it starts: one row of the
+    investment schedule."""
+    #: The calendar year; with `month` 0, as in older projects, the plan year,
+    #: and the money arrives in its first month.
     year: int
     amount: float                # Rs lakhs
     target: str                  # "personal" or "huf"
+    month: int = 0               # 1-12
+    #: CORPUS is a part of the starting corpus not invested at the start.
+    source: str = NEW_MONEY
 
 @dataclass
 class HUFWithdrawalChunk:
@@ -707,8 +750,11 @@ class AppState:
     personal_income: OtherIncome = field(default_factory=OtherIncome)
     huf_income: OtherIncome = field(default_factory=OtherIncome)
 
-    # Windfalls
+    # Investment schedule: windfalls, and the starting corpus in instalments
     windfalls: List[WindfallEntry] = field(default_factory=list)
+    # Other income once some of that money has gone in. Before the first of
+    # these, personal_income and huf_income hold.
+    income_changes: List[IncomeChange] = field(default_factory=list)
 
     # HUF withdrawals
     huf_withdrawal_chunks: List[HUFWithdrawalChunk] = field(default_factory=list)
@@ -919,6 +965,10 @@ class AppState:
             return OtherIncome(**{k: v for k, v in d2.items() if k in valid})
         def make_windfalls(lst):
             return [WindfallEntry(**w) for w in lst]
+        def make_income_changes(lst):
+            return [IncomeChange(c["year"], c["month"],
+                                 make_income(c.get("personal")),
+                                 make_income(c.get("huf"))) for c in lst]
         def make_huf_wd(lst):
             return [HUFWithdrawalChunk(**c) for c in lst]
 
@@ -965,7 +1015,7 @@ class AppState:
             "huf_debt_chunks", "huf_equity_chunks",
             "huf_other_chunks",
             "return_chunks", "split_chunks", "annual_requirements",
-            "personal_income", "huf_income", "windfalls",
+            "personal_income", "huf_income", "windfalls", "income_changes",
             "huf_withdrawal_chunks", "fd_rate", "fd_rate_chunks",
             "huf_annual_requirements",
             "allocation_mode", "rebalance_spread_years",
@@ -994,6 +1044,7 @@ class AppState:
             personal_income=make_income(d.get("personal_income")),
             huf_income=make_income(d.get("huf_income")),
             windfalls=make_windfalls(d.get("windfalls", [])),
+            income_changes=make_income_changes(d.get("income_changes", [])),
             huf_withdrawal_chunks=make_huf_wd(d.get("huf_withdrawal_chunks", [])),
             huf_annual_requirements={int(k): v for k, v in d.get("huf_annual_requirements", {}).items()},
             fd_rate_chunks=make_fd_rate_chunks(d.get("fd_rate_chunks", [])),
@@ -1075,6 +1126,63 @@ class AppState:
             if c.year_from <= year <= c.year_to:
                 return c
         return None
+
+    # ── Investment schedule ───────────────────────────────────────────────────
+    def month_index(self, year: int, month: int) -> int:
+        """Months from the start of the plan to a calendar month."""
+        d = self.investment_date
+        return (year - d.year) * 12 + month - d.month
+
+    def inflow_month(self, w: WindfallEntry) -> int:
+        """The plan month in which this money is invested, 0 the first.
+
+        Money dated before the plan starts is there when it does."""
+        if w.month:
+            return max(0, self.month_index(w.year, w.month))
+        return self._first_month(w.year)
+
+    def _first_month(self, fy: int) -> int:
+        return 0 if fy <= 1 else (months_in_fy(self.investment_date, 1)
+                                  + (fy - 2) * 12)
+
+    def corpus_held_back(self) -> float:
+        """How much of the starting corpus is invested after the start."""
+        later = fsum(w.amount for w in self.windfalls if w.source == CORPUS)
+        total = self.total_allocation()
+        if later > total + 1e-6:
+            raise ValueError(
+                f"The investment schedule has \u20b9{later:,.2f} L of the "
+                f"starting corpus still to come, but the corpus is only "
+                f"\u20b9{total:,.2f} L. Change one of them: My Plan \u2192 "
+                "Investment Schedule, or Allocate Capital.")
+        return min(later, total)
+
+    def other_income(self, purse: str, fy: int) -> YearIncome:
+        """Other income in financial year `fy`, whatever changes within it."""
+        entity = "huf" if purse == "huf" else "individual"
+        first = self._first_month(fy)
+        end = first + months_in_fy(self.investment_date, fy)
+        # (first month, the plan year whose figures are entered, the figures)
+        tables = [(0, 1, self.huf_income if purse == "huf"
+                   else self.personal_income)]
+        for c in sorted(self.income_changes, key=lambda c: (c.year, c.month)):
+            at = max(0, self.month_index(c.year, c.month))
+            if at < end:
+                year = 1
+                while self._first_month(year + 1) <= at:
+                    year += 1
+                tables.append((at, year, getattr(c, purse)))
+        parts = []
+        for i, (at, base, income) in enumerate(tables):
+            until = tables[i + 1][0] if i + 1 < len(tables) else end
+            months = min(until, end) - max(at, first)
+            if months > 0:
+                parts.append((income, fy - base + 1, months))
+        return YearIncome(
+            fsum(p.taxable(y, m) for p, y, m in parts),
+            fsum(p.non_taxable(y, m) for p, y, m in parts),
+            OtherIncome._after_deductions(
+                [p._heads(y, m) for p, y, m in parts], entity))
 
     def get_funds_for_year(self, year: int) -> List[FundEntry]:
         """

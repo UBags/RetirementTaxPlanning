@@ -68,12 +68,18 @@ def slab_tax(income, chunk, person):
     return tax * CESS
 
 
-@pytest.fixture(params=[3, 1], ids=["three accounts", "one account"])
+@pytest.fixture(params=[(3, False), (1, False), (1, True)],
+                ids=["three accounts", "one account", "money with a date"])
 def done(request, monkeypatch):
     config.get("cess_rate")
     monkeypatch.setitem(config._data, "yearly_harvest", True)
     s = plan()
-    s.accounts_per_fund = request.param
+    s.accounts_per_fund, dated = request.param
+    if dated:           # the same months, but the plan chooses what to buy
+        start = s.investment_date
+        for w in s.windfalls:
+            at = start.year * 12 + start.month - 1 + s.inflow_month(w)
+            w.year, w.month = at // 12, at % 12 + 1
     personal, yearly, huf, *_ = project_plan(s)
     return s, dict(personal=personal, huf=huf), yearly
 

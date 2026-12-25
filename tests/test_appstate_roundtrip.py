@@ -158,11 +158,13 @@ def _state_with_distinctive_values() -> AppState:
     were being dropped, which is exactly the failure mode being tested.
     """
     from swp_planner.core.models import (
+        CORPUS,
         AllocationChunk,
         EquityTaxChunk,
         FDRateChunk,
         FundEntry,
         HUFWithdrawalChunk,
+        IncomeChange,
         OtherIncome,
         OtherTaxChunk,
         ReturnChunk,
@@ -190,7 +192,10 @@ def _state_with_distinctive_values() -> AppState:
         personal_income=OtherIncome(taxable_interest=3.5, pension=1.3,
                                     rental=2.0, rental_growth=0.04),
         huf_income=OtherIncome(taxable_interest=1.1),
-        windfalls=[WindfallEntry(year=3, amount=12.0, target="personal")],
+        windfalls=[WindfallEntry(year=3, amount=12.0, target="personal"),
+                   WindfallEntry(2027, 5.0, "personal", 11, CORPUS)],
+        income_changes=[IncomeChange(2027, 11, OtherIncome(pension=1.0),
+                                     OtherIncome(rental=2.0))],
         huf_withdrawal_chunks=[HUFWithdrawalChunk(1, 17, 5.0)],
         huf_annual_requirements={2: 6.0},
         fd_rate_chunks=[FDRateChunk(1, 17, 0.069)],

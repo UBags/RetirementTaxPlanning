@@ -55,6 +55,7 @@ from math import fsum
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.config.configuration import config
+from swp_planner.core.inflow_allocator import Limits, allocate_inflow
 from swp_planner.core.models import (
     MAX_ACCOUNTS,
     AppState,
@@ -65,7 +66,7 @@ from swp_planner.core.models import (
     TaxChunk,
     _first_available,
 )
-from swp_planner.core.pro_rated_utils import months_in_fy, plan_months, prorate_annual
+from swp_planner.core.pro_rated_utils import months_in_fy, plan_months
 from swp_planner.core.transition_plan import (
     TransitionPlan,
     distance_to_target,
@@ -1540,7 +1541,7 @@ class Engine:
         chunk = self.state.get_debt_tax_chunk(fy, "huf")
         band = free_gain_capacity(
             chunk, "huf",
-            self.state.huf_income.assessable(fy, self.months_in_fy(fy), "huf"))
+            self.state.other_income("huf", fy).assessable)
         cap = 0.0
         for n, b in buckets.items():
             nav = navs.get(n, 1.0)
@@ -1556,11 +1557,9 @@ class Engine:
         # reports converged=False. Measured on s0_1chunk at k=1.2: 7.876 of
         # over-delivery, concentrated in FY11-20 where the ration (9.74 at
         # FY15) runs past the corpus demand (8.715).
-        m_fy = self.months_in_fy(fy)
-        pi, hi = self.state.personal_income, self.state.huf_income
+        pi, hi = (self.state.other_income(p, fy) for p in ("personal", "huf"))
         demand = self.state.get_requirement(fy) - (
-            pi.taxable(fy, m_fy) + pi.non_taxable(fy, m_fy)
-            + hi.taxable(fy, m_fy) + hi.non_taxable(fy, m_fy))
+            pi.taxable + pi.non_taxable + hi.taxable + hi.non_taxable)
         return max(0.0, min(ration, cap, demand))
 
     def _huf_annual_wd(self, fy: int, buckets=None, navs=None,
@@ -1836,12 +1835,44 @@ class Engine:
         # Set of fund names active in year-1 (only these get initial investment)
         init_fund_names = {f.name for f in init_funds}
 
-        # ── Windfall index ────────────────────────────────────────────────────
-        wf_p: Dict[int, float] = {}
-        wf_h: Dict[int, float] = {}
+        # ── Investment schedule ───────────────────────────────────────────────
+        # (purse, plan month) -> [spread over the year's mix, placed by
+        # allocate_inflow()]. The first is for older projects, which give a
+        # plan year and no month.
+        inflows: Dict[Tuple[str, int], List[float]] = {}
         for wf in state.windfalls:
-            dst = wf_p if wf.target == "personal" else wf_h
-            dst[wf.year] = dst.get(wf.year, 0.0) + wf.amount
+            key = ("personal" if wf.target == "personal" else "huf",
+                   state.inflow_month(wf))
+            inflows.setdefault(key, [0.0, 0.0])[bool(wf.month)] += wf.amount
+        # Starting corpus still to come goes in under its own dates
+        at_start = (1.0 - state.corpus_held_back() / state.total_allocation()
+                    if state.corpus_held_back() else 1.0)
+
+        def invest_inflow(purse, m, fy, buckets) -> Dict[str, float]:
+            """Buy funds with the money due this month; what went into each
+            type of fund, and the `total`."""
+            spread, placed = inflows.get((purse, m), (0.0, 0.0))
+            if fy > horizon or spread + placed <= 0:
+                return {}
+            now = {f.name: f for f in state.get_funds_for_year(fy)}
+            buys = {n: spread * w for n, w in normalise(
+                {n: f.allocation for n, f in now.items()}).items()}
+            if placed > 0:
+                # Towards the mix the March selling is heading for: buying
+                # today's would add to what has to be sold for a new period.
+                mix, then = self._mix_ahead(fy)
+                held = {n: b.current_value(p_fund_navs[n]) + buys.get(n, 0.0)
+                        for n, b in buckets.items()}
+                for n, v in allocate_inflow(
+                        held, placed, mix, {**all_funds_map, **then, **now},
+                        Limits.of(state.allocation_params, fy)).items():
+                    buys[n] = buys.get(n, 0.0) + v
+            out = dict(debt=0.0, equity=0.0, other=0.0, total=spread + placed)
+            for n, v in buys.items():
+                if v > 0:
+                    buckets[n].invest(v, p_fund_navs[n], m, new_money=True)
+                    out[fund_types_map[n]] += v
+            return out
 
         # ── Per-fund FIFO buckets (personal) ──────────────────────────────────
         # Each fund has its own bucket + NAV.
@@ -1852,7 +1883,7 @@ class Engine:
         for f in all_active:
             bk = new_folio_set(state.accounts_per_fund)
             if f.name in init_fund_names:
-                bk.invest(f.allocation, 1.0, 0, new_money=True)
+                bk.invest(f.allocation * at_start, 1.0, 0, new_money=True)
             p_fund_buckets[f.name] = bk
             p_fund_navs[f.name]    = 1.0
 
@@ -1860,9 +1891,9 @@ class Engine:
         p_debt_agg   = FIFOBucket()
         p_equity_agg = FIFOBucket()
         p_other_agg  = FIFOBucket()
-        p_debt_agg.invest(total_debt,   1.0, 0)
-        p_equity_agg.invest(total_equity, 1.0, 0)
-        p_other_agg.invest(total_other,  1.0, 0)
+        p_debt_agg.invest(total_debt * at_start,     1.0, 0)
+        p_equity_agg.invest(total_equity * at_start, 1.0, 0)
+        p_other_agg.invest(total_other * at_start,   1.0, 0)
         p_nav_d = p_nav_e = p_nav_o = 1.0
 
         _log.debug(f"  Aggregate buckets invested: D={total_debt:.2f}  E={total_equity:.2f}  "
@@ -1903,9 +1934,6 @@ class Engine:
 
         p_rows: List[MonthlyRow] = []
         h_rows: List[MonthlyRow] = []
-
-        seen_p_fy: set = set()
-        seen_h_fy: set = set()
 
         pending:       Dict[int, dict] = {}
         pending_by_fy: Dict[int, dict] = {}
@@ -1960,8 +1988,8 @@ class Engine:
                 a = acc_get(p_acc, prev_fy)
                 # assessable(), not taxable(): what a slab is applied to,
                 # net of s.16(ia) and s.24(a).  taxable() is cash received.
-                assessable_other = state.personal_income.assessable(
-                    prev_fy, self.months_in_fy(prev_fy), "individual")
+                assessable_other = state.other_income(
+                    "personal", prev_fy).assessable
                 total_slab_income = assessable_other + a["gain_d"]
                 dc = state.get_debt_tax_chunk(prev_fy, "individual")
                 ind_debt_tax = compute_slab_tax(total_slab_income, dc, "individual") if dc else 0.0
@@ -2161,42 +2189,13 @@ class Engine:
             p_nav_d *= mf_d;  p_nav_e *= mf_e;  p_nav_o *= mf_o
             h_nav_d *= mf_d;  h_nav_e *= mf_e;  h_nav_o *= mf_o
 
-            # ── Personal windfall ─────────────────────────────────────────────
-            wf_p_this = 0.0
-            if fy <= horizon and fy not in seen_p_fy:
-                seen_p_fy.add(fy)
-                amt = wf_p.get(fy, 0.0)
-                if amt > 0:
-                    split = state.get_split(fy)
-                    # Invest windfall proportionally across funds active THIS year
-                    fy_funds   = state.get_funds_for_year(fy)
-                    fy_debt    = [f for f in fy_funds if f.fund_type == "debt"]
-                    fy_equity  = [f for f in fy_funds if f.fund_type == "equity"]
-                    fy_other   = [f for f in fy_funds if f.fund_type == "other"]
-                    fy_td      = fsum(f.allocation for f in fy_debt)
-                    fy_te      = fsum(f.allocation for f in fy_equity)
-                    fy_to      = fsum(f.allocation for f in fy_other)
-                    fy_total   = fy_td + fy_te + fy_to
-                    for f in fy_debt:
-                        share = (f.allocation / fy_total) if fy_total > 0 else 0
-                        p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m, new_money=True)
-                    for f in fy_equity:
-                        share = (f.allocation / fy_total) if fy_total > 0 else 0
-                        p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m, new_money=True)
-                    for f in fy_other:
-                        share = (f.allocation / fy_total) if fy_total > 0 else 0
-                        p_fund_buckets[f.name].invest(
-                            amt * share, p_fund_navs[f.name], m, new_money=True)
-                    # Aggregate buckets — split by type ratio
-                    d_ratio = (fy_td / fy_total) if fy_total > 0 else split
-                    e_ratio = (fy_te / fy_total) if fy_total > 0 else (1 - split)
-                    o_ratio = (fy_to / fy_total) if fy_total > 0 else 0
-                    p_debt_agg.invest(amt * d_ratio,   p_nav_d, m)
-                    p_equity_agg.invest(amt * e_ratio, p_nav_e, m)
-                    p_other_agg.invest(amt * o_ratio,  p_nav_o, m)
-                    wf_p_this = amt
+            # ── New money, personal ───────────────────────────────────────────
+            got = invest_inflow("personal", m, fy, p_fund_buckets)
+            wf_p_this = got.get("total", 0.0)
+            if got:
+                p_debt_agg.invest(got["debt"],     p_nav_d, m)
+                p_equity_agg.invest(got["equity"], p_nav_e, m)
+                p_other_agg.invest(got["other"],   p_nav_o, m)
 
             # ── April tax event ───────────────────────────────────────────────
             # Reporting only: last year's liability, settled this April.
@@ -2638,35 +2637,13 @@ class Engine:
                         h_equity = FIFOBucket(); h_equity.invest(_h_agg_e, h_nav_e, m)
                         h_other  = FIFOBucket(); h_other.invest(_h_agg_o,  h_nav_o, m)
 
-            # ── HUF inflows (windfall) ────────────────────────────────────────
-            huf_inflow = 0.0
-
-            wf_h_this = 0.0
-            if fy <= horizon and fy not in seen_h_fy:
-                seen_h_fy.add(fy)
-                amt_h = wf_h.get(fy, 0.0)
-                if amt_h > 0:
-                    huf_inflow += amt_h
-                    wf_h_this   = amt_h
-
-            if huf_inflow > 0.001:
-                # Invest at target weights (same as personal no-drift rule).
-                fy_funds_h   = state.get_funds_for_year(fy)
-                fy_alloc_h   = {f.name: f.allocation for f in fy_funds_h if f.allocation > 0}
-                fy_total_h   = fsum(fy_alloc_h.values())
-                for fn, alloc_h in fy_alloc_h.items():
-                    share_h = alloc_h / fy_total_h if fy_total_h > 0 else 0.0
-                    if fn not in h_fund_buckets:
-                        h_fund_buckets[fn] = new_folio_set(
-                            state.accounts_per_fund)
-                    h_fund_buckets[fn].invest(
-                        huf_inflow * share_h, p_fund_navs.get(fn, 1.0), m,
-                        new_money=True)
-                # Sync aggregates
-                sd, se, so = state.get_split_3way(safe_fy)
-                h_debt.invest(huf_inflow * sd,   h_nav_d, m)
-                h_equity.invest(huf_inflow * se,  h_nav_e, m)
-                h_other.invest(huf_inflow * so,   h_nav_o, m)
+            # ── New money, HUF ────────────────────────────────────────────────
+            got = invest_inflow("huf", m, fy, h_fund_buckets)
+            wf_h_this = got.get("total", 0.0)
+            if got:
+                h_debt.invest(got["debt"],     h_nav_d, m)
+                h_equity.invest(got["equity"], h_nav_e, m)
+                h_other.invest(got["other"],   h_nav_o, m)
 
             # ── HUF aggregate sync (EVERY month, not just April) ──────────────
             #
@@ -2920,6 +2897,28 @@ class Engine:
         ec = self.state.get_equity_tax_chunk(fy, entity)
         return max(0.0, (ec.exempt_limit if ec else 0.0) - acc["gain_e"])
 
+    def _mix_ahead(self, fy: int):
+        """Shares to buy in during `fy`, and the funds of the year they are
+        for.
+
+        Next year's allocation. In the years a transition plan gives to a
+        change of period, next year's step on the way to it.
+        """
+        horizon = self.state.horizon
+        ahead = [w for w in (self.transition_plan.windows
+                             if self.transition_plan else ())
+                 if w.lo <= fy <= w.hi and w.fy > fy]
+        now, then = ({f.name: f for f in self.state.get_funds_for_year(y)
+                      if f.allocation > 0}
+                     for y in (fy, min([w.fy for w in ahead]
+                                       or [min(fy + 1, horizon)])))
+        weights = normalise({n: f.allocation for n, f in then.items()})
+        if ahead:
+            w = min(ahead, key=lambda x: x.fy)
+            weights = glide({n: f.allocation for n, f in now.items()},
+                            weights, fy + 1, w.lo, w.fy)
+        return weights, then
+
     def _harvest_purse(self, purse: str, fy: int, m: int, acc: dict,
                        fund_types: Dict[str, str], buckets, navs) -> None:
         """Use up what is left of the year's tax-free gains, each March.
@@ -2934,11 +2933,9 @@ class Engine:
         come first, and does the work of the transition windows itself.
         """
         entity = "individual" if purse == "personal" else "huf"
-        income = (self.state.personal_income if purse == "personal"
-                  else self.state.huf_income)
         dc = self.state.get_debt_tax_chunk(fy, entity)
         ec = self.state.get_equity_tax_chunk(fy, entity)
-        assessable = income.assessable(fy, self.months_in_fy(fy), entity)
+        assessable = self.state.other_income(purse, fy).assessable
         months = config.stcg_holding_months
         exempt = ec.exempt_limit if ec else 0.0
 
@@ -2949,21 +2946,7 @@ class Engine:
             return free_gain_capacity(dc, entity, assessable,
                                       acc["gain_d"] + other)
 
-        # Buy next year's allocation. In the years a transition plan gives to
-        # a change of period, that is next year's step on the way to it.
-        horizon = self.state.horizon
-        ahead = [w for w in (self.transition_plan.windows
-                             if self.transition_plan else ())
-                 if w.lo <= fy <= w.hi and w.fy > fy]
-        now, then = ({f.name: f for f in self.state.get_funds_for_year(y)
-                      if f.allocation > 0}
-                     for y in (fy, min([w.fy for w in ahead]
-                                       or [min(fy + 1, horizon)])))
-        weights = normalise({n: f.allocation for n, f in then.items()})
-        if ahead:
-            w = min(ahead, key=lambda x: x.fy)
-            weights = glide({n: f.allocation for n, f in now.items()},
-                            weights, fy + 1, w.lo, w.fy)
+        weights, then = self._mix_ahead(fy)
         for n, f in then.items():
             if n not in buckets:
                 buckets[n] = new_folio_set(self.state.accounts_per_fund)
@@ -3155,25 +3138,27 @@ class Engine:
         """Tax in `fy` had this purse kept its money in fixed deposits.
 
         The deposit is what the purse was given: the starting corpus, which is
-        personal, and its own windfalls, each from the April it arrives. It
-        neither grows nor shrinks, because the interest is taken to be spent.
-        The interest comes on top of the purse's other taxable income, at its
-        own slabs, for the months the year actually spans.
+        personal, and its own new money, each from the month it is invested.
+        Until then it earns what the user has put under other income. The
+        deposit neither grows nor shrinks, because the interest is taken to be
+        spent. The interest comes on top of the purse's other taxable income,
+        at its own slabs, for the months the year actually spans.
         """
         state, huf = self.state, purse == "huf"
         entity = "huf" if huf else "individual"
         dc = state.get_debt_tax_chunk(fy, entity)
         if dc is None:
             return 0.0
-        held = (0.0 if huf else state.total_allocation()) + fsum(
-            w.amount for w in state.windfalls
-            if w.year <= fy and (w.target != "personal") == huf)
-        interest = prorate_annual(held * state.get_fd_rate(fy),
-                                  state.investment_date, fy)
-        income = state.huf_income if huf else state.personal_income
+        first, months = state._first_month(fy), self.months_in_fy(fy)
+        parts = [0.0 if huf else (state.total_allocation()
+                                  - state.corpus_held_back()) * months]
+        for w in state.windfalls:
+            if (w.target != "personal") == huf:
+                late = max(0, state.inflow_month(w) - first)
+                parts.append(w.amount * max(0, months - late))
+        interest = fsum(parts) / 12 * state.get_fd_rate(fy)
         return compute_slab_tax(
-            interest + income.assessable(fy, self.months_in_fy(fy), entity),
-            dc, entity)
+            interest + state.other_income(purse, fy).assessable, dc, entity)
 
     def _build_yearly_summaries(
         self,
@@ -3192,20 +3177,19 @@ class Engine:
             a  = acc_get(p_acc, fy)
             ha = acc_get(h_acc, fy)
 
-            pi = state.personal_income
-            hi = state.huf_income
-            _m_fy             = self.months_in_fy(fy)
+            pi = state.other_income("personal", fy)
+            hi = state.other_income("huf", fy)
             # Cash received -- what reaches the bank, and what net cash adds.
-            taxable_other     = pi.taxable(fy, _m_fy)
-            non_taxable_other = pi.non_taxable(fy, _m_fy)
-            huf_taxable_other = hi.taxable(fy, _m_fy)
-            huf_nontax_other  = hi.non_taxable(fy, _m_fy)
+            taxable_other     = pi.taxable
+            non_taxable_other = pi.non_taxable
+            huf_taxable_other = hi.taxable
+            huf_nontax_other  = hi.non_taxable
             # Assessable -- what a slab is applied to, net of s.16(ia) and
             # s.24(a).  One variable used to serve both; they diverge the
             # moment deductions exist, and using cash as the tax base
             # overstates the tax.  An HUF has no salary head, so no s.16(ia).
-            assessable_other     = pi.assessable(fy, _m_fy, "individual")
-            huf_assessable_other = hi.assessable(fy, _m_fy, "huf")
+            assessable_other     = pi.assessable
+            huf_assessable_other = hi.assessable
 
             this_fy_pend  = pending_by_fy.get(fy, {})
             this_fy_tax   = this_fy_pend.get("ind_tax",   0.0)
@@ -3463,19 +3447,11 @@ def optimize_withdrawal_split(
                                    + ys.corpus_equity_huf
                                    + ys.corpus_other_huf)
 
-        # ── Personal other taxable income ─────────────────────────────────
-        # Was hoisted out of the per-FY loop below and computed once, which was
-        # correct only while these streams were flat for every year.  With
-        # HANDOVER 2.3 growth rates it varies by FY, so it is resolved inside
-        # the loop instead.
-        pi = state.personal_income
-
         # ── Compute optimal δ for each FY ─────────────────────────────────
         opt_huf: Dict[int, float] = {}
 
         for fy in state.fy_range():
-            assessable_other = pi.assessable(
-                fy, months_in_fy(state.investment_date, fy), "individual")
+            assessable_other = state.other_income("personal", fy).assessable
             # What the personal purse actually withdraws, before any shift
             req = p_fy_wd_all.get(fy, 0.0) + huf_shift.get(fy, 0.0)
 

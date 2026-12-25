@@ -90,6 +90,7 @@ from swp_planner.core.models import (
 from swp_planner.funddata import weekly_metrics
 from swp_planner.gui.fund_dialog import FundAllocationDialog
 from swp_planner.gui.metrics_file import describe, lacks_low_and_high, newer_metrics, use_metrics
+from swp_planner.gui.schedule_dialog import InvestmentScheduleDialog
 from swp_planner.gui.tax_dialog import TaxRulesDialog
 from swp_planner.paths import LOGS_DIR, child_env, module_command
 
@@ -106,7 +107,6 @@ from swp_planner.gui.dialogs import (
     ReturnRateDialog,
     SensitivityDialog,
     SplitDialog,
-    WindfallDialog,
 )
 
 # ── Colours ────────────────────────────────────────────────────────────────────
@@ -214,12 +214,12 @@ MONTHLY_VALUES = {
     "Corpus Debt End":    lambda r: r.corpus_debt_end,
     "Corpus Eq End":      lambda r: r.corpus_equity_end,
     "Corpus Other End":   lambda r: r.corpus_other_end,
-    "Windfall Personal":  lambda r: r.windfall_personal,
-    "Windfall HUF":       lambda r: r.windfall_huf,
+    "Invested Personal":  lambda r: r.windfall_personal,
+    "Invested HUF":       lambda r: r.windfall_huf,
 }
-PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c != "Windfall HUF"]
+PERSONAL_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c != "Invested HUF"]
 HUF_MONTHLY_COLS = [c for c in MONTHLY_VALUES if c not in (
-    "Ind Tax Paid (Apr)", "FD Tax Benchmark", "Windfall Personal")]
+    "Ind Tax Paid (Apr)", "FD Tax Benchmark", "Invested Personal")]
 
 ACTIONS_TIP = (
     "What to buy and sell, and in which account. The first month opens every\n"
@@ -452,10 +452,10 @@ _NET_TIPS = {
     "total": "Personal + HUF: what the household can spend after tax."}
 _FD_TIPS = {
     "personal": "Tax you would have paid with your starting corpus, and your own\n"
-                "windfalls from the year they arrive, in fixed deposits at the FD\n"
-                "rates you set, on top of your other income.",
-    "huf": "Tax the HUF would have paid with its windfalls in fixed deposits,\n"
-           "from the year they arrive, at the FD rates you set and the HUF's\n"
+                "new money, each from the month it is invested, in fixed deposits\n"
+                "at the FD rates you set, on top of your other income.",
+    "huf": "Tax the HUF would have paid with its new money in fixed deposits,\n"
+           "from the month it is invested, at the FD rates you set and the HUF's\n"
            "own slabs, on top of its other income.",
     "total": "Personal + HUF."}
 _SAVED_TIPS = {
@@ -989,7 +989,7 @@ class ExpandableMonthlyTable(QTableWidget):
             bg = base_bg
             if is_april and c in april:
                 bg = CLR_TAX
-            elif c.startswith("Windfall") and MONTHLY_VALUES[c](row) > 0:
+            elif c.startswith("Invested") and MONTHLY_VALUES[c](row) > 0:
                 bg = CLR_CASH
             item = _ro_item(v, bg)
             if c in SOLD_COLS:
@@ -1320,7 +1320,7 @@ class MainWindow(QMainWindow):
             'huf_debt_chunks', 'huf_equity_chunks', 'huf_other_chunks',
             'annual_requirements',
             'personal_income', 'huf_income',
-            'windfalls',
+            'windfalls', 'income_changes',
             'huf_withdrawal_chunks', 'huf_annual_requirements',
             'fd_rate_chunks', 'fd_rate',
             # NOTE: return_chunks and split_chunks are deliberately NOT shared.
@@ -1542,7 +1542,7 @@ class MainWindow(QMainWindow):
         self._act(m, "Plan Period (start && length)...", self._open_plan_period)
         self._act(m, "Annual Withdrawals...",  self._open_requirements)
         self._act(m, "Other Income...",        self._open_income)
-        self._act(m, "Windfalls...",           self._open_windfalls)
+        self._act(m, "Investment Schedule...", self._open_schedule)
         self._act(m, "HUF Withdrawals...",     self._open_huf_withdrawals)
         m.addSeparator()
         self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
@@ -1725,8 +1725,8 @@ class MainWindow(QMainWindow):
     def _open_income(self):
         IncomeDialog(self.state, self).exec()
         self._propagate_shared_fields()
-    def _open_windfalls(self):
-        WindfallDialog(self.state, self).exec()
+    def _open_schedule(self):
+        InvestmentScheduleDialog(self.state, self).exec()
         self._propagate_shared_fields()
     def _open_huf_withdrawals(self):
         HUFWithdrawalDialog(self.state, self).exec()
