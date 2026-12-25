@@ -106,7 +106,10 @@ def new_test_book(conn, owner: str, name: str, as_of: dt.date) -> "Book":
 
 
 _TXN = ("txn_id, kind, txn_date, purse, account, scheme_code, fund_name, units, "
-        "nav, stamp_duty, exit_load, stt, order_id, reverses, note")
+        "nav, stamp_duty, exit_load, stt, order_id, reverses, note, "
+        # Orders say so too: the column is newer than some entries
+        "reinvested OR EXISTS (SELECT 1 FROM book.plan_order o WHERE "
+        "o.order_id = txn.order_id AND o.action = 'reinvest')")
 
 
 class Book:
@@ -162,9 +165,10 @@ class Book:
         cur.execute(f"SELECT {_TXN} FROM book.txn WHERE portfolio_id = %s "
                     "ORDER BY txn_id", (self.id,))
         return [Entry(kind, on, purse, account, code, fund, units, nav, stamp,
-                      load, stt, order, reverses, note, id)
+                      load, stt, order, reverses, note, again, id)
                 for (id, kind, on, purse, account, code, fund, units, nav,
-                     stamp, load, stt, order, reverses, note) in cur.fetchall()]
+                     stamp, load, stt, order, reverses, note, again)
+                in cur.fetchall()]
 
     def entries(self) -> List[Entry]:
         with self.conn, self.conn.cursor() as cur:
@@ -191,11 +195,11 @@ class Book:
         cur.execute(
             "INSERT INTO book.txn (portfolio_id, kind, txn_date, purse, account, "
             "scheme_code, fund_name, units, nav, stamp_duty, exit_load, stt, "
-            "order_id, reverses, note) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, "
-            "%s, %s, %s, %s, %s, %s, %s) RETURNING txn_id",
+            "order_id, reverses, note, reinvested) VALUES (%s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING txn_id",
             (self.id, e.kind, e.on, e.purse, e.account.strip(), e.code, e.fund,
              e.units, e.nav, e.stamp, e.load, e.stt, e.order_id, e.reverses,
-             e.note))
+             e.note, e.reinvested))
         return cur.fetchone()[0]
 
     def reverse(self, txn_id: int, note: str = "") -> int:
@@ -219,15 +223,15 @@ class Book:
 
     # ── what was planned ────────────────────────────────────────────────────
     def adopt(self, state: dict, orders: List[Order], option: int,
-              note: str = "") -> int:
-        """Keep a plan as the one to follow from today."""
+              note: str = "", from_holdings: bool = False) -> int:
+        """Keep a plan as the one to follow from today. `from_holdings`: it
+        goes on from what this book holds."""
         from psycopg2.extras import execute_values
         today = self.today
-        if ledger.in_force(self.entries()):
+        if ledger.in_force(self.entries()) and not from_holdings:
             raise LedgerError(
-                "This book already has purchases or sales, and a plan cannot "
-                "yet start from what is held: it would say to buy everything "
-                "again. That comes with the next stage.")
+                "This book already has purchases or sales. A plan that does "
+                "not start from them would say to buy everything again.")
         with self.conn, self.conn.cursor() as cur:
             cur.execute("INSERT INTO book.plan (portfolio_id, made_on, option_no, "
                         "note, state) VALUES (%s, %s, %s, %s, %s) RETURNING "

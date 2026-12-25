@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS book.txn (
     posted_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((kind = 'reversal') = (reverses IS NOT NULL))
 );
+-- Bought with the proceeds of a sale, and not with new money
+ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS
+    reinvested      BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS txn_by_date ON book.txn (portfolio_id, txn_date, txn_id);
 
 -- A trigger and not REVOKE: the app connects as the owner of the tables, whom

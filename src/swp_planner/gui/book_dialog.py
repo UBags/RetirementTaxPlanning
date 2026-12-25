@@ -9,12 +9,14 @@ import csv
 import datetime as dt
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -138,6 +140,10 @@ class RecordDialog(QDialog):
         form.addRow("Stamp duty (₹):", self.w_stamp)
         form.addRow("Exit load (₹):", self.w_load)
         form.addRow("STT (₹):", self.w_stt)
+        self.w_again = QCheckBox("Bought with money from a sale")
+        self.w_again.setToolTip("Not ticked: new money, as in the Investment "
+                                "Schedule")
+        form.addRow("", self.w_again)
         note = QLabel("NAV, units and stamp duty are worked out for you. Change "
                       "them to match your statement: fund houses round units "
                       "differently.")
@@ -154,7 +160,8 @@ class RecordDialog(QDialog):
             self.w_account.setCurrentText(order.account)
             self.w_fund.setCurrentText(order.fund)
             self.w_amount.setText(str(order.left))
-            for w in (self.w_action, self.w_purse, self.w_fund):
+            self.w_again.setChecked(order.action == "reinvest")
+            for w in (self.w_action, self.w_purse, self.w_fund, self.w_again):
                 w.setEnabled(False)     # else it is not this order
         else:
             self.w_fund.setCurrentIndex(-1)
@@ -182,6 +189,8 @@ class RecordDialog(QDialog):
         self.w_stamp.setEnabled(self.action == BUY)
         for w in (self.w_load, self.w_stt):
             w.setEnabled(self.action == SELL)
+        if not self.order:
+            self.w_again.setEnabled(self.action == BUY)
         day = self.w_date.date().toPython()
         fund = self.w_fund.currentText().strip()
         got = self.navs.on(self._code(), fund, day) if fund else None
@@ -232,7 +241,8 @@ class RecordDialog(QDialog):
                 f"{rupees(amount)}. Correct whichever is wrong.")
         return Entry(self.action, self.w_date.date().toPython(),
                      self.w_purse.currentData(), account, code, fund, units, nav,
-                     stamp, load, stt, self.order.id if self.order else None)
+                     stamp, load, stt, self.order.id if self.order else None,
+                     reinvested=self.action == BUY and self.w_again.isChecked())
 
     def _save(self):
         try:
@@ -253,7 +263,8 @@ class BookDialog(QDialog):
         self.resize(1100, 640)
         self.conn, self.owner = conn, owner
         self.state, self.option, self.results = state, option, results
-        self.codes = self._codes(metrics)
+        self.metrics = metrics
+        self.codes, self.types = self._codes(metrics)
 
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -325,14 +336,18 @@ class BookDialog(QDialog):
         self._load_books()
 
     @staticmethod
-    def _codes(metrics: Path) -> Dict[str, int]:
+    def _codes(metrics: Path) -> Tuple[Dict[str, int], Dict[str, str]]:
+        """{fund: AMFI code}, {fund: AMFI type}"""
         try:
             with open(metrics, encoding="utf-8-sig", newline="") as f:
-                return {r["Fund Name"].strip(): int(float(r["AMFI Code"]))
-                        for r in csv.DictReader(f)
-                        if (r.get("AMFI Code") or "").strip()}
+                rows = [r for r in csv.DictReader(f)
+                        if (r.get("AMFI Code") or "").strip()]
+            return ({r["Fund Name"].strip(): int(float(r["AMFI Code"]))
+                     for r in rows},
+                    {r["Fund Name"].strip(): r.get("Fund Type") or ""
+                     for r in rows})
         except (OSError, KeyError, ValueError):
-            return {}
+            return {}, {}
 
     # ── which book ──────────────────────────────────────────────────────────
     def _load_books(self, show: int = None):
@@ -388,11 +403,11 @@ class BookDialog(QDialog):
         if d.exec():
             self._try(lambda: self.book.move_to(w.date().toPython()))
 
-    def _try(self, do) -> bool:
+    def _try(self, do, advice: str = "") -> bool:
         try:
             do()
         except LedgerError as exc:
-            QMessageBox.warning(self, TITLE, str(exc))
+            QMessageBox.warning(self, TITLE, f"{exc}\n\n{advice}".strip())
             return False
         finally:
             self._refresh()
@@ -408,19 +423,26 @@ class BookDialog(QDialog):
             "  <span style='color:#b9770e'>(test date)</span>" if test else ""))
         plans = b.plans()
         entries = b.entries()
-        self.navs = Navs(self.conn, AppState.from_dict(b.plan_state(plans[0].id))
-                         if test and plans else None)
+        self.navs = Navs(self.conn, [
+            AppState.from_dict(b.plan_state(p.id)) for p in plans[::-1]
+            ] if test else [])
         self.l_plan.setText(
             f"Following Option {plans[0].option}'s plan, saved "
-            f"{plans[0].made_on:%d %b %Y}." if plans else
+            f"{plans[0].made_on:%d %b %Y}."
+            + (f" {plans[0].note}" if plans[0].note else "") if plans else
             "No plan is being followed yet. Following one keeps a copy of it "
             "here, and lists what to buy and sell each month.")
         started = bool(ledger.in_force(entries))
-        self.b_plan.setEnabled(bool(self.results) and not started)
+        self.started = started
+        self.b_plan.setText("Plan Again from Holdings..." if started else
+                            f"Follow Option {self.option}'s Plan")
+        self.b_plan.setEnabled(started or bool(self.results))
         self.b_plan.setToolTip(
-            "Run Calculations for this option first." if not self.results else
-            "Purchases have been recorded. Planning again from what is held "
-            "comes with the next stage." if started else "")
+            f"Plans the rest from what is held today, with Option {self.option} "
+            "as it now stands:\nits income requirement, investment schedule, "
+            "other income and funds.\nChange those in the main window first." if
+            started else "" if self.results else
+            "Run Calculations for this option first.")
 
         self.orders = [o for o in b.orders(today) if not o.done]
         _fill(self.t_do, [
@@ -483,7 +505,51 @@ class BookDialog(QDialog):
         self.b_reverse.setEnabled(bool(entries))
 
     # ── what it does ────────────────────────────────────────────────────────
+    def _plan_again(self):
+        from swp_planner.book.replan import plan_again
+        made = dt.date.fromtimestamp(self.metrics.stat().st_mtime) \
+            if self.metrics.exists() else None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            new = plan_again(self.book, self.state, self.codes, self.types,
+                             self.metrics if made else None, made)
+        except LedgerError as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, TITLE, str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        text = [f"From the {rupees(new.held * 100000)} held today:", ""]
+        if new.short:
+            y, short = next(iter(sorted(new.short.items())))
+            text += [f"⚠ Your income is not fully met in {len(new.short)} "
+                     f"year(s). The first is {y}-{(y + 1) % 100:02d}, short by "
+                     f"{rupees(short * 100000)}."]
+        else:
+            text += ["Your income is fully met in every year of the plan."]
+        text += [f"Left at the end: {rupees(new.left * 100000)}.",
+                 f"Tax for this tax year: {rupees(new.tax_now * 100000)}."]
+        if new.not_invested > 0.01 * max(new.held, 1):
+            text += ["", f"{rupees(new.not_invested * 100000)} that the "
+                     "Investment Schedule has before this month was not invested, "
+                     "and is not counted. If it is still to come, change its "
+                     "month there."]
+        if new.leaving:
+            text += ["", "Held, but no longer in the option's funds, so they are "
+                     "sold over time: " + ", ".join(new.leaving) + "."]
+        text += ["", f"Follow this plan from now on? It lists {len(new.orders):,} "
+                 "purchases and sales, and replaces what is still to do. The old "
+                 "plan stays on record."]
+        if QMessageBox.question(self, "Plan Again", "\n".join(text)
+                                ) == QMessageBox.StandardButton.Yes:
+            self._try(lambda: self.book.adopt(
+                self.state.to_dict(), new.orders, self.option,
+                f"Made from the {rupees(new.held * 100000)} held then; leaves "
+                f"{rupees(new.left * 100000)}.", from_holdings=True))
+
     def _adopt(self):
+        if self.started:
+            self._plan_again()
+            return
         if self.book.plans() and QMessageBox.question(
                 self, TITLE, f"Follow Option {self.option}'s plan instead of the "
                 "one followed now? Nothing has been bought yet. The old plan "
@@ -527,7 +593,8 @@ class BookDialog(QDialog):
                           note="as planned")
             if o.kind == BUY:
                 units, stamp = ledger.purchase(o.left, got[1])
-                new.append(Entry(BUY, units=units, stamp=stamp, **common))
+                new.append(Entry(BUY, units=units, stamp=stamp,
+                                 reinvested=o.action == "reinvest", **common))
                 continue
             units = (o.left / got[1]).quantize(ledger.UNIT)
             # "All of it" is planned in rupees and can come out a little over
@@ -540,7 +607,9 @@ class BookDialog(QDialog):
             QMessageBox.warning(self, TITLE, "The NAV of these funds is not "
                                 "known:\n\n" + "\n".join(sorted(unknown)))
             return
-        self._try(lambda: self.book.record(*new))
+        self._try(lambda: self.book.record(*new),
+                  "The plan no longer fits what is held. Use Plan Again from "
+                  "Holdings.")
 
     def _reverse(self):
         rows = {i.row() for i in self.t_txn.selectedIndexes()}

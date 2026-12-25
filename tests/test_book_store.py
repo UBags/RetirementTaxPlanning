@@ -140,8 +140,18 @@ def test_orders_and_what_was_done_about_them(book):
     assert due(1) == [False]
     book.record(buy(50, order_id=r.id))             # the sale is order s
     assert book.orders()[2].done
-    with pytest.raises(LedgerError, match="next stage"):
+    with pytest.raises(LedgerError, match="buy everything again"):
         book.adopt({}, [], 1)
+    book.adopt({}, [order("sell", 4, 200)], 1, from_holdings=True)
+    assert [o.action for o in book.orders()] == ["sell"]    # the old are gone
+
+
+def test_what_was_bought_with_sale_money_is_known(book):
+    """Said at the time, or by the order: entries older than the column."""
+    book.adopt({}, [order("reinvest"), order()], 1)
+    a, b = book.orders()
+    book.record(buy(order_id=a.id), buy(order_id=b.id), buy(reinvested=True))
+    assert [e.reinvested for e in book.entries()] == [True, False, True]
 
 
 # ── the window ───────────────────────────────────────────────────────────────
@@ -188,7 +198,7 @@ def test_a_test_book_from_plan_to_sale(window):
     assert column(d.t_do, 5) == ["₹10,00,000"] and "Next: Feb 2027" in d.l_do.text()
     d._do_all()
     assert d.t_do.rowCount() == 0 and column(d.t_held, 4) == ["₹9,99,950"]
-    assert not d.b_plan.isEnabled()
+    assert d.b_plan.text() == "Plan Again from Holdings..."
     d.book.move_to(dt.date(2027, 3, 4))
     d._refresh()
     assert column(d.t_do, 3) == ["Sell", "Sell", "Buy with sale money"]
@@ -204,6 +214,36 @@ def test_a_test_book_from_plan_to_sale(window):
     # The real book has none of it
     d.w_book.setCurrentIndex(0)
     assert d.t_txn.rowCount() == 0 and "No plan" in d.l_plan.text()
+
+
+def test_planning_again_shows_the_outcome_first(window, monkeypatch):
+    from swp_planner.book import replan
+    from swp_planner.gui import book_dialog as gui
+    d = window
+    d._new_test()
+    d._adopt()
+    d._do_all()
+    asked, answer = [], gui.QMessageBox.StandardButton
+    new = replan.Replan([order("sell", 2, 5000)], 9.9, 25.0, {2040: 3.0}, 0.5,
+                        50.0, ["Old Fund"])
+    monkeypatch.setattr(replan, "plan_again", lambda *a: new)
+    for reply in (answer.No, answer.Yes):
+        monkeypatch.setattr(gui.QMessageBox, "question",
+                            lambda *a, r=reply: asked.append(a[2]) or r)
+        d._adopt()
+        assert len(d.book.plans()) == (1 if reply == answer.No else 2)
+    for words in ("₹9,90,000 held today", "The first is 2040-41, short by "
+                  "₹3,00,000", "₹50,00,000 that the Investment Schedule",
+                  "Old Fund"):
+        assert words in asked[0]
+    assert "leaves ₹25,00,000" in d.l_plan.text()
+    assert "Next: Feb 2027" in d.l_do.text()
+
+    def fails(*a):
+        raise LedgerError("no NAV")
+    monkeypatch.setattr(replan, "plan_again", fails)
+    d._adopt()
+    assert d.said == ["no NAV"] and len(d.book.plans()) == 2
 
 
 def test_recording_one_as_on_the_statement(window, qtbot):

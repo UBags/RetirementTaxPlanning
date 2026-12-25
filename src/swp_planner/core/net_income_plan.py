@@ -218,7 +218,10 @@ def solve_schedule(
                 frozen[fy] = True
 
         live = [fy for fy in years if not frozen[fy]]
-        if all(abs(errors[fy]) <= tol for fy in live):
+        # Nothing can be done about more than the target when nothing is
+        # being withdrawn
+        if all(abs(errors[fy]) <= tol or (errors[fy] < 0 and gross[fy] <= 0)
+               for fy in live):
             break
 
         # Secant correction, but only once the unit step has plainly stalled.
@@ -275,6 +278,13 @@ def solve_schedule(
                         converged=converged)
 
 
+def financial_year_of_month(state, month: int) -> int:
+    """The plan year (1 is the first) that a plan month falls in."""
+    from swp_planner.core.pro_rated_utils import months_in_fy
+    first = months_in_fy(state.investment_date, 1)
+    return 1 if month < first else 2 + (month - first) // 12
+
+
 def project_plan(state, auto_transition: bool = True, **engine_kwargs):
     """Solve the schedule, then project the plan that delivers it.
 
@@ -286,6 +296,11 @@ def project_plan(state, auto_transition: bool = True, **engine_kwargs):
     leave in hand after tax, which is
     what the engine reports as net_cash_total. Targets are pro-rated for a
     short FY1 exactly as every other annual figure is.
+
+    With `holdings` (engine.Holdings) among the keywords the plan goes on from
+    what is held in that month: the rows start there, and years before it have
+    empty summaries. How a change of period is spread is still settled on the
+    whole plan, so that planning again does not move it.
 
     Cost is one engine run per pass, and it converges in three or four on the
     live project. Anything calling this in a loop should hold the result.
@@ -317,6 +332,17 @@ def project_plan(state, auto_transition: bool = True, **engine_kwargs):
     # only spends part of it; the correction must be divided by that fraction
     # or the year never catches up.
     scale = {fy: 12.0 / months_in_fy(state.investment_date, fy) for fy in years}
+    held = engine_kwargs.get("holdings")
+    if held is not None:
+        # The years behind are over. This one can only be put right in the
+        # months that are left, without the current one once its cash is out.
+        now = financial_year_of_month(state, held.month)
+        end = sum(months_in_fy(state.investment_date, fy)
+                  for fy in range(1, now + 1))
+        left = end - held.month - (held.drawn_now.get("personal", 0.0) > 0)
+        years = [fy for fy in years if fy > now or (fy == now and left > 0)]
+        targets = {fy: targets[fy] for fy in years}
+        scale = {fy: 12.0 / left if fy == now else scale[fy] for fy in years}
 
     def project(gross):
         probe = copy.copy(state)

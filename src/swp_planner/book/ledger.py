@@ -45,6 +45,7 @@ class Entry:
     order_id: Optional[int] = None
     reverses: Optional[int] = None
     note: str = ""
+    reinvested: bool = False            # bought with the proceeds of a sale
     id: Optional[int] = None
 
     @property

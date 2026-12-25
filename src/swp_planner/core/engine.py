@@ -189,6 +189,32 @@ class Lot:
     purchase_month: int
 
 
+@dataclass
+class Holdings:
+    """What is held in some month of the plan, for an Engine to go on from.
+
+    Months, years and periods stay those of the plan: the months before are
+    not projected again, as what happened in them is known. Rs lakh throughout.
+    A lot's `units` are at a NAV of 1 today, so its `purchase_nav` is what was
+    paid as a share of today's NAV.
+    """
+    month: int                          # of the plan, counted from 0
+    #: purse -> fund -> account (F1, F2, ...) -> lots, oldest first
+    lots: Dict[str, Dict[str, Dict[str, List["Lot"]]]]
+    #: Held, but no longer in the mix of any period
+    funds: list = field(default_factory=list)
+    #: purse -> gains so far this financial year, by kind of fund: d, e, o
+    gains: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: purse -> taken out so far this financial year, and this month
+    drawn: Dict[str, float] = field(default_factory=dict)
+    drawn_now: Dict[str, float] = field(default_factory=dict)
+    #: purse -> new money already invested this month
+    bought_now: Dict[str, float] = field(default_factory=dict)
+    #: The plan month in which the funds' figures were worked out: returns
+    #: ahead are counted from there
+    metrics_month: int = 0
+
+
 #: Rs lakh. Less than a paisa: a leftover of rounding. Anything more is money
 #: that somebody is waiting for. The cut-off used to be a thousand rupees, and
 #: what the personal funds then left unpaid was taken from the HUF.
@@ -1181,7 +1207,8 @@ class Engine:
                  glide_path: Optional[GlidePath] = None,
                  gross_schedule: Optional[Dict[int, float]] = None,
                  transition_plan: Optional[TransitionPlan] = None,
-                 huf_ration_k: Optional[float] = None):
+                 huf_ration_k: Optional[float] = None,
+                 holdings: Optional[Holdings] = None):
         """
         Parameters
         ----------
@@ -1218,6 +1245,8 @@ class Engine:
         # gain that plan budgets for the year and carries the remainder.
         self.transition_plan = transition_plan
         self._huf_ration_k = huf_ration_k
+        # Where to go on from; None starts the plan at its beginning
+        self.holdings = holdings
         # Written by `_transition_slice`, read by nothing on the live path, so
         # no snapshot can move. purse -> boundary FY -> window year -> what
         # that slice did and what closing the remaining distance would cost.
@@ -1311,8 +1340,9 @@ class Engine:
         # Historical mode — HANDOVER 2.1: standardise on min(Avg_CAGR_*).
         # Same metric as AllocationChunk.optimized_yield(), which feeds
         # return_chunks, the UI, and the Monte Carlo deterministic mean.
-        _pct = (fund.return_in_year(fy) if month is None
-                else fund.return_in_month(month))
+        since = self.holdings.metrics_month if self.holdings else 0
+        _pct = (fund.return_in_year(max(1, fy - since // 12)) if month is None
+                else fund.return_in_month(max(0, month - since)))
         if _pct is not None:
             return _pct / 100.0
         # Fallback: the pre-2.1 chain, kept verbatim so a FundEntry loaded
@@ -1804,6 +1834,10 @@ class Engine:
                 if f.allocation > 0:
                     all_funds_map[f.name] = f
 
+        now_held = self.holdings
+        for f in now_held.funds if now_held else ():
+            all_funds_map.setdefault(f.name, f)
+
         all_active = list(all_funds_map.values())
         all_debt   = [f for f in all_active if f.fund_type == "debt"]
         all_equity = [f for f in all_active if f.fund_type == "equity"]
@@ -1849,7 +1883,21 @@ class Engine:
         opening = {p: state.opening_money(p) for p in ("personal", "huf")}
         at_start = {p: v / (state.total_allocation() or 1.0)
                     for p, v in opening.items()}
-        if state.schedule_only:
+        if now_held:
+            # Money due before this month is in the lots, or has not come
+            opening = dict.fromkeys(opening, 0.0)
+            at_start = dict.fromkeys(at_start, 0.0)
+            inflows = {k: v for k, v in inflows.items()
+                       if k[1] >= now_held.month}
+            for purse, bought in now_held.bought_now.items():
+                due = inflows.get((purse, now_held.month))
+                for i in (0, 1) if due else ():
+                    part = min(due[i], bought)
+                    # Paid and planned differ by the rounding of units
+                    due[i] = (due[i] - part if due[i] - part > due[i] / 1000
+                              else 0.0)
+                    bought -= part
+        elif state.schedule_only:
             inflows = {k: v for k, v in inflows.items() if k[1] > 0}
         else:
             opening = dict.fromkeys(opening, 0.0)       # not in the schedule
@@ -1919,6 +1967,15 @@ class Engine:
                     h_fund_buckets[f.name].invest(
                         f.allocation * at_start["huf"], 1.0, 0, new_money=True)
 
+        for buckets, purse in ((p_fund_buckets, "personal"),
+                               (h_fund_buckets, "huf")) if now_held else ():
+            for name, accounts in now_held.lots.get(purse, {}).items():
+                bk = buckets[name]
+                bk.order = sorted(accounts, key=lambda a: int(a[1:]))
+                bk.folios = {a: FIFOBucket() for a in bk.order}
+                for a, lots in accounts.items():
+                    bk.folios[a].lots = list(lots)
+
         # HUF aggregate buckets — kept for backward-compat with h_acc and
         # YearSummary fields (corpus_debt_huf etc.).  Rebuilt every April
         # from per-fund sums, exactly as done for personal.
@@ -1944,6 +2001,19 @@ class Engine:
                              corp_d=0.0, corp_e=0.0, corp_o=0.0)
             return d[fy]
 
+        for acc, purse in ((p_acc, "personal"),
+                           (h_acc, "huf")) if now_held else ():
+            a = acc_get(acc, self._fy_year_for_month(now_held.month))
+            for k, v in now_held.gains.get(purse, {}).items():
+                a["gain_" + k] = v
+            a["wd_d"] = now_held.drawn.get(purse, 0.0)
+
+        def still_to_draw(purse, m, amount):
+            """Of this month's amount, what has not been taken out yet."""
+            if now_held and m == now_held.month:
+                return max(0.0, amount - now_held.drawn_now.get(purse, 0.0))
+            return amount
+
         p_rows: List[MonthlyRow] = []
         h_rows: List[MonthlyRow] = []
 
@@ -1960,6 +2030,13 @@ class Engine:
         # Chunk-boundary rebalancing years
         rebalance_years = set(state.chunk_boundary_years())
         rebalanced_set: set = set()   # track which FYs we've already rebalanced
+        if now_held and (
+                self._calendar_date_for_month(now_held.month)[1] != 4
+                or now_held.drawn_now.get("personal", 0.0) > 0):
+            # What a tax year moves at its start is behind us
+            done = self._fy_year_for_month(now_held.month)
+            rebalanced_set.add(done)
+            h_rebalanced_set.add(done)
 
         # Glide-path micro-rebalancing tracking
         gp = self.glide_path  # may be None
@@ -1988,7 +2065,7 @@ class Engine:
         prev_fy      = -1
         _topup_needed = 0.0   # personal shortfall to top up from HUF each month
 
-        for m in range(total_months):
+        for m in range(now_held.month if now_held else 0, total_months):
             cy, cm = self._calendar_date_for_month(m)
             fy = self._fy_year_for_month(m)
 
@@ -2190,9 +2267,12 @@ class Engine:
             safe_fy = min(fy, horizon)
 
             # Per-fund NAVs: each fund grows at its own CAGR (personal AND HUF share these)
-            for fname, fentry in all_funds_map.items():
-                p_fund_navs[fname] *= self._fund_monthly_factor(
-                    fentry, safe_fy, m)
+            # What is held is valued today, when this month's orders are due:
+            # the growth up to them is in it
+            if not (now_held and m == now_held.month):
+                for fname, fentry in all_funds_map.items():
+                    p_fund_navs[fname] *= self._fund_monthly_factor(
+                        fentry, safe_fy, m)
 
             # Aggregate NAVs: grow at category-weighted rates (for aggregate bucket display)
             mf_d = self._category_monthly_factor(safe_fy, "debt")
@@ -2296,7 +2376,7 @@ class Engine:
                 req_annual  = (self.gross_schedule.get(fy, 0.0)
                                if self.gross_schedule is not None
                                else state.get_requirement(fy))
-                req_monthly = req_annual / 12
+                req_monthly = still_to_draw("personal", m, req_annual / 12)
 
                 # Use ALL funds with non-zero bucket value (not just current chunk).
                 # During glide-path transitions, retiring chunk funds still hold
@@ -2705,8 +2785,8 @@ class Engine:
             h_topup_this = 0.0   # amount topped up to personal this month
             h_fund_details: List[FundWithdrawalDetail] = []
             if fy <= horizon:
-                huf_req = self._huf_annual_wd(
-                    fy, h_fund_buckets, p_fund_navs, horizon) / 12
+                huf_req = still_to_draw("huf", m, self._huf_annual_wd(
+                    fy, h_fund_buckets, p_fund_navs, horizon) / 12)
                 # Add any personal shortfall (personal corpus insufficient).
                 # _topup_needed is zero unless the personal SWP block raised less
                 # than req_monthly this month.

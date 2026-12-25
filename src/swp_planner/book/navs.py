@@ -38,14 +38,16 @@ def grown(nav: float, fund, start: dt.date, since: dt.date,
 
 
 class Navs:
-    def __init__(self, conn, state=None):
-        """`state`: the plan a test book follows, None in the real one."""
+    def __init__(self, conn, plans=()):
+        """`plans`: the plans a test book has followed, oldest first, none for
+        the real one. A fund keeps to the first plan that has it, or its NAV
+        would jump when a later plan expects something else."""
         self.conn = conn
-        self._start = state.investment_date if state else None
-        self._funds: Dict[str, object] = {}
-        for c in (state.allocation_chunks if state else []):
-            for f in c.funds:
-                self._funds.setdefault(f.name, f)
+        self._funds: Dict[str, tuple] = {}
+        for state in plans:
+            for c in state.allocation_chunks:
+                for f in c.funds:
+                    self._funds.setdefault(f.name, (state.investment_date, f))
 
     def published(self, code: Optional[int], day: dt.date
                   ) -> Optional[Tuple[dt.date, Decimal]]:
@@ -67,14 +69,14 @@ class Navs:
         got = self.published(code, day)
         if got and (day - got[0]).days <= OLDEST:
             return got[0], got[1].quantize(Decimal("0.0001"))
-        f = self._funds.get(fund)
-        if f is None:
+        if fund not in self._funds:
             return None
+        start, f = self._funds[fund]
         if got:
             since, nav = got[0], float(got[1])
         elif f.nav:
-            since, nav = self._start, float(f.nav)
+            since, nav = start, float(f.nav)
         else:
             return None
         return day, Decimal(str(round(
-            grown(nav, f, self._start, since, day), 4)))
+            grown(nav, f, start, since, day), 4)))
