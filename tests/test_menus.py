@@ -24,7 +24,7 @@ _open_requirements _open_fd_rate_chunks _open_schedule
 _open_huf_withdrawals _open_funds _open_return_rate _open_split
 _open_glide_path_params _open_rebal_constraints _run_sensitivity
 _run_monte_carlo _run_calculations _set_conservative _set_accounts
-_compare_options
+_compare_options _open_book
 """.split()
 
 

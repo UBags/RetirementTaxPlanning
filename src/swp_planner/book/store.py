@@ -1,0 +1,285 @@
+# Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
+# See LICENSE in the project root for license information.
+"""store.py -- the ledger and the adopted plans in PostgreSQL.
+
+A Book is one user's real record or one of their test books. Everything goes
+through Book.today: nothing here, or in what is built on it, asks the computer
+for the date, so a test book can be taken years ahead.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from typing import Dict, List, Optional
+
+from swp_planner.book import ledger
+from swp_planner.book.ledger import BUY, REVERSAL, SELL, Entry, LedgerError
+from swp_planner.paths import DB_DIR
+
+SCHEMA_FILE = DB_DIR / "book_schema.sql"
+#: An order counts as done when this much of its amount has been recorded:
+#: units are rounded, and the NAV is not known when the order is placed.
+DONE = Decimal("0.98")
+
+
+class BookError(RuntimeError):
+    """The database cannot be used. The text is for the user."""
+
+
+@dataclass(frozen=True)
+class Order:
+    due: dt.date                        # the first of its month
+    purse: str
+    account: str
+    action: str                         # buy, sell, or reinvest: buy with
+                                        # the proceeds of another order
+    fund: str
+    amount: Decimal                     # rupees
+    code: Optional[int] = None
+    id: Optional[int] = None
+    recorded: Decimal = Decimal(0)
+
+    @property
+    def kind(self) -> str:
+        return SELL if self.action == SELL else BUY
+
+    @property
+    def left(self) -> Decimal:
+        return max(Decimal(0), self.amount - self.recorded)
+
+    @property
+    def done(self) -> bool:
+        return self.recorded >= self.amount * DONE
+
+
+@dataclass(frozen=True)
+class Plan:
+    id: int
+    made_on: dt.date
+    option: int
+    note: str
+
+
+def connect(dsn: str = None):
+    """A connection with the tables in place."""
+    from swp_planner.ingest.nav_store import default_dsn
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise BookError("psycopg2 is not installed, so the record of your "
+                        "investments cannot be opened.") from exc
+    try:
+        conn = psycopg2.connect(dsn or default_dsn(), connect_timeout=10)
+        with conn, conn.cursor() as cur:
+            cur.execute(SCHEMA_FILE.read_text(encoding="utf-8"))
+    except psycopg2.Error as exc:
+        raise BookError("The record of your investments is kept in "
+                        f"PostgreSQL, which cannot be used:\n{exc}") from exc
+    return conn
+
+
+def books(conn, owner: str) -> List["Book"]:
+    """The real one first; it is made when there is none."""
+    with conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO book.portfolio (owner, name, is_test) VALUES "
+                    "(%s, '', FALSE) ON CONFLICT DO NOTHING", (owner,))
+        cur.execute("SELECT portfolio_id, name FROM book.portfolio "
+                    "WHERE owner = %s ORDER BY is_test, name", (owner,))
+        return [Book(conn, *row) for row in cur.fetchall()]
+
+
+def new_test_book(conn, owner: str, name: str, as_of: dt.date) -> "Book":
+    import psycopg2
+    name = name.strip()
+    if not name:
+        raise LedgerError("Give the test book a name.")
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("INSERT INTO book.portfolio (owner, name, is_test, "
+                        "as_of) VALUES (%s, %s, TRUE, %s) RETURNING portfolio_id",
+                        (owner, name, as_of))
+            return Book(conn, cur.fetchone()[0], name)
+    except psycopg2.errors.UniqueViolation:
+        raise LedgerError(f"There is a test book called {name}.") from None
+
+
+_TXN = ("txn_id, kind, txn_date, purse, account, scheme_code, fund_name, units, "
+        "nav, stamp_duty, exit_load, stt, order_id, reverses, note")
+
+
+class Book:
+    def __init__(self, conn, id: int, name: str):
+        self.conn, self.id, self.name = conn, id, name
+
+    @property
+    def is_test(self) -> bool:
+        return self.name != ""
+
+    def _all(self, sql, *params):
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+    # ── the date ────────────────────────────────────────────────────────────
+    @property
+    def today(self) -> dt.date:
+        if not self.is_test:
+            return dt.date.today()
+        return self._all("SELECT as_of FROM book.portfolio WHERE "
+                         "portfolio_id = %s", self.id)[0][0]
+
+    def move_to(self, day: dt.date) -> None:
+        if not self.is_test:
+            raise LedgerError("Only a test book's date can be moved.")
+        with self.conn, self.conn.cursor() as cur:
+            self._lock(cur)
+            cur.execute("SELECT greatest((SELECT max(txn_date) FROM book.txn "
+                        "WHERE portfolio_id = %s), (SELECT max(made_on) FROM "
+                        "book.plan WHERE portfolio_id = %s))", (self.id, self.id))
+            last = cur.fetchone()[0]
+            if last and day < last:
+                raise LedgerError(f"This book has entries up to {last:%d %b %Y}, "
+                                  "so its date cannot be before that.")
+            cur.execute("UPDATE book.portfolio SET as_of = %s WHERE "
+                        "portfolio_id = %s", (day, self.id))
+
+    def delete(self) -> None:
+        if not self.is_test:
+            raise LedgerError("Only a test book can be deleted.")
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("DELETE FROM book.portfolio WHERE portfolio_id = %s "
+                        "AND is_test", (self.id,))
+
+    def _lock(self, cur) -> None:
+        """One writer at a time, so that two sales cannot both see the units."""
+        cur.execute("SELECT 1 FROM book.portfolio WHERE portfolio_id = %s "
+                    "FOR UPDATE", (self.id,))
+
+    # ── what was done ───────────────────────────────────────────────────────
+    def _entries(self, cur) -> List[Entry]:
+        cur.execute(f"SELECT {_TXN} FROM book.txn WHERE portfolio_id = %s "
+                    "ORDER BY txn_id", (self.id,))
+        return [Entry(kind, on, purse, account, code, fund, units, nav, stamp,
+                      load, stt, order, reverses, note, id)
+                for (id, kind, on, purse, account, code, fund, units, nav,
+                     stamp, load, stt, order, reverses, note) in cur.fetchall()]
+
+    def entries(self) -> List[Entry]:
+        with self.conn, self.conn.cursor() as cur:
+            return self._entries(cur)
+
+    def record(self, *new: Entry) -> List[int]:
+        """Add these, all or none. LedgerError if they cannot have happened."""
+        today, ids = self.today, []
+        with self.conn, self.conn.cursor() as cur:
+            self._lock(cur)
+            for e in new:
+                if e.on > today:
+                    raise LedgerError(f"{e.on:%d %b %Y} is after "
+                                      f"{today:%d %b %Y}, the date of this book.")
+                if e.kind not in (BUY, SELL):
+                    raise LedgerError(f"Not a purchase or a sale: {e.kind}")
+                if e.units <= 0 or e.nav <= 0:
+                    raise LedgerError("Units and NAV must be more than 0.")
+                ids.append(self._insert(cur, e))
+            ledger.position(self._entries(cur))         # raises; nothing kept
+        return ids
+
+    def _insert(self, cur, e: Entry) -> int:
+        cur.execute(
+            "INSERT INTO book.txn (portfolio_id, kind, txn_date, purse, account, "
+            "scheme_code, fund_name, units, nav, stamp_duty, exit_load, stt, "
+            "order_id, reverses, note) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s, %s, %s) RETURNING txn_id",
+            (self.id, e.kind, e.on, e.purse, e.account.strip(), e.code, e.fund,
+             e.units, e.nav, e.stamp, e.load, e.stt, e.order_id, e.reverses,
+             e.note))
+        return cur.fetchone()[0]
+
+    def reverse(self, txn_id: int, note: str = "") -> int:
+        with self.conn, self.conn.cursor() as cur:
+            self._lock(cur)
+            entries = self._entries(cur)
+            old = next((e for e in ledger.in_force(entries) if e.id == txn_id),
+                       None)
+            if old is None:
+                raise LedgerError("This entry is not in force, so there is "
+                                  "nothing to reverse.")
+            new = self._insert(cur, replace(
+                old, kind=REVERSAL, reverses=txn_id, note=note, order_id=None))
+            try:
+                ledger.position(self._entries(cur))
+            except LedgerError as exc:
+                raise LedgerError("Units of this purchase have been sold "
+                                  "since. Reverse that sale first.\n\n"
+                                  f"({exc})") from None
+        return new
+
+    # ── what was planned ────────────────────────────────────────────────────
+    def adopt(self, state: dict, orders: List[Order], option: int,
+              note: str = "") -> int:
+        """Keep a plan as the one to follow from today."""
+        from psycopg2.extras import execute_values
+        today = self.today
+        if ledger.in_force(self.entries()):
+            raise LedgerError(
+                "This book already has purchases or sales, and a plan cannot "
+                "yet start from what is held: it would say to buy everything "
+                "again. That comes with the next stage.")
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("INSERT INTO book.plan (portfolio_id, made_on, option_no, "
+                        "note, state) VALUES (%s, %s, %s, %s, %s) RETURNING "
+                        "plan_id", (self.id, today, option, note,
+                                    json.dumps(state, default=str)))
+            plan = cur.fetchone()[0]
+            execute_values(
+                cur, "INSERT INTO book.plan_order (plan_id, due_month, purse, "
+                "account, action, scheme_code, fund_name, amount) VALUES %s",
+                [(plan, o.due, o.purse, o.account, o.action, o.code, o.fund,
+                  o.amount) for o in orders], page_size=1000)
+        return plan
+
+    def plans(self) -> List[Plan]:
+        """Newest first."""
+        return [Plan(*r) for r in self._all(
+            "SELECT plan_id, made_on, option_no, note FROM book.plan WHERE "
+            "portfolio_id = %s ORDER BY plan_id DESC", self.id)]
+
+    def plan_state(self, plan_id: int) -> dict:
+        return self._all("SELECT state FROM book.plan WHERE plan_id = %s AND "
+                         "portfolio_id = %s", plan_id, self.id)[0][0]
+
+    def orders(self, upto: dt.date = None) -> List[Order]:
+        """Those of the latest plan, due in the month of `upto` or before."""
+        plans = self.plans()
+        if not plans:
+            return []
+        entries = self.entries()
+        done: Dict[int, Decimal] = {}
+        for e in ledger.in_force(entries):
+            if e.order_id is not None:
+                done[e.order_id] = (done.get(e.order_id, Decimal(0))
+                                    + e.value + e.stamp)
+        rows = self._all(
+            "SELECT due_month, purse, account, action, fund_name, amount, "
+            "scheme_code, order_id FROM book.plan_order WHERE plan_id = %s AND "
+            "due_month <= %s ORDER BY due_month, order_id", plans[0].id,
+            upto or dt.date.max)
+        return [Order(*r, recorded=done.get(r[-1], Decimal(0))) for r in rows]
+
+
+def orders_of(personal: list, huf: list, codes: Dict[str, int]) -> List[Order]:
+    """The orders in an option's monthly cash flows."""
+    out = []
+    for rows, purse in ((personal, "personal"), (huf or [], "huf")):
+        for r in rows:
+            for t in r.trades:
+                amount = ledger.paisa(Decimal(repr(t.value)) * 100000)
+                if amount > 0:
+                    out.append(Order(
+                        dt.date(r.calendar_year, r.calendar_month, 1), purse,
+                        t.account, t.action.lower(), t.fund_name, amount,
+                        codes.get(t.fund_name)))
+    return sorted(out, key=lambda o: o.due)

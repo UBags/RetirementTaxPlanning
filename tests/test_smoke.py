@@ -26,7 +26,7 @@ GUI_MODULES = ["swp_planner.gui.chunk_editor", "swp_planner.gui.tax_dialog",
                "swp_planner.gui.fund_dialog", "swp_planner.gui.chart_dialog",
                "swp_planner.gui.dialogs", "swp_planner.optimiser.optimization_report",
                "swp_planner.gui.main", "swp_planner.gui.app",
-               "swp_planner.gui.compare_dialog"]
+               "swp_planner.gui.compare_dialog", "swp_planner.gui.book_dialog"]
 
 
 def test_configuration_file_is_tracked(config_path):

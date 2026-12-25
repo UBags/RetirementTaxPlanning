@@ -1572,6 +1572,9 @@ class MainWindow(QMainWindow):
         self._act(m, "Compare Options (return for risk)...",
                   self._compare_options)
 
+        m = mb.addMenu("&5. Investments")
+        self._act(m, "Record of Investments...", self._open_book)
+
         m = mb.addMenu("&Advanced")
         m.addSection("For the option on screen")
         self._act(m, "Optimize Sticky Portfolio...", self._run_sticky_optimization)
@@ -2453,6 +2456,26 @@ class MainWindow(QMainWindow):
         st.huf_annual_requirements = dict(
             self._scenario_huf_draws[self._active_scenario_idx])
         return st
+
+    def _open_book(self):
+        """What to do, what was done and what is held."""
+        from swp_planner.book.store import BookError, connect
+        from swp_planner.gui.book_dialog import BookDialog
+        try:
+            conn = connect()
+        except BookError as exc:
+            QMessageBox.warning(self, "Record of Investments", str(exc))
+            return
+        try:
+            si = self._active_scenario_idx
+            info, results = self._scenario_info[si], self._scenario_results[si]
+            stale = (not results or not info or info["print_"]
+                     != results_file.fingerprint(self.state.to_dict()))
+            BookDialog(conn, self.user_name or "default", self.state, si + 1,
+                       None if stale else results,
+                       self.output_dir / weekly_metrics.METRICS, self).exec()
+        finally:
+            conn.close()
 
     def _compare_options(self):
         from swp_planner.gui.compare_dialog import CompareOptionsDialog

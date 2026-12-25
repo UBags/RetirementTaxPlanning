@@ -89,6 +89,7 @@ Paths are relative to `src/swp_planner/`.
 | `funddata/reclassify_legacy_funds.py` | Utility: reclassifies fund types in saved project JSON. |
 | `gui/chunk_editor.py` | Reusable PySide6 widget for editing year-range chunk tables. |
 | `gui/dialogs.py` | Various input dialogs (funds, requirements, income, splits, returns, sensitivity). |
+| `gui/book_dialog.py` | Record of Investments: orders to carry out, transactions and holdings. |
 | `gui/schedule_dialog.py` | Investment Schedule: the money that goes in, and the other income from then on. |
 | `funddata/fund_kind.py` | Whether a fund is equity, a mix or debt: from AMFI's category, and from the name where the category does not say. |
 | `optimiser/lowest_return.py` | The lowest Min Ret% with which the plan meets the income requirement. |
@@ -593,6 +594,7 @@ The numbered menus follow the order in which a plan is built. **Advanced** is no
 | **Monte Carlo Simulation** | 4. Results | Sequence-of-returns stress test; opens fan charts |
 | **Compare Options** | 4. Results | Rates the options by **reward for risk** = (CAGR − risk-free rate) ÷ Risk. CAGR counts every investment, withdrawal and the final corpus. Risk is half of volatility plus half of worst fall, each month counting by what its money grows to by the end. Options within 15% of the best share first place. Also shows the riskiest period, what a worst fall would cost by the end, and the likely range of the final corpus (`core/option_rating.py`) |
 | **Sensitivity Analysis** | 4. Results | Multi-scenario return comparison; opens comparison chart |
+| **Record of Investments** | 5. Investments | What the followed plan says to buy and sell, what was done, and what is held. Kept in PostgreSQL (`db/book_schema.sql`). Entries are never changed, only reversed; holdings, purchase lots (oldest sold first in each account) and gains are worked out from them (`book/ledger.py`). **Follow Option N's Plan** keeps a copy of the plan and its orders. A **test book** has a date you can move, NAVs that grow as the plan assumes, and a button that does everything due; it never touches your real record |
 | **Sticky portfolio tools** | Advanced | Optimiser, glide-path parameters and charts, optimisation report, rebalancing audit |
 | **Overrides** | Advanced | Best chunk, return rate chunks, debt:equity split |
 | **Personal Monthly Table** | Main tab | 349-row monthly detail, Personal corpus |
