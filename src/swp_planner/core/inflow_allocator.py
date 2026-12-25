@@ -142,7 +142,7 @@ def _solve(names, H, t, T, amount, funds, limits, smallest, min_share):
         if t[i] > 0:
             add(one, [(SHORT, t[i] * T)], lo=t[i] * T - H[i])
 
-    ret = np.array([funds[k].expected_return() or 0.0 for k in names])
+    ret = np.array([funds[k].return_over(1, 30, default=0.0) for k in names])
     std = np.array([funds[k].std_dev or 0.0 for k in names])
     dd = np.array([abs(funds[k].max_dd or 0.0) * 100 for k in names])
     goal = min(limits.min_return, t @ ret) - MARGIN

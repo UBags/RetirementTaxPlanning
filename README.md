@@ -147,9 +147,10 @@ The solver uses a **six-step relaxation ladder** — it only relaxes constraints
 
 | Derived column | Definition |
 |---|---|
-| `adj_ret` | `min(Avg_CAGR_3Y, Avg_CAGR_5Y, Avg_CAGR_7Y, Avg_CAGR_10Y)` — worst-case rolling average return |
-| `adj_std` | `max(Max_Std_Dev_3Y … 10Y)` — worst-case rolling volatility |
-| `adj_dd` | `min(Worst_Max_DD_3Y … 10Y)` — worst-case drawdown (most negative) |
+| `adj_ret` | The average yearly return that Run Calculations gives the fund over the plan; for metrics files without `Forward_Model`, `min(Avg_CAGR_3Y … 10Y)` |
+| `adj_std` | `max(Std_Dev_3Y, 5Y, 10Y)` — the largest of the latest figures. What the limits are on, and what the report, the allocation file and View Fund Selection show |
+| `adj_dd` | `min(Max_DD_3Y, 5Y, 10Y)` — the same for the worst fall |
+| `ever_std`, `ever_dd` | `max(Max_Std_Dev_3Y … 10Y)` and the deepest `Worst_Max_DD_3Y … 10Y` — the worst in any rolling window. The report lists funds that were much worse in the past |
 | `adj_quality` | `Combined_Ratio` (prefer 5Y → 10Y → 3Y) = `√(Sortino × Calmar)` |
 
 ---

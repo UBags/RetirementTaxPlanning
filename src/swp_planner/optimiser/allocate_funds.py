@@ -227,8 +227,9 @@ def load_and_filter(csv_path: str, min_history_months: int,
     """
     Load Fund_Metrics_Output.csv and return eligible funds with working columns:
       adj_ret  – Worst_Exp_Ret_% as decimal (e.g. 0.0685)
-      adj_std  – Std_Dev_5Y if available, else Std_Dev_10Y
-      adj_dd   – Max_DD_5Y  if available, else Max_DD_10Y  (negative fraction)
+      adj_std  – the largest of the latest 3, 5 and 10-year figures
+      adj_dd   – the same for the worst fall  (negative fraction)
+      ever_std, ever_dd – the worst in any rolling window  (both positive)
 
     Eligibility (hard, non-relaxable):
       - History_Months >= min_history_months
@@ -297,7 +298,12 @@ def load_and_filter(csv_path: str, min_history_months: int,
         print(f"  Returns: {trough_weight:.2f} x the 36-month low + "
               f"{1 - trough_weight:.2f} x the high after it also counts")
     if "Forward_Model" in df.columns:
+        # One return everywhere: what Run Calculations will give the fund. The
+        # long averages above can be a point and a half higher for a fund whose
+        # good years are behind it, and Min Ret% was met with returns that the
+        # plan never paid.
         df["plan_ret"] = [_average_ahead(r) for r in df.to_dict("records")]
+        df["adj_ret"] = df["plan_ret"]
 
     # adj_std: worst-case std dev = max of Max_Std_Dev rolling columns (3Y/5Y/7Y/10Y).
     # Max_Std_Dev_XY is the highest std dev seen in any rolling XY window,
@@ -339,6 +345,12 @@ def load_and_filter(csv_path: str, min_history_months: int,
             df["adj_dd"] = pd.concat(_dd_series, axis=1).min(axis=1)
         else:
             df["adj_dd"] = np.nan
+
+    # adj_std and adj_dd are what the limits are on and what every screen and
+    # file shows; the worst of all rolling windows is kept beside them.
+    df["ever_std"], df["ever_dd"] = df["adj_std"], df["adj_dd"].abs()
+    _std, _fall = _latest_risk(df)
+    df["adj_std"], df["adj_dd"] = _std, -_fall
 
     # Quality score: Combined_Ratio (prefer 5Y → 10Y → 3Y fallback)
     # Combined_Ratio = sqrt(Sortino × Calmar); higher = better risk-adjusted quality.
@@ -1584,7 +1596,7 @@ def report(
     df_a   = df[mask_a]
 
     wtd_ret  = float(np.dot(w_a, df_a["adj_ret"].values))
-    wtd_std  = float(np.sqrt(np.dot(w_a, df_a["adj_std"].values ** 2)))
+    wtd_std  = float(np.dot(w_a, df_a["adj_std"].values))
     wtd_dd   = float(np.dot(w_a, df_a["adj_dd"].values))
     worst_L  = wtd_ret * total_money
 
@@ -2466,7 +2478,7 @@ def _substitution_advisor(
                 better = df.index[
                     (gain >= MIN_SWAP_GAIN - 1e-9)
                     & (std <= std[old] + 1e-9)
-                    & (df["adj_std"] <= df.at[old, "adj_std"] + 1e-9)
+                    & (df["ever_std"] <= df.at[old, "ever_std"] + 1e-9)
                     & (tax == tax[old]) & allowed
                     & ~df.index.isin(ever_held | set(held))]
                 for new in gain[better].sort_values(ascending=False).index:
@@ -2786,6 +2798,8 @@ def _generate_portfolio_viz(
                 "ret":  round(float(df_sel.iloc[i]["adj_ret"]) * 100, 2),
                 "std":  round(float(df_sel.iloc[i]["adj_std"]) * 100, 2),
                 "dd":   round(abs(float(df_sel.iloc[i]["adj_dd"])) * 100, 2),
+                "ever_std": round(float(df_sel.iloc[i]["ever_std"]) * 100, 2),
+                "ever_dd":  round(float(df_sel.iloc[i]["ever_dd"]) * 100, 2),
                 "type": str(df_sel.iloc[i]["Fund Type"]),
             })
 
@@ -3047,6 +3061,14 @@ C.forEach(function(c,i) {
     var ms=0; c.funds.forEach(function(f){ms=Math.max(ms,f.std);});
     det='<div class="op"><div class="ot">\u2713 Good optimal point found</div><div class="od">All '+c.n_funds+' funds within acceptable risk bounds. Max fund std: '+ms.toFixed(2)+'%</div></div>';
   }
+    // Funds with a much worse past than the latest figures show
+    var past=c.funds.filter(function(f){return f.ever_dd>=1&&f.ever_dd>=2*f.dd;});
+    if(past.length>0) {
+      past.sort(function(a,b){return b.ever_dd-a.ever_dd;});
+      det+='<div class="su"><div class="st">Worse in the past</div><div class="sd">The figures here are from the latest 3, 5 and 10 years. In earlier periods:</div>';
+      past.forEach(function(f){det+='<div class="sd">'+f.name+' \u00b7 Std up to '+f.ever_std.toFixed(2)+'% \u00b7 |DD| '+f.ever_dd.toFixed(2)+'%</div>';});
+      det+='</div>';
+    }
     // Show substitution advice if available
     var sa=SUB.find(function(s){return s.chunk_num===(i+1);});
     if(sa && sa.substitutions && sa.substitutions.length>0) {
@@ -4736,7 +4758,7 @@ def _is_equity(fund_type: str) -> bool:
 def _latest_risk(df: pd.DataFrame) -> tuple:
     """Each fund's volatility and worst fall as the app shows them: the larger
     of the latest 3, 5 and 10-year figures, both positive. The adj_ columns
-    hold the worst of every rolling window instead, and fill any gap here."""
+    fill any gap."""
     def worst(prefix, spare):
         cols = [c for c in (f"{prefix}_{w}" for w in ("10Y", "5Y", "3Y"))
                 if c in df.columns]
