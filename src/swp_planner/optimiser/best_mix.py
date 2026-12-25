@@ -144,8 +144,9 @@ def _at(x: Dict[int, float], figure: dict) -> float:
     return sum(v * figure[i] for i, v in x.items())
 
 
-def least_risk(u: _Universe, c, ret: float) -> Optional[Tuple[dict, dict]]:
-    """(the mix of steps 1 to 3, what it needs): None if `ret` is too high."""
+def least_risk(u: _Universe, c, ret: Optional[float]) -> Optional[Tuple[dict, dict]]:
+    """(the mix of steps 1 to 3, what it needs): None if `ret` is too high.
+    Without `ret`, the calmest mix there is."""
     calm = _find(u, c, "std", ret)
     level = _find(u, c, "fall", ret) if calm else None
     if not calm or not level:
@@ -202,9 +203,10 @@ def trade_off(u: _Universe, c, asked: List[float], best: float) -> List[tuple]:
 
 
 def best_mixes(periods: list, df: pd.DataFrame, is_equity,
-               say=print) -> List[dict]:
+               say=print, table: bool = True) -> List[dict]:
     """For each period either {"weights", "limits"} or {"error"}. Limits are
-    in percent, rounded up, under the names in LIMITS."""
+    in percent, rounded up, under the names in LIMITS. `table`: whether to say
+    what other returns cost, which takes most of the time."""
     u = _Universe(df, is_equity)
     out: List[dict] = [{} for _ in periods]
     ready, same = [], {}
@@ -233,7 +235,7 @@ def best_mixes(periods: list, df: pd.DataFrame, is_equity,
                c.max_per_amc, c.min_equity_frac)
         same.setdefault(key, (c, best, {}))[2].setdefault(
             round(ret, 4), []).append(years)
-    for c, best, asked in same.values():
+    for c, best, asked in same.values() if table else ():
         say("\n  What a higher or lower return costs")
         say("    Min Ret%    Vol%   Fall%   Riskiest fund: Vol%   Fall%")
         for r, *x in trade_off(u, c, list(asked), best):

@@ -4314,6 +4314,31 @@ class AllocateCapitalDialog(QDialog):
         self.chk_auto.toggled.connect(self._show_auto)
         layout.addWidget(self.chk_auto)
 
+        row = QHBoxLayout()
+        self.btn_lowest = QPushButton("Find the Lowest Min Ret%")
+        self.btn_lowest.setToolTip(
+            "Tries returns on your whole plan and puts the lowest one that\n"
+            "works in the table: every year's income requirement is met, and\n"
+            "at least this much is left at the end. Several periods move\n"
+            "together and keep the differences between them. The log shows what\n"
+            "a higher return would leave, and at what risk. Takes a few\n"
+            "minutes with several periods.")
+        self.btn_lowest.clicked.connect(self._find_lowest)
+        row.addWidget(self.btn_lowest)
+        row.addWidget(QLabel("that meets the Annual Income Requirement and "
+                             "leaves at least"))
+        self.w_leave = QDoubleSpinBox()
+        self.w_leave.setRange(0, 1e6)
+        self.w_leave.setDecimals(0)
+        self.w_leave.setSingleStep(50)
+        self.w_leave.setSuffix(" L")
+        self.w_leave.setValue(
+            (state.allocation_params or {}).get("leave_at_end", 0.0))
+        row.addWidget(self.w_leave)
+        row.addWidget(QLabel("at the end of the plan"))
+        row.addStretch()
+        layout.addLayout(row)
+
         # ── History status label ──────────────────────────────────────────────
         # Shows "{n} funds with minimum history of {h} years selected out of {total}"
         # Updated live whenever the chunk table changes (any min_history value edit).
@@ -4413,13 +4438,15 @@ class AllocateCapitalDialog(QDialog):
     def _set_running(self, on: bool):
         """While it runs, the periods stay as they were given to it."""
         self._running = on
-        for w in (self.chunk_table, self.chk_auto, self._cmb_copy):
+        for w in (self.chunk_table, self.chk_auto, self._cmb_copy,
+                  self.w_leave):
             if w is not None:
                 w.setEnabled(not on)
         self._check_years()
 
     def _show_auto(self, on: bool):
         self.chunk_table.set_locked(self._RISK if on else ())
+        self._check_years()
 
     def _check_years(self):
         """Run only when the periods cover the plan; flash what is wrong."""
@@ -4429,6 +4456,8 @@ class AllocateCapitalDialog(QDialog):
         if not said and len(self.chunk_table.get_data()) > 5:
             said = "At most 5 periods"
         self.btn_run.setEnabled(not said and not self._running)
+        self.btn_lowest.setEnabled(self.btn_run.isEnabled()
+                                   and self.chk_auto.isChecked())
         self.lbl_years.setText(f"\u26a0 {said}" if said else "")
         self.lbl_years.setStyleSheet("color:#e00000;font-weight:bold;")
         if said:
@@ -4583,6 +4612,65 @@ class AllocateCapitalDialog(QDialog):
         sb = self.log_area.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _metrics_too_old(self) -> bool:
+        """Whether the metrics lack what the weightage needs; says so."""
+        weight = self.state.trough_weight
+        if (self.state.conservative_36m and abs(weight - TROUGH_WEIGHT) > 1e-9
+                and lacks_low_and_high(self.metrics_path)):
+            QMessageBox.warning(
+                self, "Fetch Fund Metrics First",
+                f"The weightage of {weight:.2f} for minima needs newer fund "
+                f"metrics than these:\n{self.metrics_path}\n"
+                f"({describe(self.metrics_path)})\n\n"
+                "Close this window, run Fund Data → Fetch Fund Metrics and "
+                "wait for its Complete message. Then come back here.")
+            return True
+        return False
+
+    def _find_lowest(self):
+        """Look for the lowest Min Ret% with which the plan works."""
+        if self._running or self._metrics_too_old():
+            return
+        chunks = self.output_dir / "_chunks_tmp.json"
+        plan = self.output_dir / "_plan_tmp.json"
+        try:
+            chunks.write_text(json.dumps(self.chunk_table.get_data()),
+                              encoding="utf-8")
+            plan.write_text(json.dumps(self.state.to_dict()), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.critical(self, "Save Error", str(exc))
+            return
+        self._log_start = len(self.log_area.toPlainText())
+        self._log("Looking for the lowest Min Ret%. This can take a few "
+                  "minutes.")
+        self._set_running(True)
+        signals = _WorkerSignals()
+        signals.log_line.connect(self._log)
+        signals.finished.connect(self._on_lowest)
+        self._worker = _SubprocessWorker(module_command(
+            "swp_planner.optimiser.lowest_return",
+            "--input", str(self.metrics_path), "--plan", str(plan),
+            "--chunks-file", str(chunks),
+            "--leave", str(self.w_leave.value())), signals)
+        self._worker.setParent(self)
+        self._worker.start()
+
+    def _on_lowest(self, returncode: int, err: str):
+        self._set_running(False)
+        (self.output_dir / "_plan_tmp.json").unlink(missing_ok=True)
+        said = self.log_area.toPlainText()[self._log_start:].splitlines()
+        if returncode == 0:
+            with open(self.output_dir / "_chunks_tmp.json",
+                      encoding="utf-8") as f:
+                self.chunk_table.set_data(json.load(f))
+            self.chunk_table.chunks_changed.emit()
+            self._log("\n✓ The returns are in the table. Change them if you "
+                      "like, then press Run Allocation to choose the funds.")
+            return
+        failed = [x.split("✗", 1)[1].strip() for x in said if "✗" in x]
+        QMessageBox.critical(self, "Lowest Min Ret%", err or "\n".join(failed)
+                             or "The search failed. The log says why.")
+
     def _run(self):
         # Guard: don't start a second run while one is already in progress
         if self._worker and self._worker.isRunning():
@@ -4602,16 +4690,7 @@ class AllocateCapitalDialog(QDialog):
                     f"Chunk {i+1}: Year From > Year To.")
                 return
 
-        weight = self.state.trough_weight
-        if (self.state.conservative_36m and abs(weight - TROUGH_WEIGHT) > 1e-9
-                and lacks_low_and_high(self.metrics_path)):
-            QMessageBox.warning(
-                self, "Fetch Fund Metrics First",
-                f"The weightage of {weight:.2f} for minima needs newer fund "
-                f"metrics than these:\n{self.metrics_path}\n"
-                f"({describe(self.metrics_path)})\n\n"
-                "Close this window, run Fund Data → Fetch Fund Metrics and "
-                "wait for its Complete message. Then come back here.")
+        if self._metrics_too_old():
             return
 
         params = {
@@ -4621,6 +4700,7 @@ class AllocateCapitalDialog(QDialog):
             "pulp_commonality":  True,
             "fund_limits_set":   True,   # see _chunks_from
             "auto_risk":         self.chk_auto.isChecked(),
+            "leave_at_end":      self.w_leave.value(),
         }
 
         # Persist to state so it survives project save/load
