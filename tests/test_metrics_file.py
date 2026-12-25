@@ -9,7 +9,7 @@ pytest.importorskip("PySide6", reason="Qt not available")
 
 from PySide6.QtWidgets import QLabel, QMessageBox  # noqa: E402
 
-from swp_planner.core.models import default_state  # noqa: E402
+from swp_planner.core.models import WindfallEntry, default_state  # noqa: E402
 from swp_planner.gui import main as gui  # noqa: E402
 from swp_planner.gui import metrics_file as M  # noqa: E402
 
@@ -38,6 +38,8 @@ def window(qtbot, files, monkeypatch):
     """A main window whose Allocate dialog only records that it opened."""
     w = gui.MainWindow(output_dir=files[0].parent, user_name="t")
     qtbot.addWidget(w)
+    for s in w.scenarios:
+        s.windfalls = [WindfallEntry(2030, 100.0, "personal", 4)]
     w.opened = []
 
     class Dialog:

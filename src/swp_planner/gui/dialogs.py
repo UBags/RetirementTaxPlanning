@@ -49,18 +49,22 @@ from swp_planner.core.models import (
 class RequirementsDialog(QDialog):
     def __init__(self, state: AppState, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Annual SWP Withdrawal Requirements (Rs Lakhs)")
+        self.setWindowTitle("Annual Income Requirement (Rs Lakhs)")
         self.resize(420, 600)
         self.state = state
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(
-            "Set the annual SWP withdrawal target per year (Rs Lakhs).\n"
-            "Setting a value in year N automatically applies it to all subsequent years."))
+            "The cash you need in each financial year, after tax (Rs Lakhs).\n"
+            "Other income, yours and the HUF's, counts towards it; the plan\n"
+            "withdraws the rest from the funds, and the tax on top.\n\n"
+            "A value set in one year applies to all the years after it. Enter\n"
+            "a full year's figure for the first year too: the plan pays the\n"
+            "part of it from the start month to March."))
 
         self.horizon = state.horizon
         self.table = QTableWidget(self.horizon, 2)
-        self.table.setHorizontalHeaderLabels(["Year", "Annual Withdrawal (L)"])
+        self.table.setHorizontalHeaderLabels(["Year", "Income Requirement (L)"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table)

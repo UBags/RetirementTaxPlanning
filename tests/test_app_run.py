@@ -303,3 +303,43 @@ def test_an_older_file_opens_with_its_money_in_a_row(window, tmp_path):
     window.load_project(path)
     assert all(s.schedule_only and [w.amount for w in s.windfalls]
                == [pytest.approx(350.0)] for s in window.scenarios)
+
+
+def test_capital_is_allocated_only_after_the_schedule(window, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr(window, "_offer_newer_metrics",
+                        lambda path: opened.append(path))
+    rows = window.state.windfalls
+    window.state.windfalls = []
+    window._run_capital_allocation()
+    assert not opened and window.said[-1][1] == "Allocate Capital"
+    assert "Investment Schedule" in window.said[-1][2]
+    window.state.windfalls = rows
+    window._run_capital_allocation()
+    assert opened
+
+    # The amount to divide is the money in the schedule, whatever was saved
+    csv = tmp_path / "m.csv"
+    csv.write_text("Scheme Name\n")
+    window.state.allocation_params = {"total_money": 12.0}
+    dlg = gui.AllocateCapitalDialog(csv, tmp_path, window.state)
+    assert dlg._total_money() == pytest.approx(350 + 190)
+    dlg.deleteLater()
+
+
+def test_amounts_of_the_funds_follow_the_schedule(window, monkeypatch):
+    class Dialog:
+        def __init__(self, state, parent):
+            state.windfalls = [WindfallEntry(2030, 500.0, "personal", 1),
+                               WindfallEntry(2032, 75.0, "huf", 1)]
+
+        def exec(self):
+            return 1
+    monkeypatch.setattr(gui, "InvestmentScheduleDialog", Dialog)
+    window.scenarios[1] = plan()
+    shares = [f.allocation / 350 for f in window.state.allocation_chunks[1].funds]
+    window._open_schedule()
+    for s in window.scenarios[:2]:
+        assert s.total_allocation() == pytest.approx(575)
+        assert [f.allocation / 575 for f in s.allocation_chunks[1].funds
+                ] == pytest.approx(shares)

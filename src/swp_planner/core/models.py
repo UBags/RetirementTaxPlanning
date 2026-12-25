@@ -1194,6 +1194,19 @@ class AppState:
                     if (w.target == "personal") == (purse == "personal")
                     and self.inflow_month(w) == 0)
 
+    def money_in(self) -> float:
+        """All the money in the investment schedule, of both purses."""
+        return fsum(w.amount for w in self.windfalls)
+
+    def scale_allocations(self, total: float) -> None:
+        """Show the same shares of the funds as amounts of `total`."""
+        for funds in [self.funds, *(c.funds for c in self.allocation_chunks)]:
+            now = fsum(f.allocation for f in funds)
+            # Allocate Capital rounds each amount: leave that alone
+            if total > 0 and now > 0 and abs(now / total - 1) > 1e-3:
+                for f in funds:
+                    f.allocation *= total / now
+
     def to_schedule(self, later: float = 0.0) -> None:
         """Turn a plan that starts with money and income into one where both
         are in the first month's row. The results stay the same, except that

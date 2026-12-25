@@ -1539,7 +1539,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&1. My Plan")
         m.addSection("Shared by all four options")
         self._act(m, "Plan Period (start && length)...", self._open_plan_period)
-        self._act(m, "Annual Withdrawals...",  self._open_requirements)
+        self._act(m, "Annual Income Requirement...", self._open_requirements)
         self._act(m, "Investment Schedule...", self._open_schedule)
         self._act(m, "HUF Withdrawals...",     self._open_huf_withdrawals)
         m.addSeparator()
@@ -1721,8 +1721,10 @@ class MainWindow(QMainWindow):
     def _open_return_rate(self):    ReturnRateDialog(self.state, parent=self).exec()
     def _open_split(self):          SplitDialog(self.state, self).exec()
     def _open_schedule(self):
-        InvestmentScheduleDialog(self.state, self).exec()
-        self._propagate_shared_fields()
+        if InvestmentScheduleDialog(self.state, self).exec():
+            self._propagate_shared_fields()
+            for s in self.scenarios:
+                s.scale_allocations(s.money_in())
     def _open_huf_withdrawals(self):
         HUFWithdrawalDialog(self.state, self).exec()
         self._propagate_shared_fields()
@@ -1828,15 +1830,20 @@ class MainWindow(QMainWindow):
             return
         super().closeEvent(event)
 
+    def _no_money(self, title: str) -> bool:
+        """Whether the investment schedule is still empty; says so if it is."""
+        if not self.state.schedule_only or self.state.money_in() > 0:
+            return False
+        QMessageBox.information(
+            self, title,
+            "The plan has no money yet. Enter when it goes in, and how "
+            "much, in My Plan \u2192 Investment Schedule.")
+        return True
+
     def _run_calculations(self):
         if self._calculating:
             return
-        if self.state.schedule_only and not any(
-                w.amount > 0 for w in self.state.windfalls):
-            QMessageBox.information(
-                self, "Run Calculations",
-                "The plan has no money yet. Enter when it goes in, and how "
-                "much, in My Plan \u2192 Investment Schedule.")
+        if self._no_money("Run Calculations"):
             return
         self.btn_run.setEnabled(False)
         self.statusBar().showMessage("Calculating...")
@@ -2999,6 +3006,8 @@ class MainWindow(QMainWindow):
 
     def _run_capital_allocation(self):
         """Open the Allocate Capital dialog; on success loads result into state."""
+        if self._no_money("Allocate Capital"):
+            return
         metrics_path = self.output_dir / "Fund_Metrics_Output.csv"
         if not self._offer_newer_metrics(metrics_path):
             return
@@ -4266,23 +4275,6 @@ class AllocateCapitalDialog(QDialog):
             f"<b>Funds:</b> {_fund_choice()}"
         ))
 
-        # ── Corpus ────────────────────────────────────────────────────────────
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Amount to divide (Rs lakhs):"))
-        self.w_total = QDoubleSpinBox()
-        self.w_total.setRange(1.0, 100000.0)
-        self.w_total.setDecimals(1)
-        self.w_total.setSingleStep(10.0)
-        self.w_total.setValue(350.0)
-        self.w_total.setFixedWidth(100)
-        self.w_total.setToolTip(
-            "The plan uses the share of each fund. How much is invested, and\n"
-            "when, is in My Plan \u2192 Investment Schedule.")
-        top.addWidget(self.w_total)
-
-        top.addStretch()
-        layout.addLayout(top)
-
         # ── Chunk table ───────────────────────────────────────────────────────
         self._chunk_label = QLabel(
             "<b>Time periods:</b>  Each row is one allocation period.  "
@@ -4487,13 +4479,16 @@ class AllocateCapitalDialog(QDialog):
                 c.pop("max_fund_dd", None)
         return chunks
 
+    def _total_money(self) -> float:
+        """What the shares are shown as amounts of; it does not change them."""
+        return (self.state.money_in() if self.state.schedule_only
+                else self.state.total_allocation())
+
     def _load_saved_params(self):
         """Load allocation params from state.allocation_params if available."""
         params = getattr(self.state, 'allocation_params', None)
         if not params:
             return
-        if "total_money" in params:
-            self.w_total.setValue(params["total_money"])
         if "chunks" in params and params["chunks"]:
             self._rebuild_chunk_table(self._chunks_from(params))
 
@@ -4514,8 +4509,6 @@ class AllocateCapitalDialog(QDialog):
             self._cmb_copy.setCurrentIndex(0)
             return
         # Apply the copied params
-        if "total_money" in params:
-            self.w_total.setValue(params["total_money"])
         if "chunks" in params:
             self._rebuild_chunk_table(self._chunks_from(params))
         self._cmb_copy.setCurrentIndex(0)
@@ -4558,7 +4551,7 @@ class AllocateCapitalDialog(QDialog):
             return
 
         params = {
-            "total_money":       self.w_total.value(),
+            "total_money":       self._total_money(),
             "chunks":            chunks,
             "mode":              "coarse",   # Optimize Sticky Portfolio reads it
             "pulp_commonality":  True,
@@ -4591,7 +4584,7 @@ class AllocateCapitalDialog(QDialog):
             "swp_planner.optimiser.allocate_funds",
             "--input",             str(self.metrics_path),
             "--output-dir",        str(self.output_dir),
-            "--total",             str(self.w_total.value()),
+            "--total",             str(self._total_money()),
             "--chunks-file",       chunks_file,
             "--mode",              "coarse",
             "--pulp-commonality",
