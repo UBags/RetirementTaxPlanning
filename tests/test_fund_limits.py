@@ -528,25 +528,56 @@ def test_every_cell_of_a_copied_plan_can_be_edited(qtbot, tmp_path):
     assert grey == {"Vol%≤", "Fall%≤", "FStd%≤", "FDD%≤"}
 
 
-def test_the_limits_found_come_back_to_the_table(qtbot, tmp_path, monkeypatch):
+def mix(tmp_path, *funds):
+    """What a run saves for Years 1-30: funds of (amount, volatility, fall)."""
+    rows = [f"debt,F{i},{a},7,{s},{-f}" for i, (a, s, f) in enumerate(funds)]
+    (tmp_path / "allocation_chunk_1_yr1-30.csv").write_text("\n".join(
+        ["Fund Type,Fund Name,Allocation_L,Worst_Exp_Ret_%,Std_Dev_used,"
+         "Max_DD_used", *rows, "PORTFOLIO TOTAL,,100,7,99,-99"]))
+    (tmp_path / "allocation_summary.csv").write_text("x\n")
+
+
+@pytest.mark.parametrize("ticked", [True, False])
+def test_the_table_shows_the_mix_found(qtbot, tmp_path, monkeypatch, ticked):
     import json
 
     from PySide6.QtWidgets import QMessageBox
 
     from swp_planner.gui import main as gui
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a: None)
+    for name in ("critical", "information"):
+        monkeypatch.setattr(QMessageBox, name, lambda *a: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    monkeypatch.setattr("webbrowser.open", lambda *a: None)
     ran = []
     monkeypatch.setattr(gui._SubprocessWorker, "start",
                         lambda self: ran.append(self._cmd))
-    d = dialog(qtbot, tmp_path, {"mode": "coarse", "chunks": [OLD]})
+    d = dialog(qtbot, tmp_path, {"mode": "coarse", "auto_risk": ticked,
+                                 "chunks": [OLD]})
+
+    def shown():
+        c = d.chunk_table.get_data()[0]
+        assert c["min_return"] == OLD["min_return"]
+        return [c[k] for k in ("max_std_dev", "max_dd", "max_fund_std",
+                               "max_fund_dd")]
+    before = shown()
     d._run()
-    assert "--auto-risk" in ran[0] and not d.btn_run.isEnabled()
-    assert not d.chunk_table.isEnabled()
-    d._run_file.write_text(json.dumps([dict(OLD, max_std_dev=1.23)]))
+    assert ("--auto-risk" in ran[0]) == ticked
+    assert not d.btn_run.isEnabled() and not d.chunk_table.isEnabled()
+    d._on_finished(1, "it failed")
+    assert shown() == before
+    mix(tmp_path, (75, 1.0, 0.5), (25, 5.001, 6.5))
+    d._run()
     d._on_finished(0, "")
-    assert d.chunk_table.get_data()[0]["max_std_dev"] == 1.23
-    assert d.state.allocation_params["chunks"][0]["max_std_dev"] == 1.23
+    assert shown() == [2.01, 2.0, 5.01, 6.5]        # rounded up
     assert d.chunk_table.isEnabled() and d.btn_run.isEnabled()
-    d.chk_auto.setChecked(False)
-    d._run()
-    assert "--auto-risk" not in ran[1]
+    assert ("FStd%" in d.log_area.toPlainText()) != ticked   # your own limits
+    # A fund swapped for a calmer one
+    (tmp_path / "portfolio_viz.html").write_text("var SUB = " + json.dumps([{
+        "chunk_num": 1, "substitutions": [{
+            "outlier_name": "F1", "outlier_ret": 7, "outlier_std": 5.001,
+            "outlier_dd": 6.5, "candidate": {
+                "name": "Calm", "type": "debt", "ret": 7.5, "std": 3.0,
+                "dd": 2.5}}]}]) + ";")
+    d._apply_substitutions()
+    assert shown() == [1.5, 1.0, 3.0, 2.5]
+    assert d.chunk_table.get_data() == d.state.allocation_params["chunks"]

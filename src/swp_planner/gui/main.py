@@ -4308,7 +4308,9 @@ class AllocateCapitalDialog(QDialog):
             "earns it with the least volatility and worst fall. The four\n"
             "limits are its results, and appear in the table. The log shows\n"
             "what a higher or lower return would cost in risk.\n\n"
-            "Not ticked: you set the four limits yourself.")
+            "Not ticked: you set the four limits yourself. After the run the\n"
+            "table shows the figures of the mix found, and the log shows what\n"
+            "your limits were.")
         self.chk_auto.setChecked(
             (state.allocation_params or {}).get("auto_risk", True))
         self.chk_auto.toggled.connect(self._show_auto)
@@ -4742,7 +4744,6 @@ class AllocateCapitalDialog(QDialog):
         self._log(f"\n$ {' '.join(cmd)}\n")
         self._set_running(True)
         self.btn_ok.setEnabled(False)
-        self._run_file = Path(chunks_file)
 
         signals = _WorkerSignals()
         signals.log_line.connect(self._log)
@@ -4751,24 +4752,50 @@ class AllocateCapitalDialog(QDialog):
         self._worker.setParent(self)  # Tie thread lifecycle to the dialog
         self._worker.start()
 
-    def _take_limits(self):
-        """Put the limits that the run worked out in the table and the plan."""
-        params = self.state.allocation_params or {}
-        if not params.get("auto_risk") or not hasattr(self, "_run_file"):
-            return
-        try:
-            with open(self._run_file, encoding="utf-8") as f:
-                found = json.load(f)
-        except (OSError, ValueError) as exc:
-            self._log(f"  \u26a0 Could not read the limits found: {exc}")
-            return
-        params["chunks"] = found
-        self.chunk_table.set_data(found)
+    def _show_mix(self):
+        """Put the figures of the mix just saved in the table and the plan:
+        Vol%, Fall%, FStd% and FDD%, as in the report. They are rounded up, so
+        that as limits they allow this same mix."""
+        import pandas as pd
+
+        from swp_planner.optimiser.best_mix import LIMITS, _up
+        chunks = self.chunk_table.get_data()
+        for i, (period, path) in enumerate(self._result_paths):
+            row = next((c for c in chunks
+                        if c["year_from"] == period["year_from"]
+                        and c["year_to"] == period["year_to"]), None)
+            if row is None:
+                continue
+            df = pd.read_csv(path, encoding="utf-8-sig")
+            df = df[df["Fund Name"].notna()
+                    & (df["Fund Type"].fillna("") != "PORTFOLIO TOTAL")]
+            money, std, fall = (
+                pd.to_numeric(df[c], errors="coerce").abs()
+                for c in ("Allocation_L", "Std_Dev_used", "Max_DD_used"))
+            if not money.sum() > 0 or std.isna().any() or fall.isna().any():
+                self._log(f"  \u26a0 {path.name} lacks figures; the table keeps "
+                          f"the old ones for Years {row['year_from']}-"
+                          f"{row['year_to']}.")
+                continue
+            found = dict(zip(LIMITS, map(_up, (
+                (money * std).sum() / money.sum(),
+                (money * fall).sum() / money.sum(), std.max(), fall.max())),
+                strict=True))
+            if not self.chk_auto.isChecked():
+                self._log(
+                    f"  Years {row['year_from']}-{row['year_to']}: "
+                    + ", ".join(f"{name} {row[k]:g} \u2192 {found[k]:g}"
+                                for name, k in zip(
+                                    ("Vol%", "Fall%", "FStd%", "FDD%"), LIMITS,
+                                    strict=True)))
+            row.update(found)
+            self._result_paths[i] = (dict(row), path)
+        self.chunk_table.set_data(chunks)
+        self.state.allocation_params["chunks"] = chunks
+        self._log("  The table shows the figures of this mix.")
 
     def _on_finished(self, returncode: int, err: str):
         self._set_running(False)
-        if returncode == 0:
-            self._take_limits()
         summary_path = self.output_dir / "allocation_summary.csv"
 
         if returncode == 0 and summary_path.exists():
@@ -4784,6 +4811,7 @@ class AllocateCapitalDialog(QDialog):
                     self._result_paths.append((c, p))
 
             if self._result_paths:
+                self._show_mix()
                 # Build allocation_chunks in state from all chunk CSVs
                 self._build_allocation_chunks()
                 # Also load last chunk into flat state.funds for backward compat
@@ -5068,6 +5096,7 @@ class AllocateCapitalDialog(QDialog):
             applied += 1
 
         if applied:
+            self._show_mix()
             # Rebuild allocation_chunks from updated CSVs
             self._build_allocation_chunks()
             self._load_chunk_into_state(self._result_paths[-1][1])
