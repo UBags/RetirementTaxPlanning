@@ -942,7 +942,9 @@ def run_monte_carlo(
     # The first year runs from the start of the plan to March
     first_year = months_in_fy(state.investment_date, 1) / 12
     if first_year < 1:
-        r32[:, 0] = (1.0 + r32[:, 0]) ** np.float32(first_year) - 1.0
+        # In float64, and only then rounded: float32 powers differ in the last
+        # digit between processors with AVX-512 and those without.
+        r32[:, 0] = (1.0 + r_sim[:, 0].astype(np.float64)) ** first_year - 1.0
 
     for fi in range(30):
         r = r32[:, fi]
