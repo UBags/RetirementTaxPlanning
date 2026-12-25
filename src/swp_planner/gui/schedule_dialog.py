@@ -31,8 +31,10 @@ from swp_planner.core.models import (
     IncomeChange,
     OtherIncome,
     WindfallEntry,
+    continues,
+    income_in_month,
 )
-from swp_planner.core.pro_rated_utils import financial_year_of, plan_months
+from swp_planner.core.pro_rated_utils import plan_months
 from swp_planner.gui.dialogs import INCOME_STREAMS, income_tabs
 
 MONTHS = list(calendar.month_abbr)[1:]
@@ -46,13 +48,6 @@ def _add_months(year: int, month: int, n: int) -> Date:
 
 def _name(date: Date) -> str:
     return f"{MONTHS[date[1] - 1]} {date[0]}"
-
-
-def _grown(income: OtherIncome, years: int) -> OtherIncome:
-    """The same income, with the figures it will have `years` later."""
-    return replace(income, **{
-        k: round(income._grown(k, k + "_growth", years + 1), 2)
-        for k, _ in INCOME_STREAMS})
 
 
 @dataclass
@@ -81,7 +76,8 @@ class IncomeFromDialog(QDialog):
             f"Other income from <b>{_name(date)}</b> until a later row changes "
             "it. Amounts are per year."
             + ("" if own else " It starts with what the row before gives, "
-               "grown to this year."))
+               "after any yearly growth due by then: amounts grow every 12 "
+               "months from the month you entered them."))
         text.setWordWrap(True)
         layout.addWidget(text)
         tabs, self._getter = income_tabs(*now)
@@ -292,17 +288,31 @@ class InvestmentScheduleDialog(QDialog):
             f"\u20b9{new['huf']:,.2f} L HUF.")
 
     # ── Other income ──────────────────────────────────────────────────────────
-    def _income_on(self, date: Date) -> Tuple[OtherIncome, OtherIncome]:
-        """The other income on this date, in that year's figures."""
-        def fy(d):
-            return d[0] if d[1] >= 4 else d[0] - 1
+    def _income_on(self, date: Date, before: bool = False
+                   ) -> Tuple[OtherIncome, OtherIncome]:
+        """The yearly figures on this date; `before` leaves out what is
+        entered for the date itself."""
+        rows = sorted((r for r in self.rows if r.income and (
+            r.date < date or (r.date == date and not before))),
+            key=lambda r: r.date)
+        month = self.state.month_index
+        out = []
+        for i, base in enumerate((self.state.personal_income,
+                                  self.state.huf_income)):
+            now = income_in_month(
+                [(0, base)] + [(month(*r.date), r.income[i]) for r in rows],
+                month(*date))
+            out.append(replace(now, **{k: round(getattr(now, k), 2)
+                                       for k, _ in INCOME_STREAMS}))
+        return tuple(out)
 
-        since = financial_year_of(self.state.investment_date)
-        now = self.state.personal_income, self.state.huf_income
-        for r in sorted(self.rows, key=lambda r: r.date):
-            if r.income and r.date <= date:
-                since, now = fy(r.date), r.income
-        return tuple(_grown(x, fy(date) - since) for x in now)
+    def _carried(self, row: _Row) -> List[set]:
+        """For each purse, the amounts of this row that only carry on."""
+        return [{k for k, _ in INCOME_STREAMS if continues(
+                    getattr(was, k), getattr(was, k + "_growth"),
+                    getattr(now, k), getattr(now, k + "_growth"))}
+                for was, now in zip(self._income_on(row.date, before=True),
+                                    row.income, strict=True)]
 
     def _ask(self, row: _Row):
         like = [r for r in self.rows if r.date == row.date]
@@ -310,11 +320,21 @@ class InvestmentScheduleDialog(QDialog):
                                any(r.income for r in like),
                                row.entry.target == "huf", self)
         got = dlg.exec()
+        later = [(r, self._carried(r)) for r in sorted(
+            self.rows, key=lambda r: r.date) if r.income and r.date > row.date]
         for r in like:              # one income for each month
             if got == IncomeFromDialog.AS_ABOVE:
                 r.income = None
             elif got and dlg.income:
                 r.income = dlg.income
+        # What later rows only carried on follows the change
+        for r, carried in later:
+            r.income = tuple(
+                replace(mine, **{k + end: getattr(new, k + end)
+                                 for k in keys for end in ("", "_growth")})
+                for mine, new, keys in zip(
+                    r.income, self._income_on(r.date, before=True), carried,
+                    strict=True))
         self._describe()
 
     # ── Saving ────────────────────────────────────────────────────────────────

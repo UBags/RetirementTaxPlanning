@@ -128,15 +128,35 @@ def test_other_income_changes_within_a_year():
     old, new = s.personal_income, s.income_changes[0].personal
     y1, y2, y3 = (s.other_income("personal", fy) for fy in (1, 2, 3))
     assert y1.taxable == pytest.approx(old.taxable(1, 4))
-    # April to July as before, a year grown; the new figures from August
-    assert y2.taxable == pytest.approx(old.taxable(2, 4) + new.taxable(1, 8))
+    # April to July as before; the new figures from August
+    assert y2.taxable == pytest.approx(old.taxable(1, 4) + new.taxable(1, 8))
     assert y2.non_taxable == pytest.approx(old.non_taxable(2, 4))
     pension = 1.4
     assert y2.assessable == pytest.approx(
-        pension - .75 + .7 * (3.25 * 1.03 * 4 + 3.4 * 8) / 12
+        pension - .75 + .7 * (3.25 * 4 + 3.4 * 8) / 12
         + (3.75 * 4 + 1.2 * 8) / 12)
-    assert y3.taxable == pytest.approx(new.taxable(2, 12))
+    # Four more months at the same figures, and a rise in August
+    assert y3.taxable == pytest.approx(new.taxable(1, 4) + new.taxable(2, 8))
     assert s.other_income("huf", 2).taxable == 0.0
+
+
+def test_growth_comes_every_12_months_from_the_entry():
+    """Rent from January 2027 goes up each January, whatever else changes."""
+    from swp_planner.core.models import income_in_month
+    rent = dict(rental=3.25, rental_growth=5.0)
+    tables = [(0, OtherIncome()),
+              (1, OtherIncome(taxable_interest=21.0, **rent)),
+              (25, OtherIncome(taxable_interest=7.0, rental=3.58,
+                               rental_growth=5.0)),
+              (31, OtherIncome(taxable_interest=3.0, rental=3.58,
+                               rental_growth=5.0))]
+    at = lambda m: income_in_month(tables, m)  # noqa: E731
+    assert [round(at(m).rental, 2) for m in (0, 1, 12, 13, 25, 31, 36, 37, 49)
+            ] == [0.0, 3.25, 3.25, 3.41, 3.58, 3.58, 3.58, 3.76, 3.95]
+    assert at(30).taxable_interest == 7.0 and at(31).taxable_interest == 3.0
+    # A new amount, or a new rate, starts its own 12 months
+    tables.append((34, OtherIncome(rental=4.0, rental_growth=5.0)))
+    assert [round(at(m).rental, 2) for m in (37, 45, 46)] == [4.0, 4.0, 4.2]
 
 
 def test_the_deposit_is_counted_from_the_month_it_is_invested():
@@ -155,9 +175,9 @@ def test_the_deposit_is_counted_from_the_month_it_is_invested():
 def test_an_older_plan_turned_into_a_schedule_gives_the_same():
     old, new = plan(), plan()
     for s in (old, new):
-        s.investment_date = date(2026, 12, 23)
+        s.investment_date = date(2027, 4, 1)
     new.to_schedule()
-    assert new.windfalls[0] == WindfallEntry(2026, 350.0, "personal", 12)
+    assert new.windfalls[0] == WindfallEntry(2027, 350.0, "personal", 4)
     assert new.personal_income == new.huf_income == OtherIncome()
     for a, b in zip(Engine(old).run()[:3], Engine(new).run()[:3]):
         for x, y in zip(a, b, strict=True):
@@ -256,7 +276,7 @@ def test_rows_and_the_income_from_each(app, monkeypatch):
     enter(2)                                    # looked at, not changed
     assert text() == ["changed here"] + ["as before"] * 3
     enter(3, pension=1.0)
-    assert [x[0].pension for x in shown] == [0.0, 2.2, 2.2]
+    assert [x[0].pension for x in shown] == [0.0, 2.0, 2.0]
     dlg._add()
     dlg.rows[-1].entry.year = 2040              # no money and no income: gone
     dlg._save()
@@ -265,6 +285,10 @@ def test_rows_and_the_income_from_each(app, monkeypatch):
         (2027, 5, 100.0, "personal"), (2027, 6, 100.0, "huf")]
     assert [(c.year, c.month, c.personal.pension) for c in s.income_changes
             ] == [(2026, 12, 2.0), (2027, 6, 1.0)]
+    # An amount that a later row leaves alone follows a change before it
+    dlg = sd.InvestmentScheduleDialog(s)
+    enter(1, pension=2.0, pension_growth=10.0, rental=5.0)
+    assert dlg.rows[3].income[0] == OtherIncome(pension=1.0, rental=5.0)
     # The same again, and back to the row before
     dlg = sd.InvestmentScheduleDialog(s)
     monkeypatch.setattr(sd.IncomeFromDialog, "exec",

@@ -594,12 +594,46 @@ class OtherIncome:
 class IncomeChange:
     """Other income of both purses from the first of a calendar month on.
 
-    The amounts are yearly, as in OtherIncome, and grow from the financial
-    year after this month's."""
+    The amounts are yearly, as in OtherIncome. Each grows every 12 months from
+    the month it was entered: see income_in_month()."""
     year: int
     month: int
     personal: OtherIncome = field(default_factory=OtherIncome)
     huf: OtherIncome = field(default_factory=OtherIncome)
+
+
+def continues(now: float, rate_now: float, new: float, rate: float) -> bool:
+    """Whether an amount in a later table is the earlier one carried on,
+    rather than a new one. The tables show two decimals."""
+    return rate_now == rate and abs(now - new) < 0.005 + 1e-9
+
+
+def income_in_month(tables: List[Tuple[int, OtherIncome]],
+                    m: int) -> OtherIncome:
+    """The yearly figures that apply in month `m`, given [(month, figures
+    entered for it)] in order of month.
+
+    An amount goes up every 12 months from the month it was entered. One that
+    a later table only repeats keeps its own dates: a new interest figure in
+    July does not move the January rise in rent.
+    """
+    out = {}
+    for name, growth in OtherIncome._TAXABLE + OtherIncome._NON_TAXABLE:
+        amount = rate = 0.0
+        since = 0
+
+        def at(month):
+            years = max(0, month - since) // 12
+            return amount * (1 + rate / 100) ** years if years else amount
+        for month, table in tables:
+            if month > m:
+                break
+            new = float(getattr(table, name) or 0.0)
+            new_rate = float(getattr(table, growth) or 0.0)
+            if not continues(at(month), rate, new, new_rate):
+                amount, rate, since = new, new_rate, month
+        out[name], out[growth] = at(m), rate
+    return OtherIncome(**out)
 
 
 @dataclass(frozen=True)
@@ -1162,8 +1196,9 @@ class AppState:
 
     def to_schedule(self, later: float = 0.0) -> None:
         """Turn a plan that starts with money and income into one where both
-        are in the first month's row. The results stay the same. `later` is
-        how much of the starting money other rows already hold."""
+        are in the first month's row. The results stay the same, except that
+        income then grows from that month and not every April. `later` is how
+        much of the starting money other rows already hold."""
         if self.schedule_only:
             return
         self.schedule_only = True
@@ -1183,27 +1218,25 @@ class AppState:
         entity = "huf" if purse == "huf" else "individual"
         first = self._first_month(fy)
         end = first + months_in_fy(self.investment_date, fy)
-        # (first month, the plan year whose figures are entered, the figures)
-        tables = [(0, 1, self.huf_income if purse == "huf"
-                   else self.personal_income)]
-        for c in sorted(self.income_changes, key=lambda c: (c.year, c.month)):
-            at = max(0, self.month_index(c.year, c.month))
-            if at < end:
-                year = 1
-                while self._first_month(year + 1) <= at:
-                    year += 1
-                tables.append((at, year, getattr(c, purse)))
-        parts = []
-        for i, (at, base, income) in enumerate(tables):
-            until = tables[i + 1][0] if i + 1 < len(tables) else end
-            months = min(until, end) - max(at, first)
-            if months > 0:
-                parts.append((income, fy - base + 1, months))
+        base = self.huf_income if purse == "huf" else self.personal_income
+        # A plan from before the schedule has its income grow every April
+        tables = [(0 if self.schedule_only else self._first_month(2) - 12, base)]
+        tables += [(self.month_index(c.year, c.month), getattr(c, purse))
+                   for c in sorted(self.income_changes,
+                                   key=lambda c: (c.year, c.month))]
+        # [the figures, for how many months], for each stretch without a change
+        parts: List[list] = []
+        for m in range(first, end):
+            now = income_in_month(tables, m)
+            if parts and parts[-1][0] == now:
+                parts[-1][1] += 1
+            else:
+                parts.append([now, 1])
         return YearIncome(
-            fsum(p.taxable(y, m) for p, y, m in parts),
-            fsum(p.non_taxable(y, m) for p, y, m in parts),
+            fsum(p.taxable(1, n) for p, n in parts),
+            fsum(p.non_taxable(1, n) for p, n in parts),
             OtherIncome._after_deductions(
-                [p._heads(y, m) for p, y, m in parts], entity))
+                [p._heads(1, n) for p, n in parts], entity))
 
     def get_funds_for_year(self, year: int) -> List[FundEntry]:
         """
