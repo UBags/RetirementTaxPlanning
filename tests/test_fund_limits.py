@@ -98,9 +98,12 @@ BASE = [row(f"House{i} Steady", f"Debt Scheme - Kind {i}", .065, .008, .002)
         for i in range(10)]
 
 
-def swaps(tmp_path, held, rows, plan=None, limits=()):
-    """{fund out: fund in} for a portfolio of `held`, all in equal parts.
-    `plan` holds returns the calculations see and the optimiser does not."""
+STEADY = [r["Fund Name"] for r in BASE]
+
+
+def better(tmp_path, rows, held=STEADY, plan=None, **limits):
+    """What is advised for a portfolio of `held`, all in equal parts. `plan`
+    holds returns the calculations see and the optimiser does not."""
     table = pd.DataFrame(rows)
     for name, ret in (plan or {}).items():
         table.loc[table["Fund Name"] == name, "Pctile_CAGR_3Y"] = ret
@@ -109,99 +112,107 @@ def swaps(tmp_path, held, rows, plan=None, limits=()):
     df = A.load_and_filter(path, 60)
     df["AMC"] = df["Fund Name"].str.split().str[0]
     chunk = period(1, 30, 6.0, max_per_type=100, max_per_amc=100, max_dd=90,
-                   **LOOSE) | dict(limits)
-    r = {"success": True, "chunk": chunk, "chunk_num": 1, "df_input": df,
-         "weights": df["Fund Name"].isin(held).to_numpy() / len(held)}
-    a, = A._substitution_advisor([r], 100.0)
-    for s in a["substitutions"]:
-        assert s["candidate"]["ret"] > s["outlier_ret"]
-        assert s["candidate"]["std"] <= s["outlier_std"]
-    if a["substitutions"]:
-        assert a["after_swap"]["ret"] > a["current"]["ret"]
-        assert a["after_swap"]["std"] <= a["current"]["std"]
-    return {s["outlier_name"]: s["candidate"]["name"] for s in a["substitutions"]}
+                   **LOOSE) | {"max_per_fund": 12} | limits
+    a, = A._better_mixes([{
+        "success": True, "chunk": chunk, "chunk_num": 1, "df_input": df,
+        "weights": df["Fund Name"].isin(held).to_numpy() / len(held)}])
+    if a["changes"]:
+        was, now = a["current"], a["after"]
+        assert now["ret"] >= was["ret"] - .001 and now["std"] <= was["std"] + .001
+        assert now["dd"] <= was["dd"] - .049 or now["ret"] >= was["ret"] + .049
+        assert abs(sum(x["now"] - x["was"] for x in a["changes"])) < .5
+    return a
 
 
-STEADY = [r["Fund Name"] for r in BASE]
+def bought(advice):
+    return {x["name"] for x in advice["changes"] if x["now"] > x["was"]}
 
 
-def test_a_swap_earns_more_at_no_higher_volatility(tmp_path):
-    kind = "Debt Scheme - New"
-    more = [row("New1 More Return", kind, .069, .0081, .002),      # shakier
-            row("New2 Steadier", kind, .064, .001, .001),          # earns less
-            row("New3 Same", kind, .065, .008, .002),              # no gain
-            row("New4 Calm Now", kind, .069, .007, .002, rolling=3)]
-    assert swaps(tmp_path, STEADY, BASE + more) == {}
-    good = row("New5 Better", kind, .066, .008, .002)
-    best = row("New6 Best", kind, .067, .007, .002)
-    got = swaps(tmp_path, STEADY, BASE + more + [good, best])
-    # Any fund, not only a volatile one; and the best replacement is used.
-    assert len(got) == 2 and set(got.values()) == {"New5 Better", "New6 Best"}
+NEW = "Debt Scheme - New"
 
 
-def test_a_swap_earns_more_in_the_calculations_too(tmp_path):
-    new = row("New Better", "Debt Scheme - New", .067, .007, .002)
+def test_a_better_mix_falls_less_and_earns_as_much(tmp_path):
+    no = [row("New1 Shakier", NEW, .065, .02, .0),
+          row("New2 Earns Less", NEW, .055, .008, .0)]
+    a = better(tmp_path, BASE + no)
+    assert not a["changes"] and "after" not in a
+    a = better(tmp_path, BASE + no + [row("New3 Level", NEW, .065, .008, .0)])
+    # As much of it as one fund may hold is too little to be worth a move ...
+    assert not a["changes"]
+    level = [row(f"Level{i} Fund", NEW, .065, .008, .0) for i in range(4)]
+    a = better(tmp_path, BASE + no + level)
+    assert bought(a) == {x["Fund Name"] for x in level}
+    assert a["current"]["dd"] == .2 and a["after"]["dd"] < .13
+
+
+def test_funds_are_chosen_together(tmp_path):
+    """No fund here is better than one held: the calm ones earn less, the ones
+    that earn more are shakier. Half of each beats what is held."""
+    pairs = ([row(f"Calm{i} Fund", NEW, .060, .002, .0) for i in range(5)]
+             + [row(f"Rich{i} Fund", NEW, .072, .012, .002) for i in range(5)])
+    got = {x.split()[0][:4] for x in bought(better(tmp_path, BASE + pairs))}
+    assert got == {"Calm", "Rich"}
+
+
+def test_when_nothing_falls_less_it_may_still_earn_more(tmp_path):
+    flat = [dict(r) for r in BASE]
+    rich = [row(f"Rich{i} Fund", NEW, .070, .008, .002) for i in range(2)]
+    a = better(tmp_path, flat + rich)
+    assert bought(a) == {"Rich0 Fund", "Rich1 Fund"}
+    assert a["after"]["dd"] <= a["current"]["dd"]
+
+
+def test_it_earns_as_much_in_the_calculations_too(tmp_path):
+    level = [row(f"Level{i} Fund", NEW, .067, .008, .0) for i in range(4)]
     old = {n: .065 for n in STEADY}
-    assert swaps(tmp_path, STEADY, BASE + [new], old | {"New Better": .064}) == {}
-    assert swaps(tmp_path, STEADY, BASE + [new], old | {"New Better": .066})
+    for ret, any_better in ((.06, False), (.066, True)):
+        a = better(tmp_path, BASE + level,
+                   plan=old | {x["Fund Name"]: ret for x in level})
+        assert bool(a["changes"]) == any_better
 
 
-def test_a_swap_stays_in_the_same_tax_class(tmp_path):
-    arb = row("Arb Held", "Hybrid Scheme - Arbitrage Fund", .060, .009, .002)
-    new = row("New Debt", "Debt Scheme - New", .064, .007, .002)
-    held = STEADY + ["Arb Held"]
-    assert swaps(tmp_path, held, BASE + [arb, new]) == {}
-    arb2 = row("Arb New", "Hybrid Scheme - Arbitrage Fund", .061, .009, .002)
-    assert swaps(tmp_path, held, BASE + [arb, new, arb2]) == {"Arb Held": "Arb New"}
+def test_no_more_money_is_taxed_as_debt(tmp_path):
+    kind = "Hybrid Scheme - Arbitrage Fund"
+    arb = [row(f"Arb{i} Held", kind, .060, .008, .02) for i in range(3)]
+    debt = [row(f"Level{i} Fund", NEW, .060, .007, .02) for i in range(3)]
+    held = STEADY[:7] + [x["Fund Name"] for x in arb]
+    calm = row("Calm Debt", NEW, .061, .007, .0)
+    a = better(tmp_path, BASE[:7] + arb + debt + [calm], held)
+    sold = sum(x["was"] - x["now"] for x in a["changes"] if x["name"][:3] == "Arb")
+    assert sold <= .11
+    calm = row("Arb9 Calm", kind, .061, .007, .0)
+    assert "Arb9 Calm" in bought(
+        better(tmp_path, BASE[:7] + arb + debt + [calm], held))
 
 
-def test_a_swap_keeps_fund_and_portfolio_limits(tmp_path):
-    new = row("New Faller", "Debt Scheme - New", .069, .007, .02)
-    rows = BASE + [new]
-    assert swaps(tmp_path, STEADY, rows)
-    assert swaps(tmp_path, STEADY, rows, limits={"max_fund_dd": 1.9}) == {}
-    assert swaps(tmp_path, STEADY, rows, limits={"max_dd": .3}) == {}
-    assert swaps(tmp_path, STEADY, rows, limits={"max_fund_std": .6}) == {}
+@pytest.mark.parametrize("limit", [
+    {"max_fund_std": .75}, {"max_per_amc": 11}, {"max_per_type": 11}])
+def test_a_better_mix_keeps_the_limits(tmp_path, limit):
+    level = [row(f"House0 Level{i}", "Debt Scheme - Kind 0", .065, .0078, .0)
+             for i in range(4)]
+    assert better(tmp_path, BASE + level)["changes"]
+    assert not better(tmp_path, BASE + level, **limit)["changes"]
 
 
-@pytest.mark.parametrize("by_type", [False, True])
-def test_a_swap_keeps_house_and_type_limits(tmp_path, by_type):
-    """The best replacements belong to a house (or type) that is nearly full."""
-    def new(i, ret):
-        return row(f"House{20 + i if by_type else 0} Best{i}",
-                   f"Debt Scheme - {'Kind 0' if by_type else f'New {i}'}",
-                   ret, .008, .002)
-    other = row("House30 Other", "Debt Scheme - Other", .066, .008, .002)
-    got = swaps(tmp_path, STEADY, BASE + [new(1, .069), new(2, .068), new(3, .067),
-                                          other],
-                limits={"max_per_type" if by_type else "max_per_amc": 20})
-    best = [v for v in got.values() if "Best" in v]
-    assert len(best) == 2                       # 20% is room for two of ten
-    assert "House0 Steady" in got               # which it has to make way for
-    assert "House30 Other" in got.values()
+def test_the_ticked_box_leaves_nothing_better(metrics, tmp_path):
+    chunks = [period(1, 15, 6.9), period(16, 30, 6.6)]
+    res = A.allocate_chunks(str(metrics), chunks, 100.0, str(tmp_path / "o"),
+                            pulp_commonality=True, category_quality=False,
+                            min_credit=0, auto_risk=True)
+    assert all(r["success"] for r in res)
+    assert not any(a["changes"] for a in A._better_mixes(res))
 
 
-@pytest.mark.parametrize("new_std, limit, said, title", [
-    (.007, 100, "Return 6.50% → 6.90%, volatility 0.80% → 0.70%", "Apply"),
-    (.007, 5, "over the 5% fund house limit", "No Substitutions"),
-    (.009, 100, "No fund returns more", "No Substitutions")])
-def test_the_button_shows_the_gain_or_what_stops_it(
-        qtbot, tmp_path, monkeypatch, new_std, limit, said, title):
+@pytest.mark.parametrize("found", [True, False])
+def test_the_button_shows_the_better_mix_or_that_there_is_none(
+        qtbot, tmp_path, monkeypatch, found):
     import json
 
     from swp_planner.gui import main as gui
-    advice = []
-    monkeypatch.setattr(A, "print", lambda *a: None, raising=False)
-    real = A._substitution_advisor
-    monkeypatch.setattr(A, "_substitution_advisor",
-                        lambda *a: advice.extend(real(*a)) or advice)
-    new = row("House0 New", "Debt Scheme - New", .069, new_std, .002)
-    for r in BASE:                       # rolling window = latest, to read easily
-        r.update({f"Max_Std_Dev_{w}": .008 for w in ("3Y", "5Y", "7Y", "10Y")})
-    new.update({f"Max_Std_Dev_{w}": new_std for w in ("3Y", "5Y", "7Y", "10Y")})
-    swaps(tmp_path, STEADY, BASE + [new], limits={"max_per_amc": limit})
+    level = [row(f"Level{i} Fund", NEW, .065, .008, .0) for i in range(4)]
+    advice = better(tmp_path, BASE + level * found)
     (tmp_path / "portfolio_viz.html").write_text(
-        "const SUB = " + json.dumps(advice) + ";", encoding="utf-8")
+        "const SUB = " + json.dumps([advice]) + ";", encoding="utf-8")
     shown = []
     monkeypatch.setattr(gui.QMessageBox, "question",
                         lambda *a: shown.append(a[1:3]) or gui.QMessageBox.No)
@@ -209,7 +220,8 @@ def test_the_button_shows_the_gain_or_what_stops_it(
                         lambda *a: shown.append(a[1:3]))
     dialog(qtbot, tmp_path, None)._apply_substitutions()
     (heading, text), = shown
-    assert heading.startswith(title) and said in text
+    assert heading.startswith("Apply" if found else "No Substitutions")
+    assert ("worst fall 0.20% → 0.1" in text) == found
 
 
 # ── the whole portfolio ──────────────────────────────────────────────────────
@@ -571,13 +583,17 @@ def test_the_table_shows_the_mix_found(qtbot, tmp_path, monkeypatch, ticked):
     assert shown() == [2.01, 2.0, 5.01, 6.5]        # rounded up
     assert d.chunk_table.isEnabled() and d.btn_run.isEnabled()
     assert ("FStd%" in d.log_area.toPlainText()) != ticked   # your own limits
-    # A fund swapped for a calmer one
-    (tmp_path / "portfolio_viz.html").write_text("var SUB = " + json.dumps([{
-        "chunk_num": 1, "substitutions": [{
-            "outlier_name": "F1", "outlier_ret": 7, "outlier_std": 5.001,
-            "outlier_dd": 6.5, "candidate": {
-                "name": "Calm", "type": "debt", "ret": 7.5, "std": 3.0,
-                "dd": 2.5}}]}]) + ";")
+    # Then the better mix that the run saved takes its place
+    held = tmp_path / "allocation_chunk_1_yr1-30.csv"
+    was = held.read_text()
+    mix(tmp_path, (75, 1.0, 0.5), (25, 3.0, 2.5))
+    held.rename(tmp_path / "better_mix_1.csv")
+    held.write_text(was)
+    f = dict(ret=7, std=2.0, dd=2.0)
+    (tmp_path / "portfolio_viz.html").write_text("const SUB = " + json.dumps([{
+        "chunk_label": "C1", "chunk_num": 1, "current": f, "after": f,
+        "changes": [dict(f, name="F1", was=25, now=0)],
+        "file": "better_mix_1.csv"}]) + ";")
     d._apply_substitutions()
     assert shown() == [1.5, 1.0, 3.0, 2.5]
     assert d.chunk_table.get_data() == d.state.allocation_params["chunks"]

@@ -2273,6 +2273,8 @@ def allocate_chunks(
             "port_sortino": port_sortino,
             "port_calmar":  port_calmar,
             "csv_path":     csv_path,
+            "report":       dict(total_money=total_money, info=info,
+                                 original_params=original_params),
             "success":      True,
             "error":        None,
         })
@@ -2280,12 +2282,12 @@ def allocate_chunks(
     # ── Write master summary CSV ──────────────────────────────────────────
     _write_chunk_summary(results, output_dir, total_money)
 
-    # ── Substitution advisor: find & suggest a better fund for each one held ─
+    # ── A better mix for each period, for Apply Substitutions ─────────────
     sub_advice = []
     try:
-        sub_advice = _substitution_advisor(results, total_money)
+        sub_advice = _better_mixes(results, output_dir)
     except Exception as e:
-        print(f"\n  ⚠ Substitution advisor failed: {e}")
+        print(f"\n  ⚠ Looking for better mixes failed: {e}")
 
     # ── Cross-AMC substitution report: near-equivalent funds from other AMCs ─
     cross_amc_report = []
@@ -2385,179 +2387,68 @@ def _write_chunk_summary(results: list, output_dir: str, total_money: float):
 # SUBSTITUTION ADVISOR
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _safe_float(row, col):
-    """Extract a float from a DataFrame row, returning None for NaN/missing."""
-    import numpy as np
-    try:
-        v = row.get(col, None)
-        if v is None or (isinstance(v, float) and np.isnan(v)):
-            return None
-        return round(float(v), 6)
-    except (ValueError, TypeError):
-        return None
-
-
-# The least a swap must add to a fund's return: a hundredth of a point.
-MIN_SWAP_GAIN = 0.0001
-
-
-def _substitution_advisor(
-    results: list,
-    total_money: float,
-) -> list:
+def _better_mixes(results: list, output_dir: str = None) -> list:
     """
-    For every fund a period holds, look for one that earns more with the same
-    or lower volatility. Returns one dict per period; the visualization shows
-    them and Apply Substitutions carries them out.
-
-    A replacement must
-      - return at least MIN_SWAP_GAIN more, both on the figure funds are
-        chosen by (adj_ret) and on the one Run Calculations uses (plan_ret);
-      - have no higher volatility, on the latest figures and in its worst
-        rolling window;
-      - be taxed the same way: an arbitrage fund's return is not like for like
-        with a debt fund's;
-      - leave every limit of the period kept: volatility and worst fall of a
-        fund, worst fall of the portfolio, fund type and fund house.
-    The swap that adds most to the portfolio's return is made first.
+    For each period, whether another mix returns as much with a lower worst
+    fall and no more volatility: better_mix() in best_mix.py. Returns one dict
+    per period; the visualization shows them. With `output_dir` each better mix
+    is saved there like the period's own allocation, under the name in "file",
+    and Apply Substitutions puts it in the place of that one.
     """
-    from swp_planner.core.models import tax_category
+    import contextlib
+    import io
+
+    from swp_planner.optimiser.best_mix import better_mix
 
     print(f"\n{'═' * 82}")
-    print("  SUBSTITUTION ADVISOR: higher return, same or lower volatility")
+    print("  SUBSTITUTIONS: the same return with a lower worst fall")
     print(f"{'═' * 82}")
 
-    sub_advice = []
+    out = []
     for r in results:
         if not r.get("success"):
             continue
         chunk, df = r["chunk"], r["df_input"]
         label = f"C{r['chunk_num']} (Yr {chunk['year_from']}–{chunk['year_to']})"
         std, dd = _latest_risk(df)
-        tax = df["Fund Type"].map(lambda t: tax_category(str(t)))
-        allowed = _within_fund_limits(
-            df, chunk.get("max_fund_std", MAX_FUND_STD_PCT) / 100.0,
-            chunk.get("max_fund_dd", MAX_FUND_DD_PCT) / 100.0)
-        group_limits = {"Fund Type": chunk.get("max_per_type", 24.0) / 100.0}
-        if "AMC" in df.columns:
-            group_limits["AMC"] = chunk.get("max_per_amc", 16.0) / 100.0
-        max_fall = chunk.get("max_dd", 0.0) / 100.0
-
+        figures = {"ret": df["adj_ret"] * 100, "std": std * 100, "dd": dd * 100}
         held = {i: float(w) for i, w in zip(df.index, r["weights"]) if w > 1e-5}
-        ever_held = set(held)
+        new = better_mix(held, df, _is_equity, _ChunkProxy(chunk))
 
-        def _portfolio(weights, df=df):
-            return {k: round(100 * sum(w * abs(df.at[i, col])
-                                       for i, w in weights.items()), 3)
-                    for k, col in (("ret", "adj_ret"), ("std", "adj_std"),
-                                   ("dd", "adj_dd"))}
-
-        def _obstacle(old, new, df=df, held=held, dd=dd,
-                      group_limits=group_limits, max_fall=max_fall) -> str:
-            """The limit that `new` in place of `old` would break, or ''."""
-            after = {i: w for i, w in held.items() if i != old}
-            after[new] = held[old]
-            for col, limit in group_limits.items():
-                if (sum(w for i, w in after.items()
-                        if df.at[i, col] == df.at[new, col]) > limit + 1e-6):
-                    what = "fund house" if col == "AMC" else "fund type"
-                    return (f"over the {limit * 100:g}% {what} limit "
-                            f"({df.at[new, col]})")
-            # A fall already over the limit may not grow either.
-            fall_now = sum(w * dd[i] for i, w in held.items())
-            fall = sum(w * dd[i] for i, w in after.items())
-            if max_fall > 0 and fall > max(max_fall, fall_now) + 1e-9:
-                return f"over the portfolio's {max_fall * 100:g}% worst-fall limit"
-            return ""
-
-        before = _portfolio(held)
-        swaps = []
-        while True:
-            best, blocked = None, []
-            for old in ever_held & set(held):
-                gain = df[["adj_ret", "plan_ret"]].sub(
-                    df.loc[old, ["adj_ret", "plan_ret"]].astype(float)).min(axis=1)
-                better = df.index[
-                    (gain >= MIN_SWAP_GAIN - 1e-9)
-                    & (std <= std[old] + 1e-9)
-                    & (df["ever_std"] <= df.at[old, "ever_std"] + 1e-9)
-                    & (tax == tax[old]) & allowed
-                    & ~df.index.isin(ever_held | set(held))]
-                for new in gain[better].sort_values(ascending=False).index:
-                    why = _obstacle(old, new)
-                    if why:
-                        blocked.append((old, new, why))
-                        continue
-                    worth = gain[new] * held[old]
-                    if best is None or worth > best[0]:
-                        best = (worth, old, new)
-                    break
-            if best is None:
-                break
-            _, old, new = best
-            weight = held.pop(old)
-            held[new] = weight
-            o, c = df.loc[old], df.loc[new]
-            swaps.append({
-                "outlier_name": str(o["Fund Name"]),
-                "outlier_wt":   round(weight * 100, 2),
-                "outlier_ret":  round(o["adj_ret"] * 100, 2),
-                "outlier_std":  round(o["adj_std"] * 100, 2),
-                "outlier_dd":   round(abs(o["adj_dd"]) * 100, 2),
-                "candidate": {
-                    "name":  str(c["Fund Name"]),
-                    "type":  str(c["Fund Type"]),
-                    "ret":   round(float(c["adj_ret"]) * 100, 2),
-                    "std":   round(float(c["adj_std"]) * 100, 2),
-                    "dd":    round(abs(float(c["adj_dd"])) * 100, 2),
-                    # For the allocation file, once the swap is made
-                    "sharpe_5y":  _safe_float(c, "Sharpe_5Y"),
-                    "sharpe_10y": _safe_float(c, "Sharpe_10Y"),
-                    "sortino_5y": _safe_float(c, "Sortino_5Y"),
-                    "sortino_10y": _safe_float(c, "Sortino_10Y"),
-                    "calmar_5y":  _safe_float(c, "Calmar_5Y"),
-                    "calmar_10y": _safe_float(c, "Calmar_10Y"),
-                    "combined_ratio_10y": _safe_float(c, "Combined_Ratio_10Y"),
-                    "cagr_1y":  _safe_float(c, "1Y_CAGR"),
-                    "cagr_3y":  _safe_float(c, "3Y_CAGR"),
-                    "cagr_5y":  _safe_float(c, "5Y_CAGR"),
-                    "cagr_10y": _safe_float(c, "10Y_CAGR"),
-                },
-            })
-
+        def _portfolio(mix, figures=figures):
+            return {k: round(sum(w * float(v[i]) for i, w in mix.items()), 3)
+                    for k, v in figures.items()}
         advice = {"chunk_label": label, "chunk_num": r["chunk_num"],
-                  "current": before, "substitutions": swaps, "blocked": []}
-        # What is still better but not allowed: the best one for each fund.
-        for old, new, why in blocked:
-            line = {"held": str(df.at[old, "Fund Name"]),
-                    "better": str(df.at[new, "Fund Name"]),
-                    "held_ret": round(df.at[old, "plan_ret"] * 100, 2),
-                    "better_ret": round(df.at[new, "plan_ret"] * 100, 2),
-                    "reason": why}
-            if line["held"] not in {b["held"] for b in advice["blocked"]}:
-                advice["blocked"].append(line)
+                  "current": _portfolio(held), "changes": []}
+        out.append(advice)
         print(f"\n  {label}")
-        if swaps:
-            after = advice["after_swap"] = _portfolio(held)
-            for s in swaps:
-                c = s["candidate"]
-                print(f"    − {s['outlier_name']}\n"
-                      f"    + {c['name']}\n"
-                      f"        weight {s['outlier_wt']:.1f}%   "
-                      f"return {s['outlier_ret']:.2f}% → {c['ret']:.2f}%   "
-                      f"volatility {s['outlier_std']:.2f}% → {c['std']:.2f}%   "
-                      f"worst fall {s['outlier_dd']:.2f}% → {c['dd']:.2f}%")
-            print("    Portfolio: " + "   ".join(
-                f"{name} {before[k]:.2f}% → {after[k]:.2f}%" for name, k in
-                (("return", "ret"), ("volatility", "std"), ("worst fall", "dd"))))
-        else:
-            print("    No swap returns more with the same or lower volatility "
-                  "within the limits.")
-        for b in advice["blocked"]:
-            print(f"    Not made: {b['held']} → {b['better']} "
-                  f"({b['held_ret']:.2f}% → {b['better_ret']:.2f}%), {b['reason']}")
-        sub_advice.append(advice)
-    return sub_advice
+        if not new:
+            print("    None: no other mix returns as much with a lower worst "
+                  "fall and no more\n    volatility, within the limits.")
+            continue
+        after = advice["after"] = _portfolio(new)
+        for i in sorted(set(held) | set(new),
+                        key=lambda i: new.get(i, 0) - held.get(i, 0)):
+            was, now = (round(100 * m.get(i, 0.0), 1) for m in (held, new))
+            if was != now:
+                advice["changes"].append({
+                    "name": str(df.at[i, "Fund Name"]), "was": was, "now": now,
+                    **{k: round(float(v[i]), 2) for k, v in figures.items()}})
+        for x in advice["changes"]:
+            print(f"    {x['was']:5.1f}% → {x['now']:4.1f}%  {x['name'][:44]:<44} "
+                  f"return {x['ret']:5.2f}%  volatility {x['std']:5.2f}%  "
+                  f"worst fall {x['dd']:5.2f}%")
+        print("    Portfolio: " + "   ".join(
+            f"{name} {advice['current'][k]:.2f}% → {after[k]:.2f}%"
+            for name, k in (("return", "ret"), ("volatility", "std"),
+                            ("worst fall", "dd"))))
+        if output_dir and r.get("report"):
+            advice["file"] = f"better_mix_{r['chunk_num']}.csv"
+            with contextlib.redirect_stdout(io.StringIO()):
+                report(df=df, output_path=str(Path(output_dir) / advice["file"]),
+                       weights=np.array([new.get(i, 0.0) for i in df.index]),
+                       **r["report"])
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3073,28 +2964,12 @@ C.forEach(function(c,i) {
     }
     // Show substitution advice if available
     var sa=SUB.find(function(s){return s.chunk_num===(i+1);});
-    if(sa && sa.substitutions && sa.substitutions.length>0) {
-      det+='<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--bd);">';
-      det+='<div style="color:var(--a2);font-size:11px;font-weight:600;margin-bottom:8px;">\ud83d\udd04 Suggested Substitutions\u2014 higher return, same or lower volatility:</div>';
-      sa.substitutions.forEach(function(s) {
-        det+='<div style="background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.15);border-radius:6px;padding:8px 10px;margin-bottom:6px;">';
-        det+='<div style="font-size:10px;color:var(--wr);margin-bottom:4px;">\u2796 Remove: '+s.outlier_name+'</div>';
-        det+='<div style="font-size:10px;color:var(--tm);margin-bottom:2px;">    wt='+s.outlier_wt.toFixed(1)+'% \u00b7 ret='+s.outlier_ret.toFixed(2)+'% \u00b7 std='+s.outlier_std.toFixed(2)+'% \u00b7 |dd|='+s.outlier_dd.toFixed(2)+'%</div>';
-        det+='<div style="font-size:10px;color:var(--gd);margin-bottom:4px;">\u2795 Add: '+s.candidate.name+'</div>';
-        det+='<div style="font-size:10px;color:var(--tm);">    wt='+s.outlier_wt.toFixed(1)+'% \u00b7 ret='+s.candidate.ret.toFixed(2)+'% \u00b7 std='+s.candidate.std.toFixed(2)+'% \u00b7 |dd|='+s.candidate.dd.toFixed(2)+'%</div>';
-        det+='</div>';
+    if(sa && sa.after) {
+      det+='<div class="su"><div class="st">A better mix</div><div class="sd">At least the same return, no more Std and a lower |DD|, or more return at the same risk. Apply Substitutions makes the changes:</div>';
+      sa.changes.forEach(function(x) {
+        det+='<div class="sd" style="color:'+(x.now>x.was?'var(--gd)':'var(--wr)')+'">'+(x.now>x.was?'\u2795 ':'\u2796 ')+x.name+' \u00b7 '+x.was.toFixed(1)+'% \u2192 '+x.now.toFixed(1)+'% \u00b7 Ret '+x.ret.toFixed(2)+'% \u00b7 Std '+x.std.toFixed(2)+'% \u00b7 |DD| '+x.dd.toFixed(2)+'%</div>';
       });
-      if(sa.after_swap) {
-        var cur=sa.current, aft=sa.after_swap;
-        det+='<div style="background:rgba(96,165,250,0.1);border:1px solid rgba(96,165,250,0.2);border-radius:6px;padding:8px 10px;margin-top:6px;">';
-        det+='<div style="color:var(--a1);font-size:11px;font-weight:500;margin-bottom:6px;">\ud83d\udcca After all swaps:</div>';
-        det+='<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;font-size:10px;">';
-        det+='<div><span style="color:var(--tm);">Ret:</span> <span style="color:var(--tx);">'+cur.ret.toFixed(2)+'%</span> \u2192 <span style="color:'+(aft.ret>=cur.ret?'var(--gd)':'var(--wr)')+'">'+aft.ret.toFixed(2)+'%</span></div>';
-        det+='<div><span style="color:var(--tm);">Std:</span> <span style="color:var(--tx);">'+cur.std.toFixed(3)+'%</span> \u2192 <span style="color:'+(aft.std<=cur.std?'var(--gd)':'var(--wr)')+'">'+aft.std.toFixed(3)+'%</span></div>';
-        det+='<div><span style="color:var(--tm);">|DD|:</span> <span style="color:var(--tx);">'+cur.dd.toFixed(3)+'%</span> \u2192 <span style="color:'+(aft.dd<=cur.dd?'var(--gd)':'var(--wr)')+'">'+aft.dd.toFixed(3)+'%</span></div>';
-        det+='</div></div>';
-      }
-      det+='</div>';
+      det+='<div class="sd">Whole mix: Ret '+sa.current.ret.toFixed(2)+'% \u2192 '+sa.after.ret.toFixed(2)+'% \u00b7 Std '+sa.current.std.toFixed(2)+'% \u2192 '+sa.after.std.toFixed(2)+'% \u00b7 |DD| '+sa.current.dd.toFixed(2)+'% \u2192 '+sa.after.dd.toFixed(2)+'%</div></div>';
     }
 
   var mets=[['Ret',c.achieved_ret.toFixed(2)+'%'],['Std',c.wtd_std.toFixed(3)+'%'],['|DD|',c.wtd_dd.toFixed(3)+'%'],['Calmar',c.calmar.toFixed(1)]];

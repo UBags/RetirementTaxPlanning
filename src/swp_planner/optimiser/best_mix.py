@@ -53,6 +53,8 @@ SAME = 0.005
 SHARE = 2.0
 BETTER_HALF = 0.5
 OUTLIER = 3.0
+#: In percentage points: the least gain for which better_mix() moves money
+WORTH = 0.05
 LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
 
 
@@ -229,6 +231,69 @@ def _together(u: _Universe, periods: list, seconds: int = 60) -> Optional[list]:
         all_w.append(w)
     p += pulp.lpSum(moved) + 1e-3 * pulp.lpSum(risk)
     return [_values(w) for w in all_w] if _solved(p, seconds, 1e-3) else None
+
+
+def better_mix(held: Dict[int, float], df: pd.DataFrame, is_equity,
+               c) -> Optional[Dict[int, float]]:
+    """A mix that beats `held` ({row of df: share}), or None.
+
+    It returns no less and is no more volatile, and has the lowest worst fall
+    there is; where that is not lower, the highest return at no more risk. All
+    the funds are chosen together: replacing them one by one stops as soon as
+    no single swap helps, though several at once still would. Of the mixes
+    that good, the one that moves the least money. The limits of the period
+    and the two rules at the top hold, and no more of the money is taxed as
+    debt than before, as returns here are before tax."""
+    import pulp
+
+    from swp_planner.core.models import tax_category
+    from swp_planner.optimiser.allocate_funds import (
+        _latest_risk,
+        _within_fund_limits,
+    )
+    u = _Universe(df[_within_fund_limits(df, c.max_fund_std, c.max_fund_dd)],
+                  is_equity)
+    if not u.names:
+        return None
+    std, fall = _latest_risk(df)
+    returns = [(df[k] * 100).to_dict() for k in ("adj_ret", "plan_ret") if k in df]
+    debt = df["Fund Type"].map(
+        lambda t: float(tax_category(str(t)) == "debt")).to_dict()
+    now_std = _at(held, (std * 100).to_dict())
+    now_fall = _at(held, (fall * 100).to_dict())
+    now_ret = _at(held, returns[0])
+
+    def solve(goal: str, most_fall: float, least_ret: float = 0.0):
+        p = pulp.LpProblem("Better", pulp.LpMinimize)
+        w, _ = _shares(p, u, c)
+        dip, ret = _total(w, u.fall), _total(w, returns[0])
+        if goal == "fall":
+            p += dip + 1e-4 * _total(w, u.std)
+        elif goal == "return":
+            p += -ret
+        else:
+            bought = pulp.LpVariable.dicts("b", list(w), 0)
+            for i in w:
+                p += bought[i] >= w[i] - held.get(i, 0.0)
+            p += pulp.lpSum(bought.values()) + 1e-3 * dip
+        for r in returns:
+            p += _total(w, r) >= _at(held, r) - 1e-6
+        p += ret >= least_ret
+        p += _total(w, u.std) <= now_std + 1e-6
+        p += dip <= most_fall + 1e-6
+        p += _total(w, debt) <= _at(held, debt) + 1e-6
+        return _values(w) if _solved(p, 30, 1e-4) else None
+
+    best = solve("fall", now_fall)
+    if best is None:
+        return None
+    if now_fall - _at(best, u.fall) >= WORTH:
+        return solve("least moved", _at(best, u.fall) + SAME) or best
+    best = solve("return", now_fall)
+    if best and _at(best, returns[0]) - now_ret >= WORTH:
+        return solve("least moved", now_fall,
+                     _at(best, returns[0]) - SAME) or best
+    return None
 
 
 def trade_off(u: _Universe, c, asked: List[float], best: float) -> List[tuple]:

@@ -4413,8 +4413,10 @@ class AllocateCapitalDialog(QDialog):
         self.btn_apply_subs = QPushButton("⟳  Apply Substitutions")
         self.btn_apply_subs.setEnabled(False)
         self.btn_apply_subs.setToolTip(
-            "Replaces a fund with one that returns more at the same or lower\n"
-            "volatility, is taxed the same way and keeps to your limits.")
+            "Changes to a mix that returns as much, with a lower worst fall and\n"
+            "no more volatility, within your limits. All the funds are compared\n"
+            "together, and as little money as possible moves. With the box above\n"
+            "ticked, the run has found the best mix already.")
         self.btn_apply_subs.setStyleSheet(
             "QPushButton{background:#e8f5e9;border:1px solid #66bb6a;"
             "padding:6px 14px;border-radius:4px;}"
@@ -4859,8 +4861,9 @@ class AllocateCapitalDialog(QDialog):
 
     def _apply_substitutions(self):
         """
-        Read sub_advice from the viz HTML, apply swaps to chunk CSVs,
-        rebuild allocation_chunks, and regenerate the viz.
+        Change to the better mixes that the run found (_better_mixes() in
+        allocate_funds.py): the visualization lists them, and each is saved
+        like a period's own allocation, whose place it takes.
         """
         import json
         import re
@@ -4891,208 +4894,45 @@ class AllocateCapitalDialog(QDialog):
                                 f"Failed to parse substitution data:\n{e}")
             return
 
-        # Filter to chunks with active substitutions (not dropped)
-        active = [s for s in sub_data
-                  if any(sub.get("candidate") for sub in s.get("substitutions") or [])]
+        active = [s for s in sub_data if s.get("changes")]
         if not active:
-            text = ("No fund returns more than one you hold with the same or "
-                    "lower volatility, within your limits.")
-            blocked = [f"{s['chunk_label']}: {b['held']} → {b['better']} "
-                       f"({b['held_ret']:.2f}% → {b['better_ret']:.2f}%), "
-                       f"{b['reason']}"
-                       for s in sub_data for b in s.get("blocked", [])]
-            if blocked:
-                text += ("\n\nThese return more but would go over a limit:\n\n"
-                         + "\n".join(blocked[:12]))
-                if len(blocked) > 12:
-                    text += f"\n… and {len(blocked) - 12} more, in the log"
-            QMessageBox.information(self, "No Substitutions", text)
+            QMessageBox.information(
+                self, "No Substitutions",
+                "No other mix returns as much with a lower worst fall and no "
+                "more volatility, within your limits.")
             return
 
-        # Build summary for confirmation dialog
-        summary_lines = []
+        lines = []
         for sa in active:
-            subs = [s for s in sa["substitutions"] if s.get("candidate")]
-            summary_lines.append(sa.get("chunk_label",
-                                        f"Chunk {sa.get('chunk_num', '?')}"))
-            for s in subs:
-                c = s["candidate"]
-                summary_lines.append(
-                    f"  − {s['outlier_name'][:45]}\n"
-                    f"  + {c['name'][:45]}\n"
-                    f"      Return {s['outlier_ret']:.2f}% → {c['ret']:.2f}%, "
-                    f"volatility {s['outlier_std']:.2f}% → {c['std']:.2f}%, "
-                    f"worst fall {s['outlier_dd']:.2f}% → {c['dd']:.2f}%")
-            if sa.get("after_swap"):
-                a, cur = sa["after_swap"], sa["current"]
-                summary_lines.append(
-                    f"  Portfolio: return {cur['ret']:.2f}% → {a['ret']:.2f}%, "
-                    f"volatility {cur['std']:.2f}% → {a['std']:.2f}%")
-            summary_lines.append("")
-
+            cur, new = sa["current"], sa["after"]
+            lines += [
+                sa["chunk_label"],
+                f"  Return {cur['ret']:.2f}% → {new['ret']:.2f}%, volatility "
+                f"{cur['std']:.2f}% → {new['std']:.2f}%, worst fall "
+                f"{cur['dd']:.2f}% → {new['dd']:.2f}%",
+                *(f"  {x['was']:.1f}% → {x['now']:.1f}%  {x['name'][:45]}"
+                  for x in sa["changes"][:12])]
+            if len(sa["changes"]) > 12:
+                lines.append(f"  … and {len(sa['changes']) - 12} more, in the log")
+            lines.append("")
         reply = QMessageBox.question(
             self, "Apply Substitutions?",
-            "The following fund swaps will be applied:\n\n" +
-            "\n".join(summary_lines) +
-            "\nThis will modify the chunk CSVs and summary.\n"
-            "Continue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
+            "These shares of the money would change:\n\n" + "\n".join(lines)
+            + "\nContinue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
 
-        self._log("\n" + "═" * 70)
-        self._log("  APPLYING SUBSTITUTIONS (GUI)")
-        self._log("═" * 70)
-
-        import numpy as np
-        import pandas as pd
-
+        import shutil
         applied = 0
         for sa in active:
-            chunk_num = sa.get("chunk_num")
-            subs = [s for s in sa["substitutions"] if s.get("candidate")]
-            if not subs:
+            k, better = sa["chunk_num"], self.output_dir / sa.get("file", "?")
+            if not (1 <= k <= len(self._result_paths) and better.exists()):
+                self._log(f"  ⚠ {sa['chunk_label']}: the better mix was not "
+                          "saved. Run the allocation again.")
                 continue
-
-            # Find the CSV path for this chunk
-            csv_path = None
-            if chunk_num and 1 <= chunk_num <= len(self._result_paths):
-                _, csv_path = self._result_paths[chunk_num - 1]
-
-            if not csv_path or not csv_path.exists():
-                self._log(f"  ⚠ CSV not found for chunk {chunk_num}")
-                continue
-
-            df = pd.read_csv(csv_path, encoding="utf-8-sig")
-            df = df[df["Fund Name"].notna()].copy()
-            # Separate portfolio total row if present
-            total_mask = df["Fund Type"].fillna("") == "PORTFOLIO TOTAL"
-            df = df[~total_mask].copy()
-
-            for s in subs:
-                oname = s["outlier_name"]
-                cand  = s["candidate"]
-
-                # Remove outlier
-                o_mask = df["Fund Name"].str.strip() == oname.strip()
-                if not o_mask.any():
-                    self._log(f"  ⚠ {oname} not found in CSV — skipping")
-                    continue
-
-                o_row = df[o_mask].iloc[0]
-                o_alloc = float(o_row.get("Allocation_L", 0))
-                o_wt    = float(o_row.get("Weight_Pct", 0))
-                df = df[~o_mask]
-
-                # Add candidate with same allocation
-                new_row = {
-                    "Fund Name":    cand["name"],
-                    "Fund Type":    cand.get("type", ""),
-                    "Allocation_L": o_alloc,
-                    "Weight_Pct":   o_wt,
-                    "Ret_Pct":      cand.get("ret", 0),
-                    "Std_Pct":      cand.get("std", 0),
-                    "DD_Pct":       cand.get("dd", 0),
-                }
-                # Carry forward per-fund metrics from substitution advisor
-                # (enriched by allocate_funds._substitution_advisor)
-                #
-                # CSV convention (set by allocator's save_allocation):
-                #   Worst_Exp_Ret_%, Std_Dev_used, Max_DD_used, *_CAGR → percentage
-                #   Sharpe_*, Sortino_*, Calmar_*, Combined_Ratio_* → raw ratios
-                #
-                # Candidate dict values:
-                #   ret/std/dd → already percentage (advisor did ×100)
-                #   cagr_*     → fractions from df_full (need ×100)
-                #   sharpe/sortino/calmar/combined_ratio → raw ratios (no scaling)
-                _metric_map = {
-                    "Worst_Exp_Ret_%": ("ret", 1.0),
-                    "Std_Dev_used":    ("std", 1.0),
-                    "Max_DD_used":     ("dd", -1.0),  # dd stored as negative
-                    "Sharpe_5Y":       ("sharpe_5y", None),
-                    "Sharpe_10Y":      ("sharpe_10y", None),
-                    "Sortino_5Y":      ("sortino_5y", None),
-                    "Sortino_10Y":     ("sortino_10y", None),
-                    "Calmar_5Y":       ("calmar_5y", None),
-                    "Calmar_10Y":      ("calmar_10y", None),
-                    "Combined_Ratio_10Y": ("combined_ratio_10y", None),
-                    "1Y_CAGR":         ("cagr_1y", 100.0),   # fraction → %
-                    "3Y_CAGR":         ("cagr_3y", 100.0),   # fraction → %
-                    "5Y_CAGR":         ("cagr_5y", 100.0),   # fraction → %
-                    "10Y_CAGR":        ("cagr_10y", 100.0),  # fraction → %
-                }
-                for csv_col, (cand_key, scale) in _metric_map.items():
-                    v = cand.get(cand_key)
-                    if v is not None and scale is not None:
-                        new_row[csv_col] = v * scale
-                    elif v is not None:
-                        new_row[csv_col] = v
-                df = pd.concat([df, pd.DataFrame([new_row])],
-                               ignore_index=True)
-                self._log(f"  C{chunk_num}: − {oname[:45]}")
-                self._log(f"           + {cand['name'][:45]} "
-                          f"(₹{o_alloc:.1f}L)")
-
-            # Rewrite CSV
-
-            # ── Recompute PORTFOLIO TOTAL summary row ────────────────────────
-            # The original summary row was stripped; rebuild it from fund data.
-            total_alloc_final = df["Allocation_L"].astype(float).sum()
-            if total_alloc_final > 0:
-                w = df["Allocation_L"].astype(float).values / total_alloc_final
-
-                def _wtd_col(col):
-                    if col not in df.columns:
-                        return None
-                    vals = pd.to_numeric(df[col], errors="coerce").fillna(0).values
-                    return float(np.dot(w, vals))
-
-                wtd_ret = _wtd_col("Worst_Exp_Ret_%")
-                wtd_std = _wtd_col("Std_Dev_used")
-                wtd_dd  = _wtd_col("Max_DD_used")
-
-                # Sharpe/Sortino: weighted average, prefer 5Y, then 10Y, then 3Y
-                def _wtd_ratio(*cols):
-                    if not any(c in df.columns for c in cols):
-                        return None
-                    first = pd.Series(np.nan, index=df.index)
-                    for c in cols:
-                        if c in df.columns:
-                            first = first.fillna(
-                                pd.to_numeric(df[c], errors="coerce"))
-                    vals = first.fillna(0).values
-                    valid_mask = first.notna()
-                    w_valid = w[valid_mask.values].sum()
-                    return float(np.dot(w, vals) / w_valid) if w_valid > 1e-9 else None
-
-                port_sharpe  = _wtd_ratio("Sharpe_5Y", "Sharpe_10Y", "Sharpe_3Y")
-                port_sortino = _wtd_ratio("Sortino_5Y", "Sortino_10Y", "Sortino_3Y")
-                port_calmar  = (wtd_ret / abs(wtd_dd)) if (wtd_dd and abs(wtd_dd) > 1e-9) else None
-
-                summary_row = {c: "" for c in df.columns}
-                summary_row.update({
-                    "Fund Type":       "PORTFOLIO TOTAL",
-                    "Allocation_L":    round(total_alloc_final, 2),
-                })
-                if wtd_ret is not None:
-                    summary_row["Worst_Exp_Ret_%"] = round(wtd_ret, 4)
-                if wtd_std is not None:
-                    summary_row["Std_Dev_used"]    = round(wtd_std, 4)
-                if wtd_dd is not None:
-                    summary_row["Max_DD_used"]     = round(wtd_dd, 4)
-                if port_sharpe is not None:
-                    summary_row["Port_Sharpe"]     = round(port_sharpe, 4)
-                if port_sortino is not None:
-                    summary_row["Port_Sortino"]    = round(port_sortino, 4)
-                if port_calmar is not None:
-                    summary_row["Port_Calmar"]     = round(port_calmar, 4)
-                df = pd.concat([df, pd.DataFrame([summary_row])],
-                               ignore_index=True)
-
-            df.to_csv(csv_path, index=False, encoding="utf-8-sig")
-            self._log(f"  CSV updated: {csv_path.name}")
+            shutil.copyfile(better, self._result_paths[k - 1][1])
+            self._log(f"  {sa['chunk_label']}: changed to the better mix.")
             applied += 1
 
         if applied:
@@ -5235,6 +5075,9 @@ class AllocateCapitalDialog(QDialog):
             count=1,
             flags=re.DOTALL,
         )
+        # What was suggested has been done
+        patched = re.sub(r"(const\s+SUB\s*=\s*)\[.*?\]\s*;", r"\1[];", patched,
+                         count=1, flags=re.DOTALL)
         if patched != html_text:
             viz_path.write_text(patched, encoding="utf-8")
             self._log("  Viz HTML updated with new chunk stats.")
