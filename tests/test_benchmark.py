@@ -36,6 +36,11 @@ from swp_planner.funddata import get_funds_data as G
      "hybrid"),
     ("Other Scheme - FoF Overseas", "Franklin U.S. Opportunities FoF",
      "equity"),
+    ("Other Scheme - FoF Overseas",
+     "Invesco India Invesco Global Equity Income Fund of Fund", "equity"),
+    ("Other Scheme - FoF Domestic", "HDFC Income Plus Arbitrage Active FOF",
+     "debt"),
+    ("Other Scheme - FoF Domestic", "ABC Equity Savings Hybrid FOF", "hybrid"),
 ])
 def test_the_benchmark_follows_the_category(fund_type, name, kind):
     assert G.benchmark_kind(fund_type, name) == kind

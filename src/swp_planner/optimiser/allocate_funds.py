@@ -251,10 +251,12 @@ def load_and_filter(csv_path: str, min_history_months: int,
     print(f"  Input CSV: {Path(csv_path).resolve()}")
     df.columns = [c.strip() for c in df.columns]
 
-    if category_quality:
-        # Before any filter, so that a fund's standing does not depend on which
-        # others the plan happens to exclude.
-        df["_category_quality"] = sharpe_percentiles(df.to_dict("records"))
+    # Before any filter, so that a fund's standing does not depend on which
+    # others the plan happens to exclude.
+    df["standing"] = sharpe_percentiles(df.to_dict("records"))
+    if "Forward_Model" in df.columns:
+        from swp_planner.funddata.fund_kind import model_of_row
+        df["Forward_Model"] = [model_of_row(r) for r in df.to_dict("records")]
 
     # History filter
     df = df[df["History_Months"] >= min_history_months].copy()
@@ -367,7 +369,7 @@ def load_and_filter(csv_path: str, min_history_months: int,
     # Fill any remaining NaN with 0 (no quality bonus for funds with no ratio)
     df["adj_quality"] = df["adj_quality"].fillna(0.0)
     if category_quality:
-        df["adj_quality"] = df.pop("_category_quality")
+        df["adj_quality"] = df["standing"]
         df["risk_discount"] = 1.0 - QUALITY_RISK_DISCOUNT * df["adj_quality"]
         print("  Quality: Sharpe percentile within category")
 

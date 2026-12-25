@@ -386,6 +386,82 @@ def test_an_equity_floor_is_kept(metrics, tmp_path):
     assert r["weights"][d["Fund Type"].str.contains("Arbitrage")].sum() >= .3 - 1e-6
 
 
+# ── The two rules that need no figures ────────────────────────────────────────
+
+def universe(risks, scale=1.0):
+    """Funds of five kinds; risks: {kind: (return, volatility, fall)}."""
+    from swp_planner.optimiser import best_mix as B
+    rows = [dict(row(f"{k}{i} Fund", k, (r + .02 * i) / 100,
+                     v * scale * (1 + .01 * i) / 100, d * scale / 100),
+                 adj_ret=(r + .02 * i) / 100, adj_std=v * scale / 100,
+                 adj_dd=-d * scale / 100)
+            for k, (r, v, d) in risks.items() for i in range(6)]
+    return B, B._Universe(pd.DataFrame(rows), A._is_equity)
+
+
+KINDS = {"Cash": (6.0, .6, .1), "Bond": (6.6, 1.2, .5), "Credit": (7.0, 1.6, .9),
+         "Equity": (10.8, 17.0, 35.0), "Coin": (25.0, 60.0, 75.0)}
+
+
+def shares_of_risk(u, x):
+    of = {i: w * (u.std[i] + u.fall[i]) for i, w in x.items()}
+    return [v / sum(of.values()) for v in of.values()]
+
+
+def test_no_fund_carries_more_than_its_share_of_the_risk():
+    B, u = universe(KINDS)
+    c = A._ChunkProxy(period(1, 30, 7.2, max_per_fund=8, max_per_amc=100))
+    x, _ = B.least_risk(u, c, 7.2)
+    assert max(shares_of_risk(u, x)) <= .16 + 1e-6
+    assert not any("Coin" in u.names[i] for i in x)
+    # The rule is what does it
+    at_most, B.SHARE = B.SHARE, 100.0
+    try:
+        free, _ = B.least_risk(u, c, 7.2)
+    finally:
+        B.SHARE = at_most
+    assert max(shares_of_risk(u, free)) > .16
+
+
+@pytest.mark.parametrize("scale", [10.0, 40.0])
+def test_the_rule_is_the_same_for_calm_and_for_wild_funds(scale):
+    debt = {k: KINDS[k] for k in ("Cash", "Bond", "Credit")}
+    c = A._ChunkProxy(period(1, 30, 6.7, max_per_fund=8, max_per_amc=100))
+    B, u = universe(debt)
+    x, _ = B.least_risk(u, c, 6.7)
+    _, wild = universe(debt, scale)
+    y, _ = B.least_risk(wild, c, 6.7)
+    assert B._at(y, wild.std) == pytest.approx(scale * B._at(x, u.std), rel=.01)
+
+
+def test_a_mix_of_risky_funds_alone_is_not_refused():
+    B, u = universe({"Equity": (10.8, 17.0, 35.0), "Gold": (9.0, 15.0, 20.0),
+                     "Coin": (25.0, 60.0, 75.0)})
+    c = A._ChunkProxy(period(1, 30, 12.0, max_per_fund=8, max_per_amc=100))
+    x, _ = B.least_risk(u, c, 12.0)
+    assert max(shares_of_risk(u, x)) <= .16 + 1e-6
+    assert any("Coin" in u.names[i] for i in x)
+
+
+def test_a_fund_is_judged_against_its_own_kind():
+    from swp_planner.optimiser.best_mix import good_of_its_kind
+    df = pd.DataFrame({"Sharpe_10Y": [.6, .4, -.1, None], "Sharpe_5Y": .5,
+                       "standing": [.5, .4, .9, .8], "Fund Type": "Equity",
+                       "adj_std": .17, "adj_dd": -.35})
+    # An equity fund's .6 passes; the third earned less than the risk-free rate
+    assert good_of_its_kind(df).tolist() == [True, False, False, True]
+
+
+@pytest.mark.parametrize("scale", [1, 10, 60])
+def test_an_odd_one_in_its_category_is_left_out(scale):
+    from swp_planner.optimiser.best_mix import good_of_its_kind
+    df = pd.DataFrame({
+        "Sharpe_10Y": 1.0, "standing": .6, "Fund Type": "Any",
+        "adj_std": [scale * x / 1000 for x in (6, 6, 7, 7, 8, 8, 9, 25, 7)],
+        "adj_dd": [scale * x / -1000 for x in (0, 0, 0, 0, 0, 1, 9, 0, 30)]})
+    assert good_of_its_kind(df).tolist() == [True] * 7 + [False, False]
+
+
 # ── The window ────────────────────────────────────────────────────────────────
 
 def years(d, *pairs):

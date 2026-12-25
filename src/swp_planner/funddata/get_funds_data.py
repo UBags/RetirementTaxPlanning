@@ -93,9 +93,9 @@ from tqdm import tqdm
 
 from swp_planner.config.chunk_defaults import TROUGH_WEIGHTS, low_high_column
 from swp_planner.core import forward_return
-from swp_planner.fund_filters.maturity import maturity
 from swp_planner.funddata import nav_adjust
 from swp_planner.funddata.amfi_format import canonical_category, split_nav_line
+from swp_planner.funddata.fund_kind import benchmark_kind, forward_model
 from swp_planner.funddata.fund_list import rows_from_db
 from swp_planner.ingest.nav_store import NavReader, default_dsn
 from swp_planner.paths import FUNDS_DIR, LOGS_DIR, ensure_parent
@@ -280,48 +280,11 @@ CATEGORY_KEYWORDS = {
     "Arbitrage":                    ["arbitrage"],
 }
 
-# ── Which benchmark a fund is measured against ────────────────────────────────
-# The short names are those of hand-made fund lists; AMFI's own categories read
-# "Equity Scheme - Large Cap Fund".
-EQUITY_TYPES   = {"equity", "growth", "elss"}
-HYBRID_TYPES   = {
-    "hybrid", "dynamic asset allocation", "multi asset allocation",
-    "aggressive hybrid", "conservative hybrid",
-    "retirement solutions", "equity savings", "arbitrage",
-}
-# "Other Scheme" (index funds, ETFs, funds of funds) says nothing about what is
-# held; the fund's name does.
-_DEBT_NAME = re.compile(
-    r"\b(sdl|g-?sec|gilt|bond|debt|crisil|ibx|aaa|t-?bill|treasury|liquid"
-    r"|overnight|money market|income|duration|1d rate|gold|silver)", re.I)
-_HYBRID_NAME = re.compile(
-    r"hybrid|asset allocat|multi[- ]?asset|balanced|conservative|moderate"
-    r"|aggressive|retirement|arbitrage", re.I)
-
-
 def pays_stt(fund_type: str, fund_name: str = "") -> bool:
     """Arbitrage funds and "income plus arbitrage" funds of funds."""
     t = str(canonical_category(fund_type) or "").strip().lower()
     return (t in STT_HIT_TYPES or t.startswith("hybrid scheme - arbitrage")
             or (t.startswith("other scheme") and "arbitrage" in fund_name.lower()))
-
-
-def benchmark_kind(fund_type: str, fund_name: str = "") -> str:
-    """"equity" (Nifty 50), "hybrid" (65% Nifty, 35% debt index) or "debt".
-
-    Gold and silver funds have no fitting benchmark here and stay on "debt".
-    """
-    t = str(canonical_category(fund_type) or "").strip().lower()
-    if t in EQUITY_TYPES or t.startswith("equity scheme"):
-        return "equity"
-    if t in HYBRID_TYPES or t.startswith(("hybrid scheme", "solution oriented")):
-        return "hybrid"
-    if t.startswith("other scheme"):
-        text = f"{t} {fund_name}"
-        if _DEBT_NAME.search(text) or maturity(fund_name):
-            return "debt"
-        return "hybrid" if _HYBRID_NAME.search(text) else "equity"
-    return "debt"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # LOGGING
@@ -1995,16 +1958,6 @@ def _metrics_for_window(
     }
 
 
-def _forward_model(fund_type: str, fund_name: str) -> str:
-    """Debt funds follow the rate cycle; the rest grow. Gold and silver are on
-    the debt benchmark for want of a better one, but have no rate cycle."""
-    kind = benchmark_kind(fund_type, fund_name)
-    if kind != "debt":
-        return kind
-    metal = re.search(r"\b(gold|silver)\b", f"{fund_type} {fund_name}", re.I)
-    return forward_return.HYBRID if metal else forward_return.CYCLE
-
-
 def _long_term(nav: pd.Series, rolling: dict) -> float:
     """The lowest of the return since inception and the average 5, 7 and
     10-year rolling returns; blank under five years."""
@@ -2145,7 +2098,7 @@ def compute_metrics(eom: pd.DataFrame, fund_type: str,
 
     # What core/forward_return.py needs.
     cycle = rolling["3Y"].get("_cycle") or {}
-    out["Forward_Model"]      = _forward_model(fund_type, fund_name)
+    out["Forward_Model"]      = forward_model(fund_type, fund_name)
     out["Cycle_Low_3Y"]       = _r(cycle.get("low"))
     out["Cycle_High_3Y"]      = _r(cycle.get("high"))
     out["Now_CAGR_3Y"]        = _r(cycle.get("now"))

@@ -1337,6 +1337,8 @@ class AppState:
         Returns the number of funds updated.
         """
         import csv as _csv
+
+        from swp_planner.funddata.fund_kind import model_of_row
         # Read CSV into a name->row dict
         metrics_map: dict = {}
         with open(csv_path, "r", encoding="utf-8") as f:
@@ -1401,7 +1403,7 @@ class AppState:
                               ("trough_peak_cagr", "Trough_Peak_CAGR_3Y")):
                 v = _f(col)
                 setattr(fund, attr, v * 100 if v is not None else None)
-            fund.forward_model = (row.get("Forward_Model") or "").strip() or None
+            fund.forward_model = model_of_row(row) or None
             for attr, col in (("cycle_low", "Cycle_Low_3Y"),
                               ("cycle_high", "Cycle_High_3Y"),
                               ("now_cagr_3", "Now_CAGR_3Y"),

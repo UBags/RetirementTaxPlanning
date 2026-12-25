@@ -19,6 +19,21 @@ risk that earns nothing, and anything tighter has no solution. So:
 4. Within all of those, choose the mixes of all the periods together so that
    the least money has to move from fund to fund between them.
 
+Two rules hold throughout. Neither names a figure for volatility or worst fall,
+because no figure suits debt, equity and gold alike: a Sharpe ratio above 1 is
+usual for a money market fund, and no equity fund here has it over ten years.
+
+* Against its own kind: a fund must have beaten the risk-free rate, and a debt
+  or hybrid fund must be in the better half of its AMFI category by Sharpe
+  ratio. Equity funds are not ranked: what did best has not gone on doing so.
+  Nor may its volatility or worst fall be over OUTLIER times the median of its
+  category.
+* Against the rest of the mix: no fund may carry more than SHARE times its
+  fair share of the risk, fair being the most that may be put in one fund.
+  With 8% a fund, that is 16% of all volatility and worst fall. A few percent
+  of an equity fund can carry a third of a debt mix's risk, and is cut back or
+  left out; in a mix of equity funds it is one among equals.
+
 Volatility and worst fall are weighted averages of the funds' own figures. As
 funds do not all fall on the same day this overstates both, and errs on the
 safe side. It needs no covariances, which are the part of such a calculation
@@ -34,6 +49,10 @@ import pandas as pd
 
 #: In percentage points: what counts as no more risk, to the solver
 SAME = 0.005
+#: See above
+SHARE = 2.0
+BETTER_HALF = 0.5
+OUTLIER = 3.0
 LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
 
 
@@ -50,6 +69,7 @@ class _Universe:
             _counted_risk,
             _latest_risk,
         )
+        df = df[good_of_its_kind(df)]
         std, fall = _latest_risk(df)
         self.names = dict(zip(df.index, df["Fund Name"].astype(str)))
         self.ret = (df["adj_ret"] * 100).to_dict()
@@ -63,6 +83,26 @@ class _Universe:
         self.types = [list(i) for i in df.groupby("Fund Type").groups.values()]
         self.houses = [list(i) for i in df.groupby(house).groups.values()]
         self.equity = [i for i in df.index if is_equity(str(df.at[i, "Fund Type"]))]
+
+
+def good_of_its_kind(df: pd.DataFrame) -> pd.Series:
+    """Which funds pass the first of the two rules at the top."""
+    from swp_planner.fund_filters.fund_score import MIN_PEERS
+    from swp_planner.optimiser.allocate_funds import _latest_risk
+    had = [c for c in ("Sharpe_10Y", "Sharpe_5Y", "Sharpe_3Y") if c in df]
+    if not had or "standing" not in df:
+        return pd.Series(True, index=df.index)
+    sharpe = df[had].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
+    kind = df["Fund Type"].astype(str)
+    few = kind.map(kind.value_counts()) < MIN_PEERS
+    kind = kind.where(~few, kind.str.split(" - ").str[0])
+    std, fall = _latest_risk(df)
+    usual_std = std.groupby(kind).transform("median")
+    # Most money market funds have never fallen, and three times nothing is
+    # nothing: a fall is not odd while it is in line with usual volatility.
+    usual_fall = fall.groupby(kind).transform("median").clip(lower=usual_std)
+    return ((sharpe > 0) & (df["standing"] >= BETTER_HALF)
+            & (std <= OUTLIER * usual_std) & (fall <= OUTLIER * usual_fall))
 
 
 def _shares(prob, u: _Universe, c, tag: str = "", only=None):
@@ -82,6 +122,11 @@ def _shares(prob, u: _Universe, c, tag: str = "", only=None):
                 prob += pulp.lpSum(w[i] for i in g if i in w) <= cap
     if c.min_equity_frac > 0:
         prob += pulp.lpSum(w[i] for i in u.equity if i in w) >= c.min_equity_frac
+    if SHARE * c.max_per_fund < 1:
+        risk = pulp.LpVariable(f"risk{tag}", 0)
+        prob += risk == _total(w, u.std) + _total(w, u.fall)
+        for i in funds:
+            prob += w[i] * (u.std[i] + u.fall[i]) <= SHARE * c.max_per_fund * risk
     return w, z
 
 
