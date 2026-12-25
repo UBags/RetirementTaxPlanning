@@ -319,3 +319,158 @@ def test_a_plan_saved_with_the_old_settings_runs_the_one_way_there_is(
     from swp_planner.optimiser import allocate_funds as opt
     text = open(opt.__file__, encoding="utf-8").read()
     assert all(f'"{x}"' in text for x in cmd if x.startswith("--"))
+
+
+# ── The limits worked out from the return ─────────────────────────────────────
+
+def auto(metrics, tmp_path, *chunks):
+    return A.allocate_chunks(str(metrics), list(chunks), 100.0,
+                             str(tmp_path / "out"), pulp_commonality=True,
+                             category_quality=False, min_credit=0,
+                             auto_risk=True)
+
+
+def risks(r):
+    std, dd = A._latest_risk(r["df_input"])
+    w, held = r["weights"], r["weights"] > 1e-4
+    return (w @ std * 100, w @ dd * 100, std[held].max() * 100,
+            dd[held].max() * 100)
+
+
+def test_the_limits_found_are_as_tight_as_they_can_be(metrics, tmp_path):
+    chunk = period(1, 30, 7.1, max_std_dev=.01, max_dd=.01, **LOOSE)
+    r, = auto(metrics, tmp_path, chunk)     # what was in the four is not read
+    assert r["success"], r["error"]
+    found = [chunk[k] for k in ("max_std_dev", "max_dd", "max_fund_std",
+                                "max_fund_dd")]
+    for limit, has in zip(found, risks(r), strict=True):
+        assert has <= limit + 1e-9 and limit - has < .0101
+    w, d = r["weights"], r["df_input"]
+    assert w.sum() == pytest.approx(1) and w @ d["adj_ret"] >= .071 - 1e-6
+    assert w.max() <= .12 + 1e-6 and w[w > 1e-4].min() >= .02 - 1e-6
+    assert d.assign(w=w).groupby("Fund Type")["w"].sum().max() <= .45 + 1e-6
+    # They can be set by hand and met; no mix has less of both
+    again, = allocate(metrics, tmp_path, dict(chunk))
+    assert again["success"], again["error"]
+    less, = allocate(metrics, tmp_path, dict(
+        chunk, max_std_dev=found[0] - .03, max_dd=found[1] - .03))
+    assert not less["success"]
+
+
+def test_periods_are_chosen_together(metrics, tmp_path):
+    chunks = [period(1, 10, 7.1), period(11, 20, 6.9), period(21, 30, 6.7)]
+    one = [auto(metrics, tmp_path, dict(c))[0] for c in chunks]
+    all3 = auto(metrics, tmp_path, *chunks)
+    assert [r["success"] for r in all3] == [True] * 3
+
+    def moved(rs):
+        ws = [r["weights"] for r in rs]
+        return sum((b - a).clip(0).sum() for a, b in zip(ws, ws[1:]))
+    assert moved(all3) <= moved(one) + 1e-6
+    for a, b in zip(one, all3, strict=True):        # and at no more risk
+        assert all(y <= x + .011 for x, y in zip(risks(a), risks(b), strict=True))
+
+
+def test_a_return_out_of_reach_leaves_the_other_periods_alone(
+        metrics, tmp_path, capsys):
+    a, b = auto(metrics, tmp_path, period(1, 15, 9.0), period(16, 30, 6.6))
+    assert "at most" in a["error"] and "9.00%" in a["error"] and b["success"]
+    said = capsys.readouterr().out
+    assert "What a higher or lower return costs" in said
+    assert "6.60" in said and "<- Years 16-30" in said
+
+
+def test_an_equity_floor_is_kept(metrics, tmp_path):
+    r, = auto(metrics, tmp_path, period(1, 30, 6.6, min_equity_frac=30))
+    d = r["df_input"]
+    assert r["weights"][d["Fund Type"].str.contains("Arbitrage")].sum() >= .3 - 1e-6
+
+
+# ── The window ────────────────────────────────────────────────────────────────
+
+def years(d, *pairs):
+    d.chunk_table.set_data([period(a, b, 7.0) for a, b in pairs])
+    d.chunk_table.chunks_changed.emit()
+
+
+def test_run_needs_the_years_covered_once(qtbot, tmp_path):
+    d = dialog(qtbot, tmp_path, None)
+    assert d.btn_run.isEnabled() and not d.lbl_years.text()
+    for pairs, says in (([(1, 10), (13, 30)], "Years 11-12 are not covered"),
+                        ([(1, 10), (11, 25)], "Years 26-30 are not covered"),
+                        ([(2, 30)], "Year 1 is not covered"),
+                        ([(1, 10), (10, 30)], "Year 10 is in more than one"),
+                        ([(1, 40)], "the plan has years 1-30"),
+                        ([(16, 30), (1, 15)], "out of order"),
+                        ([(20, 1)], "after Year To"),
+                        ([], "at least one period"),
+                        ([(k, k + 4) for k in range(1, 30, 5)], "At most 5")):
+        years(d, *pairs)
+        assert says in d.lbl_years.text() and not d.btn_run.isEnabled()
+        assert d._flash.isActive()
+    before = d.lbl_years.styleSheet()
+    d._blink()
+    assert d.lbl_years.styleSheet() != before
+    years(d, (1, 12), (13, 30))
+    assert d.btn_run.isEnabled() and not d.lbl_years.text()
+    assert not d._flash.isActive()
+
+
+def test_every_cell_of_a_copied_plan_can_be_edited(qtbot, tmp_path):
+    from PySide6.QtCore import Qt
+
+    from swp_planner.core.models import default_state
+    from swp_planner.gui import main as gui
+    source, mine = default_state(), default_state()
+    source.allocation_params = {
+        "fund_limits_set": True, "auto_risk": False,
+        "chunks": [period(1, 15, 7.2), period(16, 30, 6.8)]}
+    path = tmp_path / "m.csv"
+    path.write_text("Fund Name\n")
+    d = gui.AllocateCapitalDialog(path, tmp_path, mine,
+                                  all_scenarios=[source, mine],
+                                  active_scenario_idx=1)
+    qtbot.addWidget(d)
+    d._cmb_copy.setCurrentIndex(1)
+    t = d.chunk_table.table
+    can = lambda r, c: bool(  # noqa: E731
+        t.item(r, c).flags() & Qt.ItemFlag.ItemIsEditable)
+    assert t.rowCount() == 2 and not d.chk_auto.isChecked()
+    assert all(can(r, c) for r in range(2) for c in range(t.columnCount()))
+    t.item(0, 1).setText("10")
+    assert "Years 11-15 are not covered" in d.lbl_years.text()
+    assert not d.btn_run.isEnabled()
+    t.item(1, 0).setText("eleven")                  # not a number: no change
+    assert t.item(1, 0).text() == "16"
+    t.item(1, 0).setText("11")
+    assert d.btn_run.isEnabled()
+    assert source.allocation_params["chunks"][0]["year_to"] == 15
+    # Ticked, only the four that are worked out are greyed
+    d.chk_auto.setChecked(True)
+    grey = {t.horizontalHeaderItem(c).text() for c in range(t.columnCount())
+            if not can(0, c)}
+    assert grey == {"Vol%≤", "Fall%≤", "FStd%≤", "FDD%≤"}
+
+
+def test_the_limits_found_come_back_to_the_table(qtbot, tmp_path, monkeypatch):
+    import json
+
+    from PySide6.QtWidgets import QMessageBox
+
+    from swp_planner.gui import main as gui
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: None)
+    ran = []
+    monkeypatch.setattr(gui._SubprocessWorker, "start",
+                        lambda self: ran.append(self._cmd))
+    d = dialog(qtbot, tmp_path, {"mode": "coarse", "chunks": [OLD]})
+    d._run()
+    assert "--auto-risk" in ran[0] and not d.btn_run.isEnabled()
+    assert not d.chunk_table.isEnabled()
+    d._run_file.write_text(json.dumps([dict(OLD, max_std_dev=1.23)]))
+    d._on_finished(0, "")
+    assert d.chunk_table.get_data()[0]["max_std_dev"] == 1.23
+    assert d.state.allocation_params["chunks"][0]["max_std_dev"] == 1.23
+    assert d.chunk_table.isEnabled() and d.btn_run.isEnabled()
+    d.chk_auto.setChecked(False)
+    d._run()
+    assert "--auto-risk" not in ran[1]

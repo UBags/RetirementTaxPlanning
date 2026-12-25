@@ -1882,8 +1882,13 @@ def allocate_chunks(
     min_credit:        float = None,     # None = as the configuration says
     conservative_36m:  bool  = False,    # see load_and_filter
     trough_weight:     float = TROUGH_WEIGHT,  # see load_and_filter
+    auto_risk:         bool  = False,    # work out the limits on risk
 ) -> list:
     """
+    With auto_risk the four limits on risk in each chunk (LIMITS in
+    best_mix.py) are not read but worked out, and written into the chunk. The
+    rest of this describes a run without it.
+
     Multi-chunk portfolio allocation using the generate-and-select approach:
 
     1. Load the fund universe from the CSV.
@@ -1968,7 +1973,20 @@ def allocate_chunks(
     print(sep)
 
     # ── Pass 1: Generate candidates per chunk ────────────────────────────
-    if pulp_commonality:
+    errors = {}
+    if auto_risk:
+        from swp_planner.optimiser.best_mix import best_mixes
+        print("\n─── Least risk for the return asked for ───", flush=True)
+        for i, got in enumerate(best_mixes(proxies, df, _is_equity)):
+            if "error" in got:
+                errors[i] = got["error"]
+                continue
+            proxies[i].target_weights = got["weights"]
+            chunks[i].update(got["limits"])
+            for name, value in got["limits"].items():
+                setattr(proxies[i], name, value / 100.0)
+        all_candidates = []
+    elif pulp_commonality:
         # Auto-compute portfolios-per-chunk from N if not explicitly set
         n_chunks = len(proxies)
         if pulp_max_portfolios <= 0:
@@ -2014,7 +2032,9 @@ def allocate_chunks(
         )
 
     # ── Pass 2: Score cross-chunk combinations ────────────────────────────
-    if len(chunks) > 1:
+    if auto_risk:
+        pass                    # chosen together already
+    elif len(chunks) > 1:
         if pulp_commonality:
             # Use the target-distribution fitness scorer
             print("\n─── Pass 2: PuLP Commonality Combination Scoring ───")
@@ -2104,7 +2124,8 @@ def allocate_chunks(
         print(sep)
 
         if not proxy.target_weights:
-            why = (_why_no_portfolio(proxy, df) if pulp_commonality
+            why = (errors[idx] if idx in errors
+                   else _why_no_portfolio(proxy, df) if pulp_commonality
                    else "no feasible portfolio found.")
             msg = f"Years {chunk['year_from']}-{chunk['year_to']}: {why}"
             print(f"  ✗  {msg}")
@@ -4705,6 +4726,13 @@ def select_best_combination(
 #   correlated with std_dev due to the minimisation objective).
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _is_equity(fund_type: str) -> bool:
+    """Whether an AMFI type counts towards Min Eq%: taxed as equity."""
+    t = " ".join(fund_type.lower().split())
+    return any(k in t for k in ("equity scheme", "arbitrage",
+                                "aggressive hybrid", "other etf", "index fund"))
+
+
 def _latest_risk(df: pd.DataFrame) -> tuple:
     """Each fund's volatility and worst fall as the app shows them: the larger
     of the latest 3, 5 and 10-year figures, both positive. The adj_ columns
@@ -4944,11 +4972,6 @@ def run_pulp_commonality_walk(
         # tax_category() logic — the CSV stores raw AMFI strings like
         # "Hybrid Scheme - Arbitrage Fund", NOT the bare string "equity".
         # Using .lower() == "equity" would always produce an empty list.
-        import re as _re
-        def _is_equity(ft: str) -> bool:
-            t = _re.sub(r"\s+", " ", ft.lower().strip())
-            return any(k in t for k in ("equity scheme", "arbitrage",
-                                        "aggressive hybrid", "other etf")) or                    "index fund" in t
         _equity_idx = [i for i in funds if _is_equity(str(df.loc[i, "Fund Type"]))]
 
         _emit(f"\n  [PuLP-CW] Chunk {chunk_idx + 1} "
@@ -5751,6 +5774,9 @@ def main():
     parser.add_argument("--pulp-commonality",  action="store_true", default=False,
                         help="Use PuLP commonality-optimising walk (minimise std_dev, "
                              "maximise cross-chunk fund overlap)")
+    parser.add_argument("--auto-risk", action="store_true",
+                        help="Work out the limits on volatility and worst fall "
+                             "of each period, and write them to the chunks file")
     parser.add_argument("--pulp-max-portfolios", type=int, default=0,
                         help="Max candidate portfolios per chunk for PuLP walk "
                              "(default: 0 = auto from number of chunks)")
@@ -5832,7 +5858,11 @@ def main():
             min_credit        = args.min_credit,
             conservative_36m  = args.conservative_36m,
             trough_weight     = args.trough_weight,
+            auto_risk         = args.auto_risk,
         )
+        if args.auto_risk:
+            with open(args.chunks_file, "w", encoding="utf-8") as f:
+                json.dump(chunks, f, indent=2)
 
         n_ok   = sum(1 for r in results if r.get("success"))
         n_fail = len(results) - n_ok

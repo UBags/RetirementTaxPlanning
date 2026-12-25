@@ -2,8 +2,10 @@
 # See LICENSE in the project root for license information.
 
 """
-Reusable chunk editor: allows editing year-range chunks with continuity enforcement.
+Table of periods of years. Every cell can be edited; problem() says what is
+wrong with the years.
 """
+import math
 from typing import Callable, List
 
 from PySide6.QtCore import Qt, Signal
@@ -12,8 +14,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QSizePolicy,
     QTableWidget,
@@ -30,7 +30,8 @@ class ChunkTableWidget(QWidget):
     """
     chunks_changed = Signal()
 
-    def __init__(self, columns: list, make_default_chunk: Callable, parent=None):
+    def __init__(self, columns: list, make_default_chunk: Callable, parent=None,
+                 horizon: int = 30):
         """
         columns: list of (key, label, type, min, max, decimals)
           type: 'int' or 'float'
@@ -39,7 +40,9 @@ class ChunkTableWidget(QWidget):
         super().__init__(parent)
         self.columns = columns
         self.make_default_chunk = make_default_chunk
+        self.horizon = horizon
         self._data: List[dict] = []
+        self._locked: set = set()
 
         self._build_ui()
 
@@ -70,16 +73,17 @@ class ChunkTableWidget(QWidget):
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table)
 
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #c0392b; font-size: 11px;")
-        layout.addWidget(self.lbl_status)
-
     def set_data(self, chunks: List[dict]):
         self._data = [dict(c) for c in chunks]
         self._refresh_table()
 
     def get_data(self) -> List[dict]:
         return [dict(c) for c in self._data]
+
+    def set_locked(self, keys):
+        """Show these columns greyed, and not to be edited."""
+        self._locked = set(keys)
+        self._refresh_table()
 
     def _refresh_table(self):
         self.table.blockSignals(True)
@@ -94,31 +98,21 @@ class ChunkTableWidget(QWidget):
         for col_idx, key in enumerate(all_keys):
             val = chunk.get(key, 0)
             item = QTableWidgetItem(str(round(val, 6) if isinstance(val, float) else val))
-            # Lock year_from (except row 0 year_from) based on continuity
-            if key == "year_from" and row_idx > 0:
+            if key in self._locked:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 item.setBackground(QColor("#e8e8e8"))
-            elif key == "year_to" and row_idx < len(self._data) - 1:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                item.setBackground(QColor("#e8e8e8"))
+                item.setForeground(QColor("#666666"))
             self.table.setItem(row_idx, col_idx, item)
 
     def _add_chunk(self):
-        if self._data:
-            last = self._data[-1]
-            new_from = last["year_to"] + 1
-        else:
-            new_from = 1
-        new_to = min(new_from + 4, 30)
-        if new_from > 30:
-            QMessageBox.warning(self, "Limit", "Already covers all 30 years.")
-            return
+        """Add a period after the last. When the years are used up it starts
+        after the end, which problem() then says; edit the years to fit."""
+        new_from = self._data[-1]["year_to"] + 1 if self._data else 1
+        new_to = max(new_from, min(new_from + 4, self.horizon))
         chunk = self.make_default_chunk(new_from, new_to)
-        chunk["year_from"] = new_from
-        chunk["year_to"] = new_to
+        chunk["year_from"], chunk["year_to"] = new_from, new_to
         self._data.append(chunk)
         self._refresh_table()
-        self._validate()
         self.chunks_changed.emit()
 
     def _remove_last(self):
@@ -126,59 +120,51 @@ class ChunkTableWidget(QWidget):
             return
         self._data.pop()
         self.table.removeRow(self.table.rowCount() - 1)
-        self._validate()
         self.chunks_changed.emit()
 
     def _on_item_changed(self, item):
-        row = item.row()
-        col = item.column()
-        all_keys = ["year_from", "year_to"] + [c[0] for c in self.columns]
-        key = all_keys[col]
+        row, col = item.row(), item.column()
+        if row >= len(self._data):
+            return
+        key, whole = ([("year_from", True), ("year_to", True)]
+                      + [(c[0], c[2] == "int") for c in self.columns])[col]
         try:
             val = float(item.text())
+            if not math.isfinite(val):
+                raise ValueError
         except ValueError:
+            # Not a number: put back what was there
+            self.table.blockSignals(True)
+            item.setText(str(self._data[row].get(key, 0)))
+            self.table.blockSignals(False)
             return
-        if key in ("year_from", "year_to"):
-            val = int(val)
-
-        if row < len(self._data):
-            self._data[row][key] = val
-
-            # Enforce continuity: if year_to of row N changes, update year_from of row N+1
-            if key == "year_to" and row + 1 < len(self._data):
-                self._data[row + 1]["year_from"] = val + 1
-                self.table.blockSignals(True)
-                idx = all_keys.index("year_from")
-                self.table.item(row + 1, idx).setText(str(val + 1))
-                self.table.blockSignals(False)
-
-        self._validate()
+        self._data[row][key] = int(val) if whole else val
         self.chunks_changed.emit()
 
-    def _validate(self):
-        errors = []
-        prev_to = 0
-        for i, c in enumerate(self._data):
-            yf, yt = c.get("year_from", 0), c.get("year_to", 0)
-            if yf < 1 or yt > 30:
-                errors.append(f"Row {i+1}: years must be 1-30.")
-            if yt < yf:
-                errors.append(f"Row {i+1}: Year To < Year From.")
-            if i > 0 and yf != prev_to + 1:
-                errors.append(f"Row {i+1}: gap/overlap (expected Year From = {prev_to+1}).")
-            prev_to = yt
+    def problem(self) -> str:
+        """What stops these periods from covering each year of the plan once,
+        in order; "" if nothing does."""
+        if not self._data:
+            return "Add at least one period."
+        last, said = self.horizon, []
 
-        if errors:
-            self.lbl_status.setText(" | ".join(errors))
-        else:
-            covered = set()
-            for c in self._data:
-                covered.update(range(c.get("year_from", 0), c.get("year_to", 0) + 1))
-            missing = [y for y in range(1, 31) if y not in covered]
-            if missing:
-                self.lbl_status.setText(f"Uncovered years: {missing[:5]}{'...' if len(missing)>5 else ''}")
-            else:
-                self.lbl_status.setText("✓ Covers all 30 years")
-                self.lbl_status.setStyleSheet("color: #27ae60; font-size: 11px;")
-                return
-        self.lbl_status.setStyleSheet("color: #c0392b; font-size: 11px;")
+        def years(a, b):
+            return f"Year {a} is" if a == b else f"Years {a}-{b} are"
+        expected = 1
+        for i, c in enumerate(self._data, 1):
+            a, b = int(c.get("year_from", 0)), int(c.get("year_to", 0))
+            if a > b:
+                said.append(f"Row {i}: Year From is after Year To")
+                continue
+            if a < 1 or b > last:
+                said.append(f"Row {i}: the plan has years 1-{last}")
+            if a > expected:
+                said.append(f"{years(expected, min(a - 1, last))} not covered"
+                            if expected <= last else "")
+            elif a < expected:
+                said.append(f"{years(a, min(b, expected - 1))} in more than "
+                            "one row, or the rows are out of order")
+            expected = max(expected, b + 1)
+        if expected <= last:
+            said.append(f"{years(expected, last)} not covered")
+        return "; ".join(dict.fromkeys(x for x in said if x))

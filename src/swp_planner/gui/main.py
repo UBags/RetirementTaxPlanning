@@ -4254,6 +4254,8 @@ class AllocateCapitalDialog(QDialog):
         ("max_fund_std",    "FStd%≤",      "float", 0.0,  10.0,  2),
         ("max_fund_dd",     "FDD%≤",       "float", 0.0,  10.0,  2),
     ]
+    #: Worked out with the box ticked
+    _RISK = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
 
     def __init__(self, metrics_path: Path, output_dir: Path, state,
                  parent=None, all_scenarios=None, active_scenario_idx=0):
@@ -4298,6 +4300,20 @@ class AllocateCapitalDialog(QDialog):
         layout.addLayout(self._chunk_container)
         self.chunk_table = None   # set by _rebuild_chunk_table
 
+        self.chk_auto = QCheckBox(
+            "Find the lowest Vol%, Fall%, FStd% and FDD% for the Min Ret% of "
+            "each period")
+        self.chk_auto.setToolTip(
+            "Ticked: you set the return, and Run Allocation finds the mix that\n"
+            "earns it with the least volatility and worst fall. The four\n"
+            "limits are its results, and appear in the table. The log shows\n"
+            "what a higher or lower return would cost in risk.\n\n"
+            "Not ticked: you set the four limits yourself.")
+        self.chk_auto.setChecked(
+            (state.allocation_params or {}).get("auto_risk", True))
+        self.chk_auto.toggled.connect(self._show_auto)
+        layout.addWidget(self.chk_auto)
+
         # ── History status label ──────────────────────────────────────────────
         # Shows "{n} funds with minimum history of {h} years selected out of {total}"
         # Updated live whenever the chunk table changes (any min_history value edit).
@@ -4309,6 +4325,7 @@ class AllocateCapitalDialog(QDialog):
         self._rebuild_chunk_table()
 
         # ── Copy allocation params from another scenario ──────────────────────
+        self._cmb_copy = None
         if len(self._all_scenarios) > 1:
             from PySide6.QtWidgets import QComboBox
             copy_row = QHBoxLayout()
@@ -4353,10 +4370,18 @@ class AllocateCapitalDialog(QDialog):
         btn_row = QHBoxLayout()
         self.btn_run = QPushButton("▶  Run Allocation")
         self.btn_run.setStyleSheet(
-            "background:#2ecc71;color:white;font-weight:bold;"
-            "padding:6px 20px;border-radius:4px;")
+            "QPushButton{background:#2ecc71;color:white;font-weight:bold;"
+            "padding:6px 20px;border-radius:4px;}"
+            "QPushButton:disabled{background:#cfd8d3;color:#8a9490;}")
         self.btn_run.clicked.connect(self._run)
         btn_row.addWidget(self.btn_run)
+
+        self.lbl_years = QLabel("")
+        self.lbl_years.setWordWrap(True)
+        self._flash = QTimer(self)
+        self._flash.setInterval(500)
+        self._flash.timeout.connect(self._blink)
+        btn_row.addWidget(self.lbl_years, 1)
 
         self.btn_apply_subs = QPushButton("⟳  Apply Substitutions")
         self.btn_apply_subs.setEnabled(False)
@@ -4383,6 +4408,39 @@ class AllocateCapitalDialog(QDialog):
 
         self._worker       = None
         self._result_paths = []
+        self._set_running(False)
+
+    def _set_running(self, on: bool):
+        """While it runs, the periods stay as they were given to it."""
+        self._running = on
+        for w in (self.chunk_table, self.chk_auto, self._cmb_copy):
+            if w is not None:
+                w.setEnabled(not on)
+        self._check_years()
+
+    def _show_auto(self, on: bool):
+        self.chunk_table.set_locked(self._RISK if on else ())
+
+    def _check_years(self):
+        """Run only when the periods cover the plan; flash what is wrong."""
+        if not hasattr(self, "_running"):
+            return                          # still being built
+        said = self.chunk_table.problem()
+        if not said and len(self.chunk_table.get_data()) > 5:
+            said = "At most 5 periods"
+        self.btn_run.setEnabled(not said and not self._running)
+        self.lbl_years.setText(f"\u26a0 {said}" if said else "")
+        self.lbl_years.setStyleSheet("color:#e00000;font-weight:bold;")
+        if said:
+            self._flash.start()
+        else:
+            self._flash.stop()
+
+    def _blink(self):
+        """Between red and a pale red, so that it can always be read."""
+        pale = "#e00000" in self.lbl_years.styleSheet()
+        self.lbl_years.setStyleSheet(
+            f"color:{'#f5b0b0' if pale else '#e00000'};font-weight:bold;")
 
     def _rebuild_chunk_table(self, preserve_data: list = None):
         """Tear down and rebuild the chunk table, with these periods in it."""
@@ -4400,12 +4458,16 @@ class AllocateCapitalDialog(QDialog):
             columns            = self._COLUMNS,
             make_default_chunk = default_fn,
             parent             = self,
+            horizon            = self.state.horizon,
         )
+        if self.chk_auto.isChecked():
+            self.chunk_table.set_locked(self._RISK)
         self.chunk_table.setMinimumHeight(180)
         self._chunk_container.addWidget(self.chunk_table)
 
         # Connect live history-status update
         self.chunk_table.chunks_changed.connect(self._update_history_status)
+        self.chunk_table.chunks_changed.connect(self._check_years)
 
         if preserve_data:
             # Merge old chunk data with new defaults so missing keys get defaults
@@ -4422,6 +4484,7 @@ class AllocateCapitalDialog(QDialog):
 
         # Trigger an initial status update
         self._update_history_status()
+        self._check_years()
 
     def _update_history_status(self):
         """
@@ -4509,6 +4572,7 @@ class AllocateCapitalDialog(QDialog):
             self._cmb_copy.setCurrentIndex(0)
             return
         # Apply the copied params
+        self.chk_auto.setChecked(params.get("auto_risk", True))
         if "chunks" in params:
             self._rebuild_chunk_table(self._chunks_from(params))
         self._cmb_copy.setCurrentIndex(0)
@@ -4556,6 +4620,7 @@ class AllocateCapitalDialog(QDialog):
             "mode":              "coarse",   # Optimize Sticky Portfolio reads it
             "pulp_commonality":  True,
             "fund_limits_set":   True,   # see _chunks_from
+            "auto_risk":         self.chk_auto.isChecked(),
         }
 
         # Persist to state so it survives project save/load
@@ -4588,14 +4653,16 @@ class AllocateCapitalDialog(QDialog):
             "--chunks-file",       chunks_file,
             "--mode",              "coarse",
             "--pulp-commonality",
+            *(["--auto-risk"] if self.chk_auto.isChecked() else []),
             *(["--conservative-36m", "--trough-weight",
                f"{self.state.trough_weight:.2f}"]
               if self.state.conservative_36m else []),
         )
         self._log_start = len(self.log_area.toPlainText())
         self._log(f"\n$ {' '.join(cmd)}\n")
-        self.btn_run.setEnabled(False)
+        self._set_running(True)
         self.btn_ok.setEnabled(False)
+        self._run_file = Path(chunks_file)
 
         signals = _WorkerSignals()
         signals.log_line.connect(self._log)
@@ -4604,8 +4671,24 @@ class AllocateCapitalDialog(QDialog):
         self._worker.setParent(self)  # Tie thread lifecycle to the dialog
         self._worker.start()
 
+    def _take_limits(self):
+        """Put the limits that the run worked out in the table and the plan."""
+        params = self.state.allocation_params or {}
+        if not params.get("auto_risk") or not hasattr(self, "_run_file"):
+            return
+        try:
+            with open(self._run_file, encoding="utf-8") as f:
+                found = json.load(f)
+        except (OSError, ValueError) as exc:
+            self._log(f"  \u26a0 Could not read the limits found: {exc}")
+            return
+        params["chunks"] = found
+        self.chunk_table.set_data(found)
+
     def _on_finished(self, returncode: int, err: str):
-        self.btn_run.setEnabled(True)
+        self._set_running(False)
+        if returncode == 0:
+            self._take_limits()
         summary_path = self.output_dir / "allocation_summary.csv"
 
         if returncode == 0 and summary_path.exists():

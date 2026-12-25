@@ -1,0 +1,261 @@
+# Copyright (c) 2025 Uddipan Bagchi. All rights reserved.
+# See LICENSE in the project root for license information.
+"""best_mix.py -- the least risk that earns the return asked for.
+
+Four of the numbers in Allocate Capital are limits on risk: volatility and
+worst fall, of the whole portfolio and of any one fund. Once a return is asked
+for they are not choices but results: some mix earns it with the least risk,
+and its figures are the tightest limits that can be met. Anything looser is
+risk that earns nothing, and anything tighter has no solution. So:
+
+1. For each period, find the lowest volatility and the lowest worst fall at
+   which the return can be earned, one at a time. Usually no mix has both.
+   Each, with the other's figure there, spans the range worth considering.
+2. Take the mix that gives up the least of either, as a share of its range
+   (compromise programming, Chebyshev distance to the ideal point; the ranges
+   are the payoff table of the epsilon-constraint method). No weights to set.
+3. Without adding to either, make the riskiest single fund as calm as it can
+   be: first its volatility, then its worst fall.
+4. Within all of those, choose the mixes of all the periods together so that
+   the least money has to move from fund to fund between them.
+
+Volatility and worst fall are weighted averages of the funds' own figures. As
+funds do not all fall on the same day this overstates both, and errs on the
+safe side. It needs no covariances, which are the part of such a calculation
+that a few years of returns pin down worst.
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+#: In percentage points: what counts as no more risk, to the solver
+SAME = 0.005
+LIMITS = ("max_std_dev", "max_dd", "max_fund_std", "max_fund_dd")
+
+
+def _up(x: float) -> float:
+    """To two decimals and never below."""
+    return math.ceil(x * 100 - 1e-6) / 100
+
+
+class _Universe:
+    """The funds to choose from, in percent."""
+
+    def __init__(self, df: pd.DataFrame, is_equity):
+        from swp_planner.optimiser.allocate_funds import (
+            _counted_risk,
+            _latest_risk,
+        )
+        std, fall = _latest_risk(df)
+        self.names = dict(zip(df.index, df["Fund Name"].astype(str)))
+        self.ret = (df["adj_ret"] * 100).to_dict()
+        self.std = (std * 100).to_dict()
+        self.fall = (fall * 100).to_dict()
+        # With category quality on, a better fund's volatility counts for less
+        self.counted = (pd.Series(np.asarray(_counted_risk(df, std)),
+                                  index=df.index) * 100).to_dict()
+        house = (df["AMC"].astype(str) if "AMC" in df.columns
+                 else df["Fund Name"].str.split().str[0].str.title())
+        self.types = [list(i) for i in df.groupby("Fund Type").groups.values()]
+        self.houses = [list(i) for i in df.groupby(house).groups.values()]
+        self.equity = [i for i in df.index if is_equity(str(df.at[i, "Fund Type"]))]
+
+
+def _shares(prob, u: _Universe, c, tag: str = "", only=None):
+    """({fund: share}, {fund: whether held}), within the period's limits on
+    concentration. `only`: the funds allowed."""
+    import pulp
+    funds = list(u.names) if only is None else only
+    w = pulp.LpVariable.dicts(f"w{tag}", funds, 0, c.max_per_fund)
+    z = pulp.LpVariable.dicts(f"z{tag}", funds, cat="Binary")
+    prob += pulp.lpSum(w.values()) == 1
+    for i in funds:
+        prob += w[i] >= c.min_per_fund * z[i]
+        prob += w[i] <= c.max_per_fund * z[i]
+    for groups, cap in ((u.types, c.max_per_type), (u.houses, c.max_per_amc)):
+        if cap < 1:
+            for g in groups:
+                prob += pulp.lpSum(w[i] for i in g if i in w) <= cap
+    if c.min_equity_frac > 0:
+        prob += pulp.lpSum(w[i] for i in u.equity if i in w) >= c.min_equity_frac
+    return w, z
+
+
+def _total(w: dict, figure: dict):
+    import pulp
+    return pulp.lpSum(w[i] * figure[i] for i in w)
+
+
+def _solved(prob, seconds: int, gap: float = 1e-5) -> bool:
+    import pulp
+    prob.solve(pulp.PULP_CBC_CMD(msg=0, threads=1, timeLimit=seconds,
+                                 gapRel=gap))
+    return prob.sol_status in (pulp.LpSolutionOptimal,
+                               pulp.LpSolutionIntegerFeasible)
+
+
+def _values(w: dict) -> Dict[int, float]:
+    got = {i: v.varValue or 0.0 for i, v in w.items()}
+    got = {i: v for i, v in got.items() if v > 1e-6}
+    return {i: v / sum(got.values()) for i, v in got.items()}
+
+
+def _find(u: _Universe, c, goal: str, ret: Optional[float] = None,
+          std=None, fall=None, fund_std=None, ranges=None) -> Optional[dict]:
+    """{fund: share} that is best at `goal`, None if there is none. std, fall
+    and fund_std are the most allowed; `ranges` is for the goal "both"."""
+    import pulp
+    p = pulp.LpProblem("Mix", pulp.LpMaximize if goal == "return"
+                       else pulp.LpMinimize)
+    w, z = _shares(p, u, c)
+    vol, dip = _total(w, u.counted), _total(w, u.fall)
+    worst = pulp.LpVariable("worst", 0)
+    if goal == "return":
+        p += _total(w, u.ret)
+    elif goal in ("std", "fall"):
+        # The other one, just enough to choose between equals
+        p += (vol + 1e-4 * dip) if goal == "std" else (dip + 1e-4 * vol)
+    elif goal == "both":
+        p += worst + 1e-4 * (vol + dip)
+        for x, (least, most) in ((vol, ranges[0]), (dip, ranges[1])):
+            p += x - least <= worst * max(most - least, 1e-6)
+    else:
+        p += worst
+        for i in w:
+            p += (u.std if goal == "fund_std" else u.fall)[i] * z[i] <= worst
+    if ret is not None:
+        p += _total(w, u.ret) >= ret
+    if std is not None:
+        p += vol <= std
+    if fall is not None:
+        p += dip <= fall
+    if fund_std is not None:
+        for i in w:
+            if u.std[i] > fund_std:
+                p += z[i] == 0
+    return _values(w) if _solved(p, 30) else None
+
+
+def _at(x: Dict[int, float], figure: dict) -> float:
+    return sum(v * figure[i] for i, v in x.items())
+
+
+def least_risk(u: _Universe, c, ret: float) -> Optional[Tuple[dict, dict]]:
+    """(the mix of steps 1 to 3, what it needs): None if `ret` is too high."""
+    calm = _find(u, c, "std", ret)
+    level = _find(u, c, "fall", ret) if calm else None
+    if not calm or not level:
+        return None
+    x = _find(u, c, "both", ret, ranges=(
+        (_at(calm, u.counted), _at(level, u.counted)),
+        (_at(level, u.fall), _at(calm, u.fall)))) or calm
+    need = dict(std=_at(x, u.counted) + SAME, fall=_at(x, u.fall) + SAME)
+    x = _find(u, c, "fund_std", ret, **need) or x
+    need["fund_std"] = max(u.std[i] for i in x) + 1e-6
+    x = _find(u, c, "fund_fall", ret, **need) or x
+    need["fund_fall"] = max(u.fall[i] for i in x) + 1e-6
+    return x, need
+
+
+def _together(u: _Universe, periods: list, seconds: int = 60) -> Optional[list]:
+    """Step 4: [{fund: share}] for [(period, return, what it needs)]."""
+    import pulp
+    p = pulp.LpProblem("Periods", pulp.LpMinimize)
+    all_w, moved, risk = [], [], []
+    for k, (c, ret, need) in enumerate(periods):
+        funds = [i for i in u.names if u.std[i] <= need["fund_std"]
+                 and u.fall[i] <= need["fund_fall"]]
+        w, _ = _shares(p, u, c, str(k), funds)
+        p += _total(w, u.ret) >= ret
+        p += _total(w, u.counted) <= need["std"]
+        p += _total(w, u.fall) <= need["fall"]
+        risk += [_total(w, u.counted), _total(w, u.fall)]
+        if all_w:
+            before = all_w[-1]
+            for i in w:         # what has to be bought
+                t = pulp.LpVariable(f"t{k}_{i}", 0)
+                p += t >= w[i] - before.get(i, 0)
+                moved.append(t)
+        all_w.append(w)
+    p += pulp.lpSum(moved) + 1e-3 * pulp.lpSum(risk)
+    return [_values(w) for w in all_w] if _solved(p, seconds, 1e-3) else None
+
+
+def trade_off(u: _Universe, c, asked: List[float], best: float) -> List[tuple]:
+    """[(return, volatility, worst fall, riskiest fund's volatility and fall)]
+    from below the lowest return asked for to above the highest: what each
+    step of return costs, under the limits on concentration of `c`."""
+    steps = {round(min(asked) - 0.3 + 0.1 * k, 2)
+             for k in range(round((max(asked) - min(asked)) * 10) + 9)}
+    rows = []
+    for ret in sorted(steps | {round(r, 4) for r in asked}):
+        got = least_risk(u, c, ret) if 0 < ret <= best else None
+        if got:
+            x, _ = got
+            rows.append((ret, _at(x, u.std), _at(x, u.fall),
+                         max(u.std[i] for i in x), max(u.fall[i] for i in x)))
+    return rows
+
+
+def best_mixes(periods: list, df: pd.DataFrame, is_equity,
+               say=print) -> List[dict]:
+    """For each period either {"weights", "limits"} or {"error"}. Limits are
+    in percent, rounded up, under the names in LIMITS."""
+    u = _Universe(df, is_equity)
+    out: List[dict] = [{} for _ in periods]
+    ready, same = [], {}
+    for k, c in enumerate(periods):
+        ret = c.min_return * 100
+        years = f"Years {c.year_from}-{c.year_to}"
+        top = _find(u, c, "return")
+        if top is None:
+            out[k]["error"] = (
+                f"{len(df)} funds are too few to share the money out. Raise "
+                "the most allowed per fund, type or AMC, or lower Min Hist Y or "
+                "Min Eq%.")
+            continue
+        best = _at(top, u.ret)
+        got = least_risk(u, c, ret)
+        if got is None:
+            out[k]["error"] = (
+                f"{ret:.2f}% was asked for, but these funds can return at most "
+                f"{math.floor(best * 100 + 1e-6) / 100:.2f}% a year with this "
+                "much allowed per fund, type and AMC. Lower Min Ret%, or raise "
+                "those.")
+            continue
+        ready.append((k, c, ret, *got))
+        # Periods with the same limits on concentration share one table
+        key = (c.max_per_fund, c.min_per_fund, c.max_per_type,
+               c.max_per_amc, c.min_equity_frac)
+        same.setdefault(key, (c, best, {}))[2].setdefault(
+            round(ret, 4), []).append(years)
+    for c, best, asked in same.values():
+        say("\n  What a higher or lower return costs")
+        say("    Min Ret%    Vol%   Fall%   Riskiest fund: Vol%   Fall%")
+        for r, *x in trade_off(u, c, list(asked), best):
+            mark = f"  <- {', '.join(asked[r])}" if r in asked else ""
+            say(f"    {r:7.2f} {x[0]:7.2f} {x[1]:7.2f} {x[2]:20.2f} "
+                f"{x[3]:7.2f}{mark}")
+    if not ready:
+        return out
+    mixes = (_together(u, [(c, ret, need) for _, c, ret, _, need in ready])
+             if len(ready) > 1 else None) or [x for *_, x, _ in ready]
+    say("")
+    before = None
+    for (k, c, *_), x in zip(ready, mixes, strict=True):
+        found = (_at(x, u.std), _at(x, u.fall),
+                 max(u.std[i] for i in x), max(u.fall[i] for i in x))
+        out[k]["weights"] = {u.names[i]: v for i, v in x.items()}
+        out[k]["limits"] = dict(zip(LIMITS, map(_up, found), strict=True))
+        moves = "" if before is None else (
+            f"; {100 * sum(max(0.0, v - before.get(i, 0)) for i, v in x.items()):.0f}%"
+            " of the money changes funds from the period before")
+        say(f"  Years {c.year_from}-{c.year_to}: {len(x)} funds, return "
+            f"{_at(x, u.ret):.2f}%, volatility {found[0]:.2f}%, worst fall "
+            f"{found[1]:.2f}%{moves}")
+        before = x
+    return out
