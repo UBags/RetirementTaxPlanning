@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 from swp_planner.book import ledger, store
 from swp_planner.book.ledger import BUY, SELL, Entry, LedgerError
 from swp_planner.book.navs import Navs
+from swp_planner.book.simulate import navs_of
 from swp_planner.core.models import AppState
 
 PURSES = {"personal": "Personal", "huf": "HUF"}
@@ -75,7 +76,7 @@ def _qdate(d: dt.date) -> QDate:
     return QDate(d.year, d.month, d.day)
 
 
-def _table(headings) -> QTableWidget:
+def _table(headings, wide: str = "Fund") -> QTableWidget:
     t = QTableWidget(0, len(headings))
     t.setHorizontalHeaderLabels(headings)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -84,7 +85,7 @@ def _table(headings) -> QTableWidget:
     t.horizontalHeader().setSectionResizeMode(
         QHeaderView.ResizeMode.ResizeToContents)
     t.horizontalHeader().setSectionResizeMode(
-        headings.index("Fund"), QHeaderView.ResizeMode.Stretch)
+        headings.index(wide), QHeaderView.ResizeMode.Stretch)
     t.verticalHeader().hide()
     return t
 
@@ -388,9 +389,17 @@ class BookDialog(QDialog):
         self.l_date = QLabel()
         self.b_date = QPushButton("Move Date...")
         self.b_date.clicked.connect(self._move)
+        self.b_market = QPushButton("Market...")
+        self.b_market.setToolTip("Let prices fall, earn less, or go up and down")
+        self.b_market.clicked.connect(self._market)
+        self.b_run = QPushButton("Run Ahead...")
+        self.b_run.setToolTip("Live through months or years in one go")
+        self.b_run.clicked.connect(self._run_ahead)
         for w in (QLabel("Book:"), self.w_book, self.b_new, self.b_delete):
             top.addWidget(w)
         top.addStretch()
+        top.addWidget(self.b_market)
+        top.addWidget(self.b_run)
         top.addWidget(self.l_date)
         top.addWidget(self.b_date)
         layout.addLayout(top)
@@ -410,12 +419,18 @@ class BookDialog(QDialog):
                 (QPushButton("Outlook..."), self._outlook,
                  "What the money that is expected, but not certain, would "
                  "change."),
+                (QPushButton("Tax Year..."), self._tax_year,
+                 "Other income as received, gains so far, what is still "
+                 "tax-free,\nadvance tax, and closing a year that is over."),
                 (self.b_check, self._check,
                  "Whether your income lasts, given what is held now, and if not, "
                  "what would.\nNothing is changed unless you say so."),
                 (QPushButton("Emergency Withdrawal..."), self._emergency,
                  "What to sell for cash beyond the planned income, and what it "
-                 "costs.")):
+                 "costs."),
+                (QPushButton("Stress Test..."), self._stress,
+                 "How the plan does from here if things go worse than it "
+                 "expects.")):
             b.setToolTip(tip)
             b.clicked.connect(lambda _=False, slot=slot: slot())
             row.addWidget(b)
@@ -547,15 +562,14 @@ class BookDialog(QDialog):
     def _refresh(self, *_):
         b, today = self.book, self.book.today
         test = b.is_test
-        for w in (self.b_delete, self.b_date, self.b_all):
+        for w in (self.b_delete, self.b_date, self.b_all, self.b_market,
+                  self.b_run):
             w.setVisible(test)
         self.l_date.setText(f"<b>{today:%d %b %Y}</b>" + (
             "  <span style='color:#b9770e'>(test date)</span>" if test else ""))
         plans = b.plans()
         entries = b.entries()
-        self.navs = Navs(self.conn, [
-            AppState.from_dict(b.plan_state(p.id)) for p in plans[::-1]
-            ] if test else [])
+        self.navs = navs_of(b)
         self.l_plan.setText(
             f"Following Option {plans[0].option}'s plan, saved "
             f"{plans[0].made_on:%d %b %Y}."
@@ -656,7 +670,63 @@ class BookDialog(QDialog):
         since = checked[0] if checked else plans[-1].made_on
         if year(since) < year(today):
             out += "<br><b>The yearly check is due.</b>"
+        return out + self._tax_advice(year(today), today, year(plans[-1].made_on))
+
+    def _tax_advice(self, now: int, today: dt.date, first: int) -> str:
+        out, kept = "", self.book.tax_years()
+
+        def named(y):
+            return f"{y}-{(y + 1) % 100:02d}"
+        over = [y for y in range(first, now)
+                if y not in kept or not kept[y].closed]
+        if over:
+            out += (f"<br>The tax year {named(over[0])} is over: enter its "
+                    "final figures under Tax Year, and close it."
+                    + (f" After that, {len(over) - 1} more." if over[1:]
+                       else ""))
+        entered = kept.get(now)
+        if today.month in (2, 3) and not entered:
+            out += (f"<br><b>Before the March sales:</b> enter the other income "
+                    f"of {named(now)} under Tax Year, and plan again. They use "
+                    "up what is tax-free, which depends on it.")
+        if today.month == 3 and any(o.action == "reinvest"
+                                    for o in self.orders):
+            out += ("<br>Place these sales by about 25 March: a sale counts for "
+                    "this tax year only if its NAV is dated in March.")
+        for purse, name in PURSES.items():
+            a, _ = self._advance(purse, now)
+            if a.due and a.amount > 0.01 and (a.due - today).days <= 45:
+                out += (f"<br>Advance tax, {name}: {rupees(a.amount * 100000)} "
+                        f"by {a.due:%d %b %Y}.")
         return out
+
+    def _tax_years(self, purse: str, upto: int, figures=None) -> dict:
+        """{year: taxes.Year}. `figures`: TaxYear to use for `upto`."""
+        from swp_planner.book import taxes
+        from swp_planner.book.replan import kinds_of
+        return taxes.years(
+            self._state_with(figures, upto), purse, ledger.position(self.book.entries()).sales,
+            kinds_of(self.book, self.state, self.codes, self.types), upto)
+
+    def _state_with(self, figures, year: int) -> AppState:
+        """The option with other income as entered, and `figures` for a year."""
+        from swp_planner.book import taxes
+        from swp_planner.book.replan import with_actuals
+        state = with_actuals(self.book, self.state)
+        if figures:
+            fy = taxes.plan_year(state, year)
+            state.actual_income.update(
+                ((p, fy), income) for p, income in figures.income.items())
+        return state
+
+    def _advance(self, purse: str, year: int, figures=None):
+        """(taxes.Advance, taxes.Year) of a purse."""
+        from swp_planner.book import taxes
+        now = self._tax_years(purse, year, figures)[year]
+        kept = figures or self.book.tax_years().get(year)
+        return taxes.advance_tax(
+            self.state, purse, year, now.tax, kept.tds[purse] if kept else 0.0,
+            kept.advance[purse] if kept else 0.0, self.book.today), now
 
     # ── what it does ────────────────────────────────────────────────────────
     def _start(self):
@@ -677,10 +747,11 @@ class BookDialog(QDialog):
         bar.show()
         steps = 0
 
-        def tick():
+        def tick(where: str = ""):
             nonlocal steps
             steps += 1
-            bar.setLabelText(f"{words}\nPlan {steps}, some seconds each")
+            bar.setLabelText(f"{words}\n" + (
+                where or f"Plan {steps}, some seconds each"))
             QApplication.processEvents()
             if bar.wasCanceled():
                 raise _Cancelled
@@ -890,6 +961,77 @@ class BookDialog(QDialog):
             d = d.replace(day=1) - dt.timedelta(1)      # still to be done
         return expected.get(f"{d:%Y-%m}")
 
+    def _market(self):
+        from swp_planner.gui.simulate_dialogs import MarketDialog
+        d = MarketDialog(self.book.market(), self.book.today, self)
+        if d.exec():
+            self._try(lambda: self.book.add_event(d.event_))
+
+    def _run_ahead(self):
+        from swp_planner.book import simulate
+        from swp_planner.gui.simulate_dialogs import RunAheadDialog, TableDialog
+        if not self.book.plans():
+            QMessageBox.information(self, TITLE, "Follow a plan first.")
+            return
+        end = dt.date(ledger.tax_year(self.state.investment_date)
+                      + self.state.horizon, 3, 31)
+        d = RunAheadDialog(self.book.today, end, any(
+            not w.certain for w in self.state.windfalls), self)
+        if not d.exec():
+            return
+        plans = self.book.plans()
+        seen = self._work("Running ahead...", lambda tick: simulate.run(
+            self.book, self.state, plans[0].option, self.codes, self.types,
+            d.rules, tick))
+        self._refresh()
+        if not seen:
+            return
+
+        def money(v):
+            return rupees(v * 100000)
+        TableDialog(
+            "Run Ahead", "What this test book went through. The plan is the one "
+            "that was followed before the run. The option itself has not "
+            "changed: cuts were made in the plans of this book only.",
+            ["Tax year", "Held at its end", "Planned", "Difference",
+             "Taken out", "Income aimed at", "Cut that April",
+             "Then lasts until"],
+            [(f"{y.year}-{(y.year + 1) % 100:02d}", money(y.held),
+              money(y.planned) if y.planned else "",
+              f"{y.held / y.planned - 1:+.1%}" if y.planned else "",
+              money(y.drawn), money(y.income), f"{y.cut:g}%" if y.cut else "",
+              f"March {y.short_from}" if y.short_from else "the end")
+             for y in seen], 1, self).exec()
+
+    def _stress(self):
+        from swp_planner.book.stress import stress
+        from swp_planner.gui.simulate_dialogs import StressDialog, TableDialog
+        d = StressDialog(self)
+        if not d.exec():
+            return
+        cases = self._work("Stress test...", lambda tick: stress(
+            self._start(), d.trouble, tick))
+        if not cases:
+            return
+        TableDialog(
+            "Stress Test", "If the income does not last, the last column is how "
+            "much less, from this tax year on, would.",
+            ["If", "Income met until", "Left at the end", "Income that lasts"],
+            [(c.name, f"March {min(c.plan.short)}" if c.plan.short else
+              "the end", rupees(c.plan.left * 100000),
+              f"{c.cut}% less" if c.cut else "as it is") for c in cases],
+            2, self).exec()
+
+    def _tax_year(self):
+        from swp_planner.gui.tax_year_dialog import TaxYearDialog
+        d = TaxYearDialog(self)
+        d.exec()
+        self._refresh()
+        if d.changed and self.started and QMessageBox.question(
+                self, TITLE, "Plan again with these figures?"
+                ) == QMessageBox.StandardButton.Yes:
+            self._plan_again()
+
     def _emergency(self):
         start = self._work("Looking at what is held...", lambda tick:
                            self._start())
@@ -920,30 +1062,8 @@ class BookDialog(QDialog):
 
     def _do_all(self):
         """Every order due, as planned, on the book's date."""
-        today, new, unknown = self.book.today, [], set()
-        held = {k: h.units for k, h in
-                ledger.position(self.book.entries()).holdings.items()}
-        for o in self.orders:
-            got = self.navs.on(o.code, o.fund, today)
-            if got is None:
-                unknown.add(o.fund)
-                continue
-            common = dict(on=today, purse=o.purse, account=o.account,
-                          code=o.code, fund=o.fund, nav=got[1], order_id=o.id,
-                          note="as planned")
-            if o.kind == BUY:
-                units, stamp = ledger.purchase(o.left, got[1])
-                new.append(Entry(BUY, units=units, stamp=stamp,
-                                 reinvested=o.action == "reinvest", **common))
-                continue
-            units = (o.left / got[1]).quantize(ledger.UNIT)
-            # "All of it" is planned in rupees and can come out a little over
-            has = held.get((o.purse, o.account, o.code), Decimal(0))
-            if has < units <= has * Decimal("1.02"):
-                units = has
-            held[o.purse, o.account, o.code] = has - units
-            new.append(Entry(SELL, units=units,
-                             emergency=o.action == "emergency", **common))
+        from swp_planner.book.simulate import as_planned
+        new, unknown = as_planned(self.book, self.navs, self.orders)
         if unknown:
             QMessageBox.warning(self, TITLE, "The NAV of these funds is not "
                                 "known:\n\n" + "\n".join(sorted(unknown)))

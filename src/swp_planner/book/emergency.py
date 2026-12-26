@@ -33,6 +33,7 @@ from swp_planner.core.engine import (
     compute_ltcg_other_huf,
     compute_ltcg_other_individual,
     compute_slab_tax,
+    set_off,
 )
 from swp_planner.core.models import AppState
 from swp_planner.core.transition_plan import normalise
@@ -58,18 +59,19 @@ def tax_on(state: AppState, purse: str, fy: int, gains: Dict[str, float]
     slab = state.get_debt_tax_chunk(fy, entity)
     equity = state.get_equity_tax_chunk(fy, entity)
     other = state.get_other_tax_chunk(fy, entity)
-    income = state.other_income(purse, fy).assessable + gains.get("d", 0.0)
+    gains, _ = set_off({f"gain_{k}": gains.get(k, 0.0) for k in "deo"})
+    income = state.other_income(purse, fy).assessable + gains["d"]
     out = compute_slab_tax(income, slab, entity) if slab else 0.0
     if purse == "huf":
         if equity and slab:
-            out += compute_ltcg_huf(gains.get("e", 0.0), equity, income, slab)
+            out += compute_ltcg_huf(gains["e"], equity, income, slab)
         if other and slab:
-            out += compute_ltcg_other_huf(gains.get("o", 0.0), other, income,
+            out += compute_ltcg_other_huf(gains["o"], other, income,
                                           slab)
         return out
     if equity:
-        out += compute_ltcg_individual(gains.get("e", 0.0), equity)
-    return out + compute_ltcg_other_individual(gains.get("o", 0.0), other)
+        out += compute_ltcg_individual(gains["e"], equity)
+    return out + compute_ltcg_other_individual(gains["o"], other)
 
 
 def _worth_placing(sales: Dict[str, float], values: Dict[str, float]
@@ -102,7 +104,7 @@ def ways(start: Start, purse: str, amount: float, day: dt.date) -> List[Way]:
     engine = Engine(state)
     navs = dict.fromkeys(values, 1.0)
     room = engine._equity_room("huf" if purse == "huf" else "individual", fy,
-                               {"gain_e": before["e"]})
+                               {f"gain_{k}": v for k, v in before.items()})
     least = engine._least_gain_withdrawal(
         amount, held.buckets(purse), navs, kinds, room, held.month)
 

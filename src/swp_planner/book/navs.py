@@ -16,6 +16,8 @@ import math
 from decimal import Decimal
 from typing import Dict, Optional, Tuple
 
+from swp_planner.book.market import factor
+
 #: A NAV this many days old still counts, for weekends and holidays
 OLDEST = 7
 
@@ -38,11 +40,12 @@ def grown(nav: float, fund, start: dt.date, since: dt.date,
 
 
 class Navs:
-    def __init__(self, conn, plans=()):
+    def __init__(self, conn, plans=(), market=()):
         """`plans`: the plans a test book has followed, oldest first, none for
         the real one. A fund keeps to the first plan that has it, or its NAV
-        would jump when a later plan expects something else."""
-        self.conn = conn
+        would jump when a later plan expects something else. `market`: see
+        market.Event."""
+        self.conn, self.market = conn, list(market)
         self._funds: Dict[str, tuple] = {}
         for state in plans:
             for c in state.allocation_chunks:
@@ -66,6 +69,16 @@ class Navs:
     def on(self, code: Optional[int], fund: str, day: dt.date
            ) -> Optional[Tuple[dt.date, Decimal]]:
         """(date, NAV), or None when it is not known."""
+        got = self._as_planned(code, fund, day)
+        if got is None or not self.market or fund not in self._funds:
+            return got
+        f = self._funds[fund][1]
+        return got[0], max(Decimal("0.0001"), Decimal(str(round(
+            float(got[1]) * factor(self.market, day, fund, f.fund_type,
+                                   f.std_dev or 0.0), 4))))
+
+    def _as_planned(self, code: Optional[int], fund: str, day: dt.date
+                    ) -> Optional[Tuple[dt.date, Decimal]]:
         got = self.published(code, day)
         if got and (day - got[0]).days <= OLDEST:
             return got[0], got[1].quantize(Decimal("0.0001"))

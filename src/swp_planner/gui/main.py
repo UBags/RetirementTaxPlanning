@@ -1319,7 +1319,7 @@ class MainWindow(QMainWindow):
             'huf_debt_chunks', 'huf_equity_chunks', 'huf_other_chunks',
             'annual_requirements',
             'personal_income', 'huf_income',
-            'windfalls', 'income_changes', 'schedule_only',
+            'windfalls', 'income_changes', 'schedule_only', 'taxpayer',
             'huf_withdrawal_chunks', 'huf_annual_requirements',
             'fd_rate_chunks', 'fd_rate',
             # NOTE: return_chunks and split_chunks are deliberately NOT shared.
@@ -1544,6 +1544,7 @@ class MainWindow(QMainWindow):
         self._act(m, "HUF Withdrawals...",     self._open_huf_withdrawals)
         m.addSeparator()
         self._act(m, "Tax Rules (Individual && HUF)...", self._open_tax_rules)
+        self._act(m, "Taxpayer Details...", self._open_taxpayer)
         self._act(m, "FD Rates (tax comparison)...", self._open_fd_rate_chunks)
         m.addSeparator()
         self._accounts_menu(m)
@@ -2460,6 +2461,11 @@ class MainWindow(QMainWindow):
         st.huf_annual_requirements = dict(
             self._scenario_huf_draws[self._active_scenario_idx])
         return st
+
+    def _open_taxpayer(self):
+        from swp_planner.gui.tax_year_dialog import TaxpayerDialog
+        if TaxpayerDialog(self.state, self).exec():
+            self._propagate_shared_fields()
 
     def _open_book(self):
         """What to do, what was done and what is held."""

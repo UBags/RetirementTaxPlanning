@@ -19,6 +19,8 @@ DAY = dt.date(2027, 1, 4)
 
 @pytest.fixture
 def conn():
+    if not DSN:
+        pytest.skip("set RTP_TEST_DSN to a PostgreSQL database")
     import psycopg2
     from test_credit_db import _worker_dsn
     dsn = _worker_dsn(DSN)
@@ -356,3 +358,70 @@ def test_an_emergency_from_the_window(window, qtbot):
     d._do_all()
     assert d.book.entries()[-1].emergency
     assert "Plan again" in d.l_do.text()
+
+
+def test_a_tax_year_from_figures_to_closing(window, qtbot, monkeypatch):
+    from swp_planner.gui.tax_year_dialog import TaxYearDialog
+    d = window
+    d._new_test()
+    d._adopt()
+    d._do_all()
+    d.book.move_to(dt.date(2027, 2, 20))
+    d._do_all()
+    d._refresh()
+    assert "Before the March sales" in d.l_do.text()
+    t = TaxYearDialog(d)
+    qtbot.addWidget(t)
+    assert t.year == 2026 and not t.b_close.isEnabled()
+    t.boxes["personal", "salary"].setText("20,75,000")
+    t.boxes["personal", "tds"].setText("1,00,000")
+    t._show()
+    assert "Other income, after deductions: ₹20,00,000" in (
+        t.l_tax["personal"].text())
+    assert "by 15 Mar 2027" in t.l_tax["personal"].text()
+    t.boxes["huf", "rental"].setText("x")
+    t._keep(False)
+    assert "is not an amount" in d.said[-1] and not d.book.tax_years()
+    t.boxes["huf", "rental"].setText("0")
+    assert t._keep(False)
+    assert d.book.tax_years()[2026].income["personal"].salary == 20.75
+    d._refresh()
+    assert "Before the March" not in d.l_do.text()
+    assert "Advance tax, Personal" in d.l_do.text()
+    with pytest.raises(LedgerError, match="ends on 31 Mar 2027"):
+        kept = d.book.tax_years()[2026]
+        kept.closed = True
+        d.book.keep_tax_year(2026, kept)
+    d.book.move_to(dt.date(2027, 4, 5))
+    d._refresh()
+    assert "2026-27 is over" in d.l_do.text()
+    t = TaxYearDialog(d)
+    qtbot.addWidget(t)
+    assert t.year == 2026
+    t._shut()
+    assert t.closed and d.book.tax_years()[2026].result["personal"]["tax"] > 1
+    d._refresh()
+    assert "is over" not in d.l_do.text()
+    for change in (lambda: d.book.record(buy(on=dt.date(2027, 3, 1))),
+                   lambda: d.book.reverse(d.book.entries()[0].id)):
+        with pytest.raises(LedgerError, match="which is closed"):
+            change()
+    t._shut()                                           # open it again
+    assert d.book.record(buy(on=dt.date(2027, 3, 1)))
+
+
+def test_taxpayer_details(qtbot):
+    from swp_planner.core.models import Loss, default_state
+    from swp_planner.gui.tax_year_dialog import TaxpayerDialog
+    s = default_state()
+    t = TaxpayerDialog(s)
+    qtbot.addWidget(t)
+    t._save()
+    assert s.taxpayer.born is None and s.taxpayer.resident
+    t.w_known.setChecked(True)
+    t._add(None)
+    t.table.item(0, 1).setText("2024")
+    t.table.item(0, 2).setText("1,50,000")
+    t._save()
+    assert s.taxpayer.born == dt.date(1965, 1, 1)
+    assert s.taxpayer.losses == [Loss("personal", 2024, 1.5, 0.0)]

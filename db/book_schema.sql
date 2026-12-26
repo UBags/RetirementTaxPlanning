@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS book.portfolio (
     CHECK (is_test = (name <> ''))
 );
 
+-- What the market of a test book does, other than as planned: market.Event
+ALTER TABLE book.portfolio ADD COLUMN IF NOT EXISTS
+    market          JSONB  NOT NULL DEFAULT '[]';
+
 -- Every plan that was adopted, with all it was worked out from.
 CREATE TABLE IF NOT EXISTS book.plan (
     plan_id         BIGSERIAL PRIMARY KEY,
@@ -69,6 +73,19 @@ CREATE TABLE IF NOT EXISTS book.decision (
     decided_on      DATE   NOT NULL,
     suggested       NUMERIC(5,2) NOT NULL,     -- percent
     chosen          NUMERIC(5,2) NOT NULL,     -- percent, 0: left as it was
+    saved_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- What was entered for a tax year: other income, tax deducted, advance tax
+-- paid. The last row of a year counts. `closed`: these are the final figures,
+-- and no transaction of that year is added or reversed any more.
+CREATE TABLE IF NOT EXISTS book.tax_year (
+    entry_id        BIGSERIAL PRIMARY KEY,
+    portfolio_id    BIGINT NOT NULL REFERENCES book.portfolio ON DELETE CASCADE,
+    tax_year        SMALLINT NOT NULL,         -- in which it begins
+    entered_on      DATE   NOT NULL,
+    entered         JSONB  NOT NULL,           -- Rs lakh, by purse
+    closed          BOOLEAN NOT NULL DEFAULT FALSE,
     saved_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -131,7 +148,8 @@ DO $$
 DECLARE
     t TEXT;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['txn', 'plan', 'plan_order', 'decision'] LOOP
+    FOREACH t IN ARRAY ARRAY['txn', 'plan', 'plan_order', 'decision',
+                             'tax_year'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS keep_rows ON book.%I', t);
         EXECUTE format('DROP TRIGGER IF EXISTS keep_all ON book.%I', t);
         EXECUTE format('CREATE TRIGGER keep_rows BEFORE UPDATE OR DELETE ON '

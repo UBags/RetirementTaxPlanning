@@ -19,7 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
-from swp_planner.book import ledger
+from swp_planner.book import ledger, taxes
 from swp_planner.book.ledger import BUY, SELL, LedgerError
 from swp_planner.book.navs import Navs
 from swp_planner.book.store import Book, Order, expected_of, orders_of
@@ -62,6 +62,7 @@ class Start:
     real: Dict[str, str] = field(default_factory=dict)
     not_invested: float = 0.0
     transitions: object = None
+    lower: float = 0.0                  # points a year less than expected
 
     @property
     def month(self) -> int:
@@ -179,11 +180,15 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
                 state.month_index(x.on.year, x.on.month)) for x in h.lots]
 
     year = ledger.tax_year(today)
-    gains = {p: dict(d=0.0, e=0.0, o=0.0) for p in PURSES}
-    for s in pos.sales:
-        if ledger.tax_year(s.sold) == year:
-            t = kind.get(name_of(s.key[2], s.fund), "debt")
-            gains[s.key[0]][t[0]] += float(s.gain) / LAKH
+    gains = {}
+    for p in PURSES:
+        now = taxes.years(state, p, pos.sales, lambda code, then: kind.get(
+            name_of(code, then), "debt"), year)[year]
+        # The engine takes debt gains for short-term and the others for long
+        gains[p] = dict(d=now.gains.slab - now.short_in,
+                        e=now.gains.short_equity + now.gains.long_equity
+                        - now.long_in,
+                        o=now.gains.long_other)
     drawn, drawn_now, bought_now = ({p: 0.0 for p in PURSES} for _ in range(3))
     for e in entries:
         if e.emergency:
@@ -201,6 +206,31 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
                     gains, drawn, drawn_now, bought_now, metrics_month), real
 
 
+def kinds_of(book: Book, state: AppState, codes: Dict[str, int],
+             types: Dict[str, str]) -> Callable[[int, str], str]:
+    """(scheme code, its name then) -> debt, equity or other, for tax."""
+    from swp_planner.core.models import tax_category
+    kind = {n: tax_category(t) for n, t in types.items() if t}
+    for s in [*(AppState.from_dict(book.plan_state(p.id))
+                for p in book.plans()), state]:
+        kind.update((f.name, f.fund_type)
+                    for c in s.allocation_chunks for f in c.funds)
+    called = {code: n for n, code in codes.items()}
+    return lambda code, then: kind.get(
+        then, kind.get(called.get(code, then), "debt"))
+
+
+def with_actuals(book: Book, state: AppState) -> AppState:
+    """The option with what was entered for each tax year in place of its own
+    figures for other income."""
+    state = copy.copy(state)
+    state.actual_income = {
+        (p, taxes.plan_year(state, y)): kept.income[p]
+        for y, kept in book.tax_years().items()
+        for p in PURSES if taxes.plan_year(state, y) >= 1}
+    return state
+
+
 def start_from(book: Book, state: AppState, codes: Dict[str, int],
                types: Dict[str, str], metrics: Path = None,
                metrics_date: dt.date = None) -> Start:
@@ -210,7 +240,7 @@ def start_from(book: Book, state: AppState, codes: Dict[str, int],
     if not state.allocation_chunks:
         raise LedgerError("This option has no funds yet: run Allocate Capital "
                           "for it first.")
-    state = copy.deepcopy(state)
+    state = with_actuals(book, copy.deepcopy(state))
     state.huf_annual_requirements = {}
     out = Start(state, codes)
     if state.chunk_boundary_years():
@@ -228,7 +258,8 @@ def start_from(book: Book, state: AppState, codes: Dict[str, int],
         since = max(0, state.month_index(metrics_date.year, metrics_date.month)
                     if metrics_date else 0)
         since = min(since, _month_of(state, book.today))
-    navs = Navs(book.conn, known[::-1] if book.is_test else [])
+    navs = Navs(book.conn, known[::-1] if book.is_test else [],
+                book.market() if book.is_test else ())
     out.holdings, out.real = holdings_of(book, state, navs, codes, types, known,
                                          metrics, since)
     planned = sum(w.amount for w in state.windfalls
@@ -259,6 +290,8 @@ def project(start: Start, coming: FrozenSet[int] = frozenset(),
         options["holdings"] = held
     if start.transitions is not None:
         options["transition_plan"] = start.transitions
+    if start.lower:
+        options["returns_lower"] = start.lower
     personal, yearly, huf, _, solution = project_plan(state, **options)
     first = ledger.tax_year(state.investment_date)
     last = yearly[-1]
@@ -348,11 +381,12 @@ def outlook(start: Start, tick: Callable[[], None] = lambda: None) -> Outlook:
 
 # ── the yearly check ─────────────────────────────────────────────────────────
 
-def least_cut(start: Start, tick: Callable[[], None] = lambda: None
-              ) -> Tuple[Replan, int]:
+def least_cut(start: Start, tick: Callable[[], None] = lambda: None,
+              expected: bool = True) -> Tuple[Replan, int]:
     """(the plan with all expected money, the smallest whole percent off the
-    income from this tax year on that lasts to the end of the plan)."""
-    every = frozenset(range(len(start.uncertain)))
+    income from this tax year on that lasts to the end of the plan). Without
+    `expected`, with the money that is certain only."""
+    every = frozenset(range(len(start.uncertain)) if expected else ())
     tick()
     now = project(start, every)
     if not now.short:

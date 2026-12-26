@@ -180,6 +180,37 @@ def compute_ltcg_other_huf(other_gains: float, oc,
     return taxable * oc.tax_rate * (1 + CESS)
 
 
+def set_off(acc: dict) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """(taxable gains, losses left over as negative figures) of a year's
+    gain_d, gain_e and gain_o, any of which can be a loss.
+
+    Debt gains are short-term whatever the time held, and a short-term loss
+    can be set off against any gain; the others are long-term, and their losses
+    only against each other. What is left goes on to the next year. A loss is
+    set off where there is no exemption first.
+    """
+    g = {k: acc["gain_" + k] for k in "deo"}
+    if min(g.values()) >= 0.0:
+        return g, dict.fromkeys(g, 0.0)
+    for loss, against in (("e", "o"), ("o", "e"), ("d", "oe")):
+        for k in against:
+            if g[loss] < 0.0 < g[k]:
+                used = min(-g[loss], g[k])
+                g[loss] += used
+                g[k] -= used
+    return ({k: max(0.0, v) for k, v in g.items()},
+            {k: min(0.0, v) for k, v in g.items()})
+
+
+def gain_so_far(acc: dict) -> Dict[str, float]:
+    """The gains that count towards this year's tax-free limits. Negative
+    where losses are left, as those make room for more."""
+    taxable, left = set_off(acc)
+    return {"d": taxable["d"] + left["d"],
+            "e": taxable["e"] + left["e"] + left["o"] + left["d"],
+            "o": taxable["o"]}
+
+
 # ─── FIFO lot tracker ─────────────────────────────────────────────────────────
 
 @dataclass
@@ -1221,10 +1252,13 @@ class Engine:
                  gross_schedule: Optional[Dict[int, float]] = None,
                  transition_plan: Optional[TransitionPlan] = None,
                  huf_ration_k: Optional[float] = None,
-                 holdings: Optional[Holdings] = None):
+                 holdings: Optional[Holdings] = None,
+                 returns_lower: float = 0.0):
         """
         Parameters
         ----------
+        returns_lower : percentage points a year that every fund earns less
+            than expected, for stress tests
         conservative_mode : if True, each fund's return is taken from
             ``worst_exp_ret`` (Worst_Exp_Ret_% from the fund analyser =
             min(Avg_CAGR_3/5/7/10Y) less a 0.40% STT charge on Arbitrage /
@@ -1250,6 +1284,7 @@ class Engine:
         """
         self.state = state
         self.alt_return_chunks = alt_return_chunks
+        self.returns_lower = returns_lower
         self.conservative_mode = conservative_mode
         self.glide_path = glide_path
         self.gross_schedule = dict(gross_schedule) if gross_schedule else None
@@ -1305,6 +1340,12 @@ class Engine:
 
     def _fund_annual_return(self, fund: FundEntry, fy: int,
                             month: Optional[int] = None) -> float:
+        """The return a fund earns: its own, less `returns_lower`."""
+        return (self._own_return(fund, fy, month)
+                - self.returns_lower / 100)
+
+    def _own_return(self, fund: FundEntry, fy: int,
+                    month: Optional[int] = None) -> float:
         """Per-fund annual return from its own CAGR data.
 
         A fund whose metrics hold a forward model (core/forward_return.py)
@@ -2013,6 +2054,10 @@ class Engine:
                              corp_d=0.0, corp_e=0.0, corp_o=0.0)
             return d[fy]
 
+        for loss in () if now_held else state.taxpayer.losses:
+            a = acc_get(h_acc if loss.purse == "huf" else p_acc, 1)
+            a["gain_d"] -= loss.short
+            a["gain_e"] -= loss.long
         for acc, purse in ((p_acc, "personal"),
                            (h_acc, "huf")) if now_held else ():
             a = acc_get(acc, self._fy_year_for_month(now_held.month))
@@ -2091,13 +2136,14 @@ class Engine:
                 # net of s.16(ia) and s.24(a).  taxable() is cash received.
                 assessable_other = state.other_income(
                     "personal", prev_fy).assessable
-                total_slab_income = assessable_other + a["gain_d"]
+                taxed, left = set_off(a)
+                total_slab_income = assessable_other + taxed["d"]
                 dc = state.get_debt_tax_chunk(prev_fy, "individual")
                 ind_debt_tax = compute_slab_tax(total_slab_income, dc, "individual") if dc else 0.0
                 ec = state.get_equity_tax_chunk(prev_fy, "individual")
-                ind_eq_tax = compute_ltcg_individual(a["gain_e"], ec) if ec else 0.0
+                ind_eq_tax = compute_ltcg_individual(taxed["e"], ec) if ec else 0.0
                 oc = state.get_other_tax_chunk(prev_fy, "individual")
-                ind_other_tax = compute_ltcg_other_individual(a["gain_o"], oc)
+                ind_other_tax = compute_ltcg_other_individual(taxed["o"], oc)
                 ind_total = ind_debt_tax + ind_eq_tax + ind_other_tax
 
                 fd_tax = self._fd_tax("personal", prev_fy)
@@ -2111,6 +2157,11 @@ class Engine:
                 pending[prev_fy + 1]    = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved)
                 pending_by_fy[prev_fy]  = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved,
                                                on_sales=on_sales)
+                for acc, over in ((p_acc, left), (h_acc, set_off(
+                        acc_get(h_acc, prev_fy))[1])):
+                    for k, v in over.items():
+                        if v:
+                            acc_get(acc, fy)["gain_" + k] += v
 
             prev_fy = fy
 
@@ -2999,7 +3050,8 @@ class Engine:
 
     def _equity_room(self, entity: str, fy: int, acc: dict) -> float:
         ec = self.state.get_equity_tax_chunk(fy, entity)
-        return max(0.0, (ec.exempt_limit if ec else 0.0) - acc["gain_e"])
+        return max(0.0, (ec.exempt_limit if ec else 0.0) 
+                   - gain_so_far(acc)["e"])
 
     def _mix_ahead(self, fy: int):
         """Shares to buy in during `fy`, and the funds of the year they are
@@ -3044,11 +3096,10 @@ class Engine:
         exempt = ec.exempt_limit if ec else 0.0
 
         def slab_room():
-            other = acc["gain_o"] + (
-                acc["gain_e"] if entity == "individual"
-                else max(0.0, acc["gain_e"] - exempt))
-            return free_gain_capacity(dc, entity, assessable,
-                                      acc["gain_d"] + other)
+            g = gain_so_far(acc)
+            other = g["o"] + (max(0.0, g["e"]) if entity == "individual"
+                              else max(0.0, g["e"] - exempt))
+            return free_gain_capacity(dc, entity, assessable, g["d"] + other)
 
         weights, then = self._mix_ahead(fy)
         for n, f in then.items():
@@ -3071,13 +3122,13 @@ class Engine:
             if kind != "debt" and room <= 0.0:
                 room = float("inf")     # no tax-free limit left to protect
             if kind == "equity" and entity == "huf":
-                room += max(0.0, exempt - acc["gain_e"])
+                room += max(0.0, exempt - gain_so_far(acc)["e"])
             acc[key] += harvest(buckets, navs, names, room, m, months, sells,
                                 over)
             if kind != "other":
                 room = slab_room()
                 if kind == "equity":
-                    free = max(0.0, exempt - acc["gain_e"])
+                    free = max(0.0, exempt - gain_so_far(acc)["e"])
                     room = min(free, room) if entity == "individual" else free
                 acc[key] += harvest(buckets, navs, names, room, m, months,
                                     sells)
@@ -3327,14 +3378,15 @@ class Engine:
                      - this_fy_tax)
 
             # ── HUF tax ───────────────────────────────────────────────────────
-            huf_debt_income = huf_assessable_other + ha["gain_d"]
+            taxed_h, _ = set_off(ha)
+            huf_debt_income = huf_assessable_other + taxed_h["d"]
             hdc = state.get_debt_tax_chunk(fy, "huf")
             hec = state.get_equity_tax_chunk(fy, "huf")
             hoc = state.get_other_tax_chunk(fy, "huf")
             huf_debt_tax  = compute_slab_tax(huf_debt_income, hdc, "huf") if hdc else 0.0
-            huf_eq_tax    = (compute_ltcg_huf(ha["gain_e"], hec, huf_debt_income, hdc)
+            huf_eq_tax    = (compute_ltcg_huf(taxed_h["e"], hec, huf_debt_income, hdc)
                              if (hec and hdc) else 0.0)
-            huf_other_tax = (compute_ltcg_other_huf(ha["gain_o"], hoc, huf_debt_income, hdc)
+            huf_other_tax = (compute_ltcg_other_huf(taxed_h["o"], hoc, huf_debt_income, hdc)
                              if (hoc and hdc) else 0.0)
             huf_total_tax = huf_debt_tax + huf_eq_tax + huf_other_tax
             huf_on_sales = dict(

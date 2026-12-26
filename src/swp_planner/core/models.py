@@ -8,7 +8,7 @@ import dataclasses
 from dataclasses import dataclass, field, fields
 from datetime import date
 from math import fsum
-from typing import Dict, List, Optional, Tuple
+from typing import ClassVar, Dict, List, Optional, Tuple
 
 from swp_planner.config.chunk_defaults import TROUGH_WEIGHT, TROUGH_WEIGHTS
 from swp_planner.core import forward_return
@@ -636,6 +636,35 @@ def income_in_month(tables: List[Tuple[int, OtherIncome]],
     return OtherIncome(**out)
 
 
+@dataclass
+class Loss:
+    """A capital loss of an earlier year that can still be set off."""
+    purse: str                   # "personal" or "huf"
+    year: int                    # in which its tax year began
+    short: float = 0.0           # Rs lakhs, against any capital gain
+    long: float = 0.0            # Rs lakhs, against long-term gains only
+
+
+@dataclass
+class Taxpayer:
+    """What the tax of the individual depends on, besides amounts."""
+    born: Optional[date] = None
+    #: Without it there is no rebate (s.87A)
+    resident: bool = True
+    #: Income from a business or profession: matters for advance tax
+    business: bool = False
+    #: Of both purses, from before the plan
+    losses: List[Loss] = field(default_factory=list)
+
+    def senior_in(self, year: int) -> bool:
+        """60 at any time in the tax year that begins in `year`."""
+        b = self.born
+        if b is None:
+            return False
+        # The birthday itself: 29 February becomes 1 March
+        return (b.year + 60, b.month, b.day) <= (year + 1, 3, 31)
+
+
 @dataclass(frozen=True)
 class YearIncome:
     """A purse's other income in one financial year."""
@@ -796,6 +825,14 @@ class AppState:
     # Other income once some of that money has gone in. Before the first of
     # these, personal_income and huf_income hold.
     income_changes: List[IncomeChange] = field(default_factory=list)
+
+    # Who pays the tax  [SHARED across scenarios]
+    taxpayer: Taxpayer = field(default_factory=Taxpayer)
+
+    #: Not part of a project: {(purse, plan year): what was received, or is by
+    #: now expected, in the whole tax year}. Set on a copy, by the record of
+    #: investments. Takes the place of the plan's figures.
+    actual_income: ClassVar[Dict[Tuple[str, int], OtherIncome]] = {}
 
     # HUF withdrawals
     huf_withdrawal_chunks: List[HUFWithdrawalChunk] = field(default_factory=list)
@@ -1012,6 +1049,12 @@ class AppState:
             return [IncomeChange(c["year"], c["month"],
                                  make_income(c.get("personal")),
                                  make_income(c.get("huf"))) for c in lst]
+        def make_taxpayer(t):
+            t = t or {}
+            return Taxpayer(
+                date_cls.fromisoformat(t["born"]) if t.get("born") else None,
+                bool(t.get("resident", True)), bool(t.get("business", False)),
+                [Loss(**x) for x in t.get("losses", [])])
         def make_huf_wd(lst):
             return [HUFWithdrawalChunk(**c) for c in lst]
 
@@ -1059,7 +1102,7 @@ class AppState:
             "huf_other_chunks",
             "return_chunks", "split_chunks", "annual_requirements",
             "personal_income", "huf_income", "windfalls", "income_changes",
-            "schedule_only",
+            "schedule_only", "taxpayer",
             "huf_withdrawal_chunks", "fd_rate", "fd_rate_chunks",
             "huf_annual_requirements",
             "allocation_mode", "rebalance_spread_years",
@@ -1090,6 +1133,7 @@ class AppState:
             windfalls=make_windfalls(d.get("windfalls", [])),
             income_changes=make_income_changes(d.get("income_changes", [])),
             schedule_only=bool(d.get("schedule_only", False)),
+            taxpayer=make_taxpayer(d.get("taxpayer")),
             huf_withdrawal_chunks=make_huf_wd(d.get("huf_withdrawal_chunks", [])),
             huf_annual_requirements={int(k): v for k, v in d.get("huf_annual_requirements", {}).items()},
             fd_rate_chunks=make_fd_rate_chunks(d.get("fd_rate_chunks", [])),
@@ -1147,6 +1191,10 @@ class AppState:
         chunks = self.individual_debt_chunks if entity == "individual" else self.huf_debt_chunks
         for c in chunks:
             if c.year_from <= year <= c.year_to:
+                if entity == "individual" and not self.taxpayer.resident:
+                    # No rebate: tax starts where the nil slab ends
+                    return dataclasses.replace(c, exempt_limit=next(
+                        (s.upper for s in c.slabs if s.rate == 0.0), 0.0))
                 return c
         return None
 
@@ -1238,6 +1286,31 @@ class AppState:
     def other_income(self, purse: str, fy: int) -> YearIncome:
         """Other income in financial year `fy`, whatever changes within it."""
         entity = "huf" if purse == "huf" else "individual"
+        actual = self.actual_income.get((purse, fy))
+        if actual is not None:
+            # Taxed on the whole year; the plan has what came since it began
+            months = months_in_fy(self.investment_date, fy)
+            return YearIncome(actual.taxable(1, months),
+                              actual.non_taxable(1, months),
+                              actual.assessable(1, 12, entity))
+        parts = self._income_parts(purse, fy)
+        return YearIncome(
+            fsum(p.taxable(1, n) for p, n in parts),
+            fsum(p.non_taxable(1, n) for p, n in parts),
+            OtherIncome._after_deductions(
+                [p._heads(1, n) for p, n in parts], entity))
+
+    def planned_income(self, purse: str, fy: int) -> OtherIncome:
+        """The plan's figures for a whole tax year, stream by stream."""
+        parts = self._income_parts(purse, fy)
+        months = sum(n for _, n in parts) or 1
+        return OtherIncome(**{
+            k: fsum(getattr(p, k) * n for p, n in parts) / months
+            for k, _ in OtherIncome._TAXABLE + OtherIncome._NON_TAXABLE})
+
+    def _income_parts(self, purse: str, fy: int) -> List[list]:
+        """[the yearly figures, for how many months], for each stretch of a
+        financial year without a change."""
         first = self._first_month(fy)
         end = first + months_in_fy(self.investment_date, fy)
         base = self.huf_income if purse == "huf" else self.personal_income
@@ -1246,7 +1319,6 @@ class AppState:
         tables += [(self.month_index(c.year, c.month), getattr(c, purse))
                    for c in sorted(self.income_changes,
                                    key=lambda c: (c.year, c.month))]
-        # [the figures, for how many months], for each stretch without a change
         parts: List[list] = []
         for m in range(first, end):
             now = income_in_month(tables, m)
@@ -1254,11 +1326,7 @@ class AppState:
                 parts[-1][1] += 1
             else:
                 parts.append([now, 1])
-        return YearIncome(
-            fsum(p.taxable(1, n) for p, n in parts),
-            fsum(p.non_taxable(1, n) for p, n in parts),
-            OtherIncome._after_deductions(
-                [p._heads(1, n) for p, n in parts], entity))
+        return parts
 
     def get_funds_for_year(self, year: int) -> List[FundEntry]:
         """

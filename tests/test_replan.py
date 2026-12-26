@@ -72,6 +72,12 @@ class Book:
     def plan_state(self, _):
         return self.state
 
+    def tax_years(self):
+        return {}
+
+    def market(self):
+        return []
+
     def entries(self):
         return self.done
 

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.book import ledger
 from swp_planner.book.ledger import BUY, REVERSAL, SELL, Entry, LedgerError
+from swp_planner.book.market import Event
+from swp_planner.core.models import OtherIncome
 from swp_planner.paths import DB_DIR
 
 SCHEMA_FILE = DB_DIR / "book_schema.sql"
@@ -116,6 +118,17 @@ _TXN = ("txn_id, kind, txn_date, purse, account, scheme_code, fund_name, units, 
         "o.order_id = txn.order_id AND o.action = 'emergency'), posted_at")
 
 
+@dataclass
+class TaxYear:
+    """What was entered for a tax year, for each purse."""
+    income: Dict[str, OtherIncome]      # Rs lakh, the whole tax year
+    #: Rs lakh: tax deducted at source, and advance tax paid
+    tds: Dict[str, float]
+    advance: Dict[str, float]
+    closed: bool = False
+    result: Dict[str, dict] = None      # what it came to, when closed
+
+
 class Book:
     def __init__(self, conn, id: int, name: str):
         self.conn, self.id, self.name = conn, id, name
@@ -152,6 +165,20 @@ class Book:
             cur.execute("UPDATE book.portfolio SET as_of = %s WHERE "
                         "portfolio_id = %s", (day, self.id))
 
+    def market(self) -> List[Event]:
+        """What happens to this test book's prices, other than as planned."""
+        return [Event(**e) for e in self._all(
+            "SELECT market FROM book.portfolio WHERE portfolio_id = %s",
+            self.id)[0][0]]
+
+    def add_event(self, event: Event) -> None:
+        if not self.is_test:
+            raise LedgerError("Only a test book has a market of its own.")
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("UPDATE book.portfolio SET market = market || %s::jsonb "
+                        "WHERE portfolio_id = %s",
+                        (json.dumps([asdict(event)]), self.id))
+
     def delete(self) -> None:
         if not self.is_test:
             raise LedgerError("Only a test book can be deleted.")
@@ -179,9 +206,43 @@ class Book:
         with self.conn, self.conn.cursor() as cur:
             return self._entries(cur)
 
+    # ── tax years ───────────────────────────────────────────────────────────
+    def tax_years(self) -> Dict[int, TaxYear]:
+        """{year in which it begins: what was last entered for it}"""
+        return {y: TaxYear({p: OtherIncome(**v) for p, v in e["income"].items()},
+                           e["tds"], e["advance"], closed, e.get("result"))
+                for y, e, closed in self._all(
+                    "SELECT DISTINCT ON (tax_year) tax_year, entered, closed "
+                    "FROM book.tax_year WHERE portfolio_id = %s "
+                    "ORDER BY tax_year, entry_id DESC", self.id)}
+
+    def keep_tax_year(self, year: int, t: TaxYear) -> None:
+        """Earlier versions stay on record."""
+        today = self.today
+        if t.closed and today <= dt.date(year + 1, 3, 31):
+            raise LedgerError(f"The tax year {year}-{(year + 1) % 100:02d} ends "
+                              f"on 31 Mar {year + 1}. Close it after that.")
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO book.tax_year (portfolio_id, tax_year, entered_on, "
+                "entered, closed) VALUES (%s, %s, %s, %s, %s)",
+                (self.id, year, today, json.dumps(dict(
+                    income={p: asdict(v) for p, v in t.income.items()},
+                    tds=t.tds, advance=t.advance, result=t.result)), t.closed))
+
+    def _not_closed(self, *days: dt.date) -> None:
+        shut = {y for y, t in self.tax_years().items() if t.closed}
+        for d in days:
+            y = ledger.tax_year(d)
+            if y in shut:
+                raise LedgerError(
+                    f"{d:%d %b %Y} is in the tax year {y}-{(y + 1) % 100:02d}, "
+                    "which is closed. Open it again under Tax Year first.")
+
     def record(self, *new: Entry) -> List[int]:
         """Add these, all or none. LedgerError if they cannot have happened."""
         today, ids = self.today, []
+        self._not_closed(*(e.on for e in new))
         with self.conn, self.conn.cursor() as cur:
             self._lock(cur)
             for e in new:
@@ -209,6 +270,7 @@ class Book:
         return cur.fetchone()[0]
 
     def reverse(self, txn_id: int, note: str = "") -> int:
+        self._not_closed(*(e.on for e in self.entries() if e.id == txn_id))
         with self.conn, self.conn.cursor() as cur:
             self._lock(cur)
             entries = self._entries(cur)
