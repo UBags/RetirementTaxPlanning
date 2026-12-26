@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 from swp_planner.book import ledger
 from swp_planner.book.ledger import BUY, CHANGE, REVERSAL, SELL, Entry, LedgerError
 from swp_planner.book.market import Event
+from swp_planner.book.receipts import Receipt, check, in_force
 from swp_planner.core.models import OtherIncome
 from swp_planner.paths import DB_DIR
 
@@ -231,6 +232,38 @@ class Book:
                 (self.id, year, today, json.dumps(dict(
                     income={p: asdict(v) for p, v in t.income.items()},
                     tds=t.tds, advance=t.advance, result=t.result)), t.closed))
+
+    # ── unplanned income ────────────────────────────────────────────────────
+    def receipts(self) -> List[Receipt]:
+        """Those in force, in order of date."""
+        return in_force(Receipt(*row) for row in self._all(
+            "SELECT received_on, purse, kind, amount, expenses, presumed, tds, "
+            "invest, months, note, reverses, receipt_id, saved_at FROM "
+            "book.receipt WHERE portfolio_id = %s", self.id))
+
+    def add_receipt(self, r: Receipt) -> None:
+        check(r)
+        if r.on > self.today:
+            raise LedgerError(f"{r.on:%d %b %Y} has not come yet. Enter it when "
+                              "the money is there.")
+        self._not_closed(r.on)
+        self._insert_receipt(r)
+
+    def reverse_receipt(self, receipt_id: int) -> None:
+        r = next((r for r in self.receipts() if r.id == receipt_id), None)
+        if r is None:
+            raise LedgerError("This entry is not in force any more.")
+        self._not_closed(r.on)
+        self._insert_receipt(replace(r, reverses=r.id))
+
+    def _insert_receipt(self, r: Receipt) -> None:
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO book.receipt (portfolio_id, received_on, purse, "
+                "kind, amount, expenses, presumed, tds, invest, months, note, "
+                f"reverses) VALUES ({', '.join(['%s'] * 12)})",
+                (self.id, r.on, r.purse, r.kind, r.amount, r.expenses,
+                 r.presumed, r.tds, r.invest, r.months, r.note, r.reverses))
 
     def _not_closed(self, *days: dt.date) -> None:
         shut = {y for y, t in self.tax_years().items() if t.closed}

@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from swp_planner.book import ledger, store
+from swp_planner.book import ledger, receipts, store
 from swp_planner.book.ledger import BUY, CHANGE, SELL, Entry, LedgerError
 from swp_planner.book.navs import Navs
 from swp_planner.book.simulate import navs_of
@@ -419,6 +419,9 @@ class BookDialog(QDialog):
                 (QPushButton("Outlook..."), self._outlook,
                  "What the money that is expected, but not certain, would "
                  "change."),
+                (QPushButton("Unplanned Income..."), self._receipts,
+                 "Money that came without being planned, such as a consulting "
+                 "fee:\nless to redeem, and more tax."),
                 (QPushButton("Tax Year..."), self._tax_year,
                  "Other income as received, gains so far, what is still "
                  "tax-free,\nadvance tax, and closing a year that is over."),
@@ -592,7 +595,8 @@ class BookDialog(QDialog):
         self.started = started
         self.b_plan.setText("Plan Again from Holdings..." if started else
                             f"Follow Option {self.option}'s Plan")
-        unsure = any(not w.certain for w in self.state.windfalls)
+        unsure = any(not w.certain for w in self.state.windfalls) or bool(
+            self.book.receipts())
         self.b_plan.setEnabled(started or bool(self.results) or unsure)
         self.b_plan.setToolTip(
             f"Plans the rest from what is held today, with Option {self.option} "
@@ -673,8 +677,11 @@ class BookDialog(QDialog):
             return ""
         out, last = "", plans[0]
         # A plan that is older than the entry, whichever day it was made
-        if any(e.emergency and e.posted > last.saved
-               for e in ledger.in_force(entries)):
+        if any(r.posted > last.saved for r in self.book.receipts()):
+            out += ("<br><b>Plan again:</b> there was unplanned income since "
+                    "this plan was made.")
+        elif any(e.emergency and e.posted > last.saved
+                 for e in ledger.in_force(entries)):
             out += ("<br><b>Plan again:</b> there was an emergency withdrawal "
                     "since this plan was made.")
         elif self.orders and (last.made_on.year, last.made_on.month) != (
@@ -716,15 +723,18 @@ class BookDialog(QDialog):
                         f"by {a.due:%d %b %Y}.")
         return out
 
-    def _tax_years(self, purse: str, upto: int, figures=None) -> dict:
-        """{year: taxes.Year}. `figures`: TaxYear to use for `upto`."""
+    def _tax_years(self, purse: str, upto: int, figures=None,
+                   extra=None) -> dict:
+        """{year: taxes.Year}. `figures`: TaxYear to use for `upto`; `extra`: a
+        Receipt that is not recorded yet."""
         from swp_planner.book import taxes
         from swp_planner.book.replan import kinds_of
         return taxes.years(
-            self._state_with(figures, upto), purse, ledger.position(self.book.entries()).sales,
+            self._state_with(figures, upto, extra), purse,
+            ledger.position(self.book.entries()).sales,
             kinds_of(self.book, self.state, self.codes, self.types), upto)
 
-    def _state_with(self, figures, year: int) -> AppState:
+    def _state_with(self, figures, year: int, extra=None) -> AppState:
         """The option with other income as entered, and `figures` for a year."""
         from swp_planner.book import taxes
         from swp_planner.book.replan import with_actuals
@@ -733,16 +743,26 @@ class BookDialog(QDialog):
             fy = taxes.plan_year(state, year)
             state.actual_income.update(
                 ((p, fy), income) for p, income in figures.income.items())
+        if extra:
+            state.unplanned_income = receipts.by_plan_year(
+                state, [*self.book.receipts(), extra])
         return state
 
-    def _advance(self, purse: str, year: int, figures=None):
+    def _advance(self, purse: str, year: int, figures=None, extra=None):
         """(taxes.Advance, taxes.Year) of a purse."""
         from swp_planner.book import taxes
-        now = self._tax_years(purse, year, figures)[year]
+        now = self._tax_years(purse, year, figures, extra)[year]
         kept = figures or self.book.tax_years().get(year)
+        came = receipts.of_year([*self.book.receipts(), *(
+            [extra] if extra else [])], purse, year)
+        earned = [r for r in came if r.kind in (receipts.PROFESSION,
+                                                receipts.BUSINESS)]
         return taxes.advance_tax(
-            self.state, purse, year, now.tax, kept.tds[purse] if kept else 0.0,
-            kept.advance[purse] if kept else 0.0, self.book.today), now
+            self.state, purse, year, now.tax,
+            (kept.tds[purse] if kept else 0.0)
+            + float(sum(r.tds for r in came)) / 100000,
+            kept.advance[purse] if kept else 0.0, self.book.today,
+            bool(earned), bool(earned) and all(r.presumed for r in earned)), now
 
     # ── what it does ────────────────────────────────────────────────────────
     def _start(self):
@@ -792,7 +812,20 @@ class BookDialog(QDialog):
         start, new = got
         text = [f"From the {rupees(new.held * 100000)} held today:", ""]
         text += self._in_words(new)
-        text += [f"Tax for this tax year: {rupees(new.tax_now * 100000)}."]
+        from swp_planner.book.replan import to_redeem
+        today = self.book.today
+        text += [f"Tax for this tax year: {rupees(new.tax_now * 100000)}.",
+                 "Still to redeem for living until "
+                 f"March {ledger.tax_year(today) + 1}: "
+                 f"{rupees(max(0.0, to_redeem(new.orders, today)) * 100000)}"
+                 + (f", instead of {rupees(was * 100000)} by the plan you follow"
+                    if (was := max(0.0, to_redeem(self.book.orders(), today)))
+                    else "") + "."]
+        came = [r for p in PURSES for r in receipts.of_year(
+            self.book.receipts(), p, ledger.tax_year(today))]
+        if came:
+            text += [f"This has {rupees(sum(r.amount for r in came))} of "
+                     "unplanned income in it."]
         if start.uncertain:
             text += ["", self._not_counted(start) + " Outlook shows what it would "
                      "change."]
@@ -846,17 +879,19 @@ class BookDialog(QDialog):
         if self.started:
             self._plan_again()
             return
-        expected = {}
-        if any(not w.certain for w in self.state.windfalls):
+        expected, came = {}, self.book.receipts()
+        if came or any(not w.certain for w in self.state.windfalls):
             from swp_planner.book.replan import project
-            got = self._work("Planning with the money that is certain...",
+            got = self._work("Planning with what is known by now...",
                              lambda tick: (s := self._start(), project(s)))
             if got is None:
                 return
             start, new = got
             if QMessageBox.question(
                     self, TITLE, "\n".join(
-                        [self._not_counted(start), "Without it:", ""]
+                        ([self._not_counted(start), "Without it:", ""]
+                         if start.uncertain else
+                         ["With the unplanned income you recorded:", ""])
                         + self._in_words(new) + ["", "Follow this plan?"])
                     ) != QMessageBox.StandardButton.Yes:
                 return
@@ -1066,6 +1101,18 @@ class BookDialog(QDialog):
               "the end", rupees(c.plan.left * 100000),
               f"{c.cut}% less" if c.cut else "as it is") for c in cases],
             2, self).exec()
+
+    def _receipts(self):
+        from swp_planner.gui.receipts_dialog import ReceiptsDialog
+        d = ReceiptsDialog(self)
+        d.exec()
+        if d.invested:
+            self._changed()
+        self._refresh()
+        if d.changed and self.started and QMessageBox.question(
+                self, TITLE, "Plan again with this income?"
+                ) == QMessageBox.StandardButton.Yes:
+            self._plan_again()
 
     def _tax_year(self):
         from swp_planner.gui.tax_year_dialog import TaxYearDialog

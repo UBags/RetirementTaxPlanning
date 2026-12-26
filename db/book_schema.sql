@@ -89,6 +89,24 @@ CREATE TABLE IF NOT EXISTS book.tax_year (
     saved_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Income that nobody planned for. Never changed; `reverses` takes one back.
+CREATE TABLE IF NOT EXISTS book.receipt (
+    receipt_id      BIGSERIAL PRIMARY KEY,
+    portfolio_id    BIGINT NOT NULL REFERENCES book.portfolio ON DELETE CASCADE,
+    received_on     DATE   NOT NULL,
+    purse           TEXT   NOT NULL CHECK (purse IN ('personal', 'huf')),
+    kind            TEXT   NOT NULL,
+    amount          NUMERIC(16,2) NOT NULL CHECK (amount > 0),   -- rupees
+    expenses        NUMERIC(16,2) NOT NULL DEFAULT 0,
+    presumed        BOOLEAN NOT NULL DEFAULT FALSE,
+    tds             NUMERIC(16,2) NOT NULL DEFAULT 0,
+    invest          NUMERIC(16,2) NOT NULL DEFAULT 0,
+    months          SMALLINT NOT NULL DEFAULT 1 CHECK (months > 0),
+    note            TEXT   NOT NULL DEFAULT '',
+    reverses        BIGINT REFERENCES book.receipt ON DELETE CASCADE,
+    saved_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS book.txn (
     txn_id          BIGSERIAL PRIMARY KEY,
     portfolio_id    BIGINT NOT NULL REFERENCES book.portfolio ON DELETE CASCADE,
@@ -160,7 +178,7 @@ DECLARE
     t TEXT;
 BEGIN
     FOREACH t IN ARRAY ARRAY['txn', 'plan', 'plan_order', 'decision',
-                             'tax_year'] LOOP
+                             'tax_year', 'receipt'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS keep_rows ON book.%I', t);
         EXECUTE format('DROP TRIGGER IF EXISTS keep_all ON book.%I', t);
         EXECUTE format('CREATE TRIGGER keep_rows BEFORE UPDATE OR DELETE ON '

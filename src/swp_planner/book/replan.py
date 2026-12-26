@@ -19,7 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
-from swp_planner.book import ledger, taxes
+from swp_planner.book import ledger, receipts, taxes
 from swp_planner.book.ledger import BUY, SELL, LedgerError
 from swp_planner.book.navs import Navs
 from swp_planner.book.store import Book, Order, expected_of, orders_of
@@ -228,6 +228,7 @@ def with_actuals(book: Book, state: AppState) -> AppState:
         (p, taxes.plan_year(state, y)): kept.income[p]
         for y, kept in book.tax_years().items()
         for p in PURSES if taxes.plan_year(state, y) >= 1}
+    state.unplanned_income = receipts.by_plan_year(state, book.receipts())
     return state
 
 
@@ -307,6 +308,15 @@ def project(start: Start, coming: FrozenSet[int] = frozenset(),
         not_invested=start.not_invested,
         leaving=[f.name for f in held.funds] if held else [],
         expected=expected_of(personal, huf))
+
+
+def to_redeem(orders: List[Order], day: dt.date) -> float:
+    """Rs lakh still to be taken out for living in the tax year of `day`, by
+    these orders: without sales whose money is invested again."""
+    first, year = day.replace(day=1), ledger.tax_year(day)
+    return sum(float(o.left) * {"sell": 1, "reinvest": -1}.get(o.action, 0)
+               for o in orders if o.due >= first
+               and ledger.tax_year(o.due) == year) / LAKH
 
 
 def worth(holdings: Holdings) -> float:

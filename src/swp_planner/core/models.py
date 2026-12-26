@@ -833,6 +833,8 @@ class AppState:
     #: now expected, in the whole tax year}. Set on a copy, by the record of
     #: investments. Takes the place of the plan's figures.
     actual_income: ClassVar[Dict[Tuple[str, int], OtherIncome]] = {}
+    #: The same for what comes on top of either: income nobody planned for
+    unplanned_income: ClassVar[Dict[Tuple[str, int], YearIncome]] = {}
 
     # HUF withdrawals
     huf_withdrawal_chunks: List[HUFWithdrawalChunk] = field(default_factory=list)
@@ -1284,6 +1286,14 @@ class AppState:
         self.personal_income, self.huf_income = OtherIncome(), OtherIncome()
 
     def other_income(self, purse: str, fy: int) -> YearIncome:
+        """Other income in financial year `fy`, with what was not planned."""
+        out = self._foreseen_income(purse, fy)
+        more = self.unplanned_income.get((purse, fy))
+        return out if more is None else YearIncome(
+            out.taxable + more.taxable, out.non_taxable + more.non_taxable,
+            out.assessable + more.assessable)
+
+    def _foreseen_income(self, purse: str, fy: int) -> YearIncome:
         """Other income in financial year `fy`, whatever changes within it."""
         entity = "huf" if purse == "huf" else "individual"
         actual = self.actual_income.get((purse, fy))

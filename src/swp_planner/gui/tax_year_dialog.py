@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from swp_planner.book import ledger, taxes
+from swp_planner.book import ledger, receipts, taxes
 from swp_planner.book.ledger import LedgerError
 from swp_planner.book.store import TaxYear
 from swp_planner.core.models import AppState, Loss, OtherIncome, Taxpayer
@@ -305,7 +305,13 @@ class TaxYearDialog(QDialog):
                 text.append(f"Losses of earlier years: {money(y.short_in)} "
                             f"short-term, {money(y.long_in)} long-term")
             text.append(f"<b>Tax{'' if over else ' so far'}: {money(y.tax)}</b>")
-            paid = figures.tds[purse] + figures.advance[purse]
+            came = receipts.of_year(self.main.book.receipts(), purse, self.year)
+            tds = float(sum(r.tds for r in came)) / taxes.LAKH
+            if came:
+                text.insert(2, "Of it unplanned: " + rupees(sum(
+                    r.taxed for r in came)) + f", with TDS of {money(tds)}. Do "
+                    "not enter these above")
+            paid = figures.tds[purse] + figures.advance[purse] + tds
             if over:
                 left = y.tax - paid
                 text.append(f"{'Still to pay' if left >= 0 else 'Refund'}: "

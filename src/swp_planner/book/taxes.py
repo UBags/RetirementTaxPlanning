@@ -196,6 +196,8 @@ def years(state: AppState, purse: str, sales: Iterable[ledger.Sale],
         if 1 <= fy and (purse, fy) not in state.actual_income:
             # The plan's first year has the months from its start only
             income = state.planned_income(purse, fy).assessable(1, 12, entity)
+            more = state.unplanned_income.get((purse, fy))
+            income += more.assessable if more else 0.0
         now = Year(y, gains.get(y, Gains()), sum(x[1] for x in mine),
                    sum(x[2] for x in mine), assessable=income)
 
@@ -229,20 +231,24 @@ class Advance:
 
 
 def advance_tax(state: AppState, purse: str, year: int, tax: float,
-                tds: float, paid: float, today: dt.date) -> Advance:
+                tds: float, paid: float, today: dt.date,
+                business: bool = False, presumed: bool = False) -> Advance:
     """`tax`: on the whole year's other income and the gains made so far. Tax
     on a gain is due from the first instalment after it, so later gains count
-    when they are made."""
+    when they are made. `business`: there was income from one this year,
+    `presumed`: all of it taxed on half, for which one instalment is enough."""
     who = state.taxpayer
+    business = business or who.business
+    presumed = presumed and not who.business
     if purse == "personal" and who.resident and who.senior_in(year) \
-            and not who.business:
+            and not business:
         return Advance("none: resident, 60 or over, and no business income. "
                        "Pay what is due before filing the return")
     if tax - tds < ADVANCE_FROM:
         return Advance("none: less than ₹10,000 for the year after TDS")
     for month, day, share in INSTALMENTS:
         due = dt.date(year + (month < 4), month, day)
-        if today <= due:
+        if today <= due and (share == 1.0 or not presumed):
             break
     else:
         due, share = dt.date(year + 1, 3, 31), 1.0

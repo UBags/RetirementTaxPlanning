@@ -78,6 +78,9 @@ class Book:
     def market(self):
         return []
 
+    def receipts(self):
+        return []
+
     def entries(self):
         return self.done
 
