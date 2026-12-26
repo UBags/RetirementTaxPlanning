@@ -249,6 +249,10 @@ def load_and_filter(csv_path: str, min_history_months: int,
     df = pd.read_csv(csv_path)
     print(f"  Input CSV: {Path(csv_path).resolve()}")
     df.columns = [c.strip() for c in df.columns]
+    if "Fund Type" in df.columns:
+        from swp_planner.funddata.fund_kind import true_type
+        df["Fund Type"] = [true_type(str(t), str(n)) for t, n in zip(
+            df["Fund Type"], df["Fund Name"])]
 
     if category_quality:
         # Before any filter, so that a fund's standing does not depend on which
@@ -4631,7 +4635,7 @@ def select_best_combination(
 def _is_equity(fund_type: str) -> bool:
     """Whether an AMFI type counts towards Min Eq%: taxed as equity."""
     t = " ".join(fund_type.lower().split())
-    return any(k in t for k in ("equity scheme", "arbitrage",
+    return "debt scheme" not in t and any(k in t for k in ("equity scheme", "arbitrage",
                                 "aggressive hybrid", "other etf", "index fund"))
 
 

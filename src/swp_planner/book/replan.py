@@ -49,6 +49,8 @@ class Replan:
     leaving: List[str] = field(default_factory=list)
     #: "2027-01" -> corpus at the end of the month, Rs lakh
     expected: Dict[str, float] = field(default_factory=dict)
+    #: See PlanSolution.relaxed
+    relaxed: list = field(default_factory=list)
 
 
 @dataclass
@@ -307,7 +309,7 @@ def project(start: Start, coming: FrozenSet[int] = frozenset(),
         tax_now=now.tax_personal + now.tax_huf,
         not_invested=start.not_invested,
         leaving=[f.name for f in held.funds] if held else [],
-        expected=expected_of(personal, huf))
+        expected=expected_of(personal, huf), relaxed=solution.relaxed)
 
 
 def to_redeem(orders: List[Order], day: dt.date) -> float:

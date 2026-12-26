@@ -72,9 +72,10 @@ class Limits:
 def allocate_inflow(held: Dict[str, float], amount: float,
                     target: Dict[str, float], funds: dict,
                     limits: Limits = Limits(),
-                    elsewhere: Optional[Dict[str, float]] = None
-                    ) -> Dict[str, float]:
-    """{fund: amount to buy}, adding up to `amount`.
+                    elsewhere: Optional[Dict[str, float]] = None,
+                    notes: Optional[list] = None) -> Dict[str, float]:
+    """{fund: amount to buy}, adding up to `amount`. Limits that had to give
+    way are put into `notes`, in words.
 
     held: value of each fund in this purse; target: shares adding up to 1;
     elsewhere: value of each fund in the other purse;
@@ -90,16 +91,29 @@ def allocate_inflow(held: Dict[str, float], amount: float,
     T = H.sum() + amount
     least = min(MIN_BUY, amount)
     other = {k: v for k, v in (elsewhere or {}).items() if v > 0}
+    notes = notes if notes is not None else []
     for there in ((other, {}) if other else ({},)):
         for min_share in (limits.min_per_fund / 100, 0.0):
             for smallest in (least, 0.0):
                 x = _solve(names, H, t, T, amount, funds, limits, smallest,
                            min_share, there)
                 if x is not None:
+                    if other and not there:
+                        notes.append("the fund house and sub-category limits "
+                                     "hold for this purse alone, not for both "
+                                     "together")
+                    if min_share < limits.min_per_fund / 100:
+                        notes.append("a new fund starts below the smallest "
+                                     f"share of {limits.min_per_fund:g}%")
+                    if smallest < least:
+                        notes.append("a purchase is under the usual least "
+                                     "amount of ₹5,000")
                     x[x < 1e-9] = 0.0
                     x *= amount / x.sum()
                     return {k: float(v) for k, v in zip(names, x) if v > 0}
     # Not reached with a target that adds up to 1; the money still goes in.
+    notes.append("no way was found within the limits, so it is spread by the "
+                 "mix alone")
     return {k: amount * v / t.sum() for k, v in zip(names, t) if v > 0}
 
 

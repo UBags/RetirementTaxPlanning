@@ -42,6 +42,7 @@ from swp_planner.book.ledger import BUY, CHANGE, SELL, Entry, LedgerError
 from swp_planner.book.navs import Navs
 from swp_planner.book.simulate import navs_of
 from swp_planner.core.models import AppState
+from swp_planner.funddata.fund_kind import true_type
 
 PURSES = {"personal": "Personal", "huf": "HUF"}
 KINDS = {BUY: "Buy", SELL: "Sell"}
@@ -101,6 +102,16 @@ def _fill(t: QTableWidget, rows: list, number_from: int, colours=None) -> None:
             if colours and colours[r]:
                 item.setForeground(QColor(colours[r]))
             t.setItem(r, c, item)
+
+
+def relaxed_in_words(state: AppState, relaxed, most: int = 5) -> str:
+    """PlanSolution.relaxed, for the user."""
+    seen, start = [], state.investment_date
+    for m, purse, what in relaxed:
+        y, k = divmod(start.year * 12 + start.month - 1 + m, 12)
+        seen.append(f"{dt.date(y, k + 1, 1):%b %Y}, {PURSES[purse]}: {what}")
+    return "; ".join(seen[:most]) + (
+        f"; and {len(seen) - most} more" if len(seen) > most else "") + "."
 
 
 class RecordDialog(QDialog):
@@ -504,7 +515,8 @@ class BookDialog(QDialog):
                         if (r.get("AMFI Code") or "").strip()]
             return ({r["Fund Name"].strip(): int(float(r["AMFI Code"]))
                      for r in rows},
-                    {r["Fund Name"].strip(): r.get("Fund Type") or ""
+                    {r["Fund Name"].strip(): true_type(
+                        r.get("Fund Type") or "", r["Fund Name"])
                      for r in rows})
         except (OSError, KeyError, ValueError):
             return {}, {}
@@ -829,6 +841,9 @@ class BookDialog(QDialog):
         if start.uncertain:
             text += ["", self._not_counted(start) + " Outlook shows what it would "
                      "change."]
+        if new.relaxed:
+            text += ["", "⚠ To place new money, some limits had to give way: "
+                     + relaxed_in_words(self.state, new.relaxed)]
         if new.not_invested > 0.01 * max(new.held, 1):
             text += ["", f"{rupees(new.not_invested * 100000)} that the "
                      "Investment Schedule has before this month was not invested, "

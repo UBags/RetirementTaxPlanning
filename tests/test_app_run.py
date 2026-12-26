@@ -158,6 +158,30 @@ def test_tax_treatment_by_category(amfi, want):
     assert gui.tax_category(amfi) == want
 
 
+@pytest.mark.parametrize("name,want", [
+    ("SBI Nifty 50 Index Fund", "equity"),
+    ("Bandhan CRISIL IBX Gilt April 2028 Index Fund", "debt"),
+    ("Kotak Nifty SDL Apr 2032 Top 12 Equal Weight Index Fund", "debt"),
+    ("Axis Silver Index Fund", "other")])
+def test_index_funds_are_taxed_by_what_they_hold(name, want):
+    from swp_planner.funddata.fund_kind import true_type
+    from swp_planner.optimiser.allocate_funds import _is_equity
+    amfi = "Other Scheme - Index Funds"
+    assert gui.tax_category(amfi, name) == want
+    assert gui.tax_category(true_type(amfi, name)) == want
+    assert _is_equity(true_type(amfi, name)) == (want == "equity")
+
+
+def test_a_crash_while_saving_leaves_the_project(window, monkeypatch, tmp_path):
+    path = str(tmp_path / "t.swp.json")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (path, ""))
+    window._save_project()
+    before = open(path).read()
+    monkeypatch.setattr(gui.os, "fsync", lambda _: 1 / 0)
+    window._save_project()
+    assert open(path).read() == before
+
+
 def test_drawdown_is_a_fraction_everywhere(tmp_path):
     """The sticky optimiser used to divide it by 100 a second time."""
     from swp_planner.core.models import FundEntry

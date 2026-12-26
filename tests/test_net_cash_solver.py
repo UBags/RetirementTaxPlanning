@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import pytest
 
+from swp_planner.archive.net_cash_solver import constant_fraction_net, solve_gross_for_net
 from swp_planner.core.models import TaxChunk, TaxSlab
-from swp_planner.core.net_cash_solver import constant_fraction_net, solve_gross_for_net
 
 SLABS = [TaxSlab(0, 4, 0.0), TaxSlab(4, 8, 0.05), TaxSlab(8, 12, 0.10),
          TaxSlab(12, 16, 0.15), TaxSlab(16, 20, 0.20), TaxSlab(20, 24, 0.25),
@@ -197,3 +197,13 @@ def test_the_evaluation_count_stays_bounded():
 
     solve_gross_for_net(30.0, counted, 200.0)
     assert len(calls) < 150, f"{len(calls)} evaluations is too many per year"
+
+
+def test_a_target_met_only_before_the_end():
+    """Past Rs 12 lakh relief is withdrawn at more than a rupee per rupee, so
+    12.1 leaves less in hand than 12.0 does."""
+    def net(x):
+        return x if x <= 12 else 12 - .04 * (x - 12)
+    got = solve_gross_for_net(12.0, net, 12.1, breakpoints=[12.0])
+    assert got.gross == pytest.approx(12, abs=1e-3) and not got.exhausted
+    assert solve_gross_for_net(12.5, net, 12.1, breakpoints=[12.0]).exhausted

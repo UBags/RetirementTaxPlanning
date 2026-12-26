@@ -212,7 +212,8 @@ def test_equity_under_a_year_old_is_the_last_to_go():
             amount, {"debt": fund((10, 1.0, 1)), "eq": fund((10, 1.99, 20))},
             navs, kinds, equity_room=1.0, month=month)
     assert take(5.0, 31) == dict(debt=pytest.approx(5.0))
-    assert take(5.0, 32) == dict(eq=pytest.approx(5.0))
+    assert take(5.0, 32) == dict(debt=pytest.approx(5.0))  # 12 months, not more
+    assert take(5.0, 33) == dict(eq=pytest.approx(5.0))
     assert take(25.0, 31) == dict(debt=pytest.approx(20.0), eq=pytest.approx(5.0))
 
 

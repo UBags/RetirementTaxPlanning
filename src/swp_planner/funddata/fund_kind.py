@@ -53,6 +53,21 @@ def benchmark_kind(fund_type: str, fund_name: str = "") -> str:
     return "debt"
 
 
+def true_type(fund_type: str, fund_name: str) -> str:
+    """The AMFI type, except that index funds and ETFs which hold debt or metal
+    say so. AMFI has one type for all of them, and tax, the least share of
+    equity and the credit check go by what they hold."""
+    t = " ".join(str(fund_type or "").lower().split())
+    if "index fund" not in t and "other etf" not in t or "debt scheme" in t:
+        return fund_type
+    if re.search(r"\b(gold|silver)\b", str(fund_name), re.I):
+        return "Other Scheme - Gold and Silver"
+    if _DEBT_NAME.search(str(fund_name)) and not _EQUITY_NAME.search(
+            str(fund_name)):
+        return "Debt Scheme - Index Funds"
+    return fund_type
+
+
 def forward_model(fund_type: str, fund_name: str) -> str:
     """Debt funds follow the rate cycle; the rest grow. Gold and silver are on
     the debt benchmark for want of a better one, but have no rate cycle."""

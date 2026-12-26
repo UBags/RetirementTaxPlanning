@@ -112,8 +112,7 @@ class PlanSolution:
     gross: Dict[int, float]
     net: Dict[int, float]
     targets: Dict[int, float]
-    #: FY -> amount by which cash in hand falls short. Only years that could
-    #: not respond appear here.
+    #: FY -> amount by which cash in hand falls short, whatever the reason.
     shortfalls: Dict[int, float] = field(default_factory=dict)
     #: FY -> amount by which cash in hand EXCEEDS the target, any year.
     #: Recorded separately because over-delivery is a different failure from
@@ -129,6 +128,8 @@ class PlanSolution:
     #: The chunk transitions it was solved with, so that anything projecting
     #: the same plan again (sensitivity, Monte Carlo) uses the same ones.
     transition_plan: object = None
+    #: (month of the plan, purse, which limit gave way) for new money
+    relaxed: list = field(default_factory=list)
 
     @property
     def total_shortfall(self) -> float:
@@ -261,10 +262,14 @@ def solve_schedule(
                 lim = abs(errors[fy]) * _MAX_STEP_MULT
                 adj = max(-lim, min(lim, errors[fy] / s))
             gross[fy] = max(0.0, gross[fy] + adj * step[fy])
+    else:
+        # Out of passes: what is reported has to belong to the last schedule
+        net = project(gross)
 
+    # Whatever the reason: a year that cannot respond, or one that was not
+    # solved in time, is short of its income all the same.
     shortfalls = {fy: targets[fy] - net.get(fy, 0.0)
-                  for fy in years
-                  if frozen[fy] and targets[fy] - net.get(fy, 0.0) > tol}
+                  for fy in years if targets[fy] - net.get(fy, 0.0) > tol}
     overdeliveries = {fy: net.get(fy, 0.0) - targets[fy]
                       for fy in years
                       if net.get(fy, 0.0) - targets[fy] > tol}
@@ -352,6 +357,7 @@ def project_plan(state, auto_transition: bool = True, **engine_kwargs):
 
     solution = solve_schedule(targets, project, scale=scale, tol=PLAN_TOL)
     solution.transition_plan = engine_kwargs.get("transition_plan")
-    p_monthly, p_yearly, h_monthly, h_yearly = Engine(
-        state, gross_schedule=solution.gross, **engine_kwargs).run()
+    engine = Engine(state, gross_schedule=solution.gross, **engine_kwargs)
+    p_monthly, p_yearly, h_monthly, h_yearly = engine.run()
+    solution.relaxed = engine.relaxed
     return p_monthly, p_yearly, h_monthly, h_yearly, solution

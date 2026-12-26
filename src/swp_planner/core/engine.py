@@ -607,7 +607,7 @@ class FolioSet:
                 take_val = min(lot_val, remaining)
                 take_units = take_val / nav
                 gain = take_units * (nav - lot.purchase_nav)
-                if month - lot.purchase_month < stcg_months:
+                if not long_term(month, lot, stcg_months):
                     stcg += max(0.0, gain)
                     loads += take_val * exit_load
                 else:
@@ -668,7 +668,7 @@ class FolioSet:
                     take_units *= fraction
                     gain *= fraction
                     slice_tax = budget_left
-                if month - lot.purchase_month < stcg_months:
+                if not long_term(month, lot, stcg_months):
                     stcg += max(0.0, gain)
                     loads += take_val * exit_load
                     net += take_val - take_val * exit_load
@@ -725,7 +725,7 @@ class FolioSet:
                 if remaining < 0.001:
                     new_lots.append(lot)
                     continue
-                if month - lot.purchase_month < stcg_months:
+                if not long_term(month, lot, stcg_months):
                     new_lots.append(lot)
                     continue
                 unrealised = lot.units * (nav - lot.purchase_nav)
@@ -798,17 +798,24 @@ def harvest_off():
         _HARVEST_OFF.reset(token)
 
 
+def long_term(month: int, lot: "Lot", months: int) -> bool:
+    """Whether a lot sold in `month` was held for MORE than `months`, as the
+    law wants it. Bought and sold in the same month of the year it may have
+    been held for exactly that long, or a day less, so that is not enough."""
+    return month - lot.purchase_month > months
+
+
 def _sell_ripe(bk: "FolioSet", nav: float, month: int, min_months: int,
                gain: float, value: float) -> Tuple[float, float]:
     """Sell from one fund until `gain` is realised or `value` is sold.
 
     Oldest units first in each folio, passing over folios whose next units
-    are under `min_months` old. Returns the value sold and the gain in it.
+    are not over `min_months` old. Returns the value sold and the gain in it.
     """
     sold = used = 0.0
     while gain - used > 1e-7 and value - sold > 1e-7:
         ripe = [f for f in bk.order if bk.folios[f].lots
-                and month - bk.folios[f].lots[0].purchase_month >= min_months]
+                and long_term(month, bk.folios[f].lots[0], min_months)]
         if not ripe:
             break
         folio = min(ripe, key=lambda f: bk.gain_fraction(f, nav))
@@ -1956,6 +1963,8 @@ class Engine:
         else:
             opening = dict.fromkeys(opening, 0.0)       # not in the schedule
 
+        self.relaxed = []
+
         def invest_inflow(purse, m, fy, buckets) -> Dict[str, float]:
             """Buy funds with the money due this month; what went into each
             type of fund, and the `total`."""
@@ -1973,12 +1982,14 @@ class Engine:
                         for n, b in buckets.items()}
                 other = (h_fund_buckets if purse == "personal"
                          else p_fund_buckets)
+                notes: List[str] = []
                 for n, v in allocate_inflow(
                         held, placed, mix, {**all_funds_map, **then, **now},
                         Limits.of(state.allocation_params, fy),
                         {n: b.current_value(p_fund_navs[n])
-                         for n, b in other.items()}).items():
+                         for n, b in other.items()}, notes).items():
                     buys[n] = buys.get(n, 0.0) + v
+                self.relaxed += [(m, purse, x) for x in notes]
             out = dict(debt=0.0, equity=0.0, other=0.0, total=spread + placed)
             for n, v in buys.items():
                 if v > 0:
@@ -3156,7 +3167,7 @@ class Engine:
 
         Equity gains past `equity_room`, the exemption left this year, are
         taxed at once, so equity then comes last. So does equity held for
-        under `stcg_holding_months`: its gains have no exemption and a higher
+        up to `stcg_holding_months`: its gains have no exemption and a higher
         rate, however small they are. Units leave a fund in a fixed order, so
         that goes for all units behind the first such one.
         """
@@ -3169,7 +3180,7 @@ class Engine:
                 nav = navs.get(n, 1.0)
                 blocked = blocked or (
                     fund_types.get(n) in ("equity", "other")
-                    and month - lot.purchase_month < config.stcg_holding_months)
+                    and not long_term(month, lot, config.stcg_holding_months))
                 if blocked:
                     too_young.add(len(queue))
                 queue.append((max(0.0, 1.0 - lot.purchase_nav / nav), n,
@@ -3254,8 +3265,7 @@ class Engine:
                 if remaining_budget < 0.001:
                     new_lots.append(lot)
                     continue
-                holding = m - lot.purchase_month
-                if holding < config.stcg_holding_months:
+                if not long_term(m, lot, config.stcg_holding_months):
                     new_lots.append(lot)
                     continue
                 unrealised_gain = lot.units * (nav - lot.purchase_nav)

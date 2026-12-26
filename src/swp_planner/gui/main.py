@@ -22,6 +22,7 @@ Changes vs v2:
 import csv
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 import traceback
@@ -1964,7 +1965,15 @@ class MainWindow(QMainWindow):
                     self, "Plan Falls Short",
                     f"The plan cannot meet its target in "
                     f"{len(solution.shortfalls)} year(s). The worst is "
-                    f"FY{worst}, short by {solution.shortfalls[worst]:.2f} L.")
+                    f"FY{worst}, short by {solution.shortfalls[worst]:.2f} L."
+                    + ("" if solution.converged else "\n\nThe calculation also "
+                       "ran out of tries before every year was settled, so the "
+                       "true shortfall may be smaller."))
+            if solution.relaxed:
+                from swp_planner.gui.book_dialog import relaxed_in_words
+                self.statusBar().showMessage(
+                    "Done. To place new money, some limits had to give way: "
+                    + relaxed_in_words(self.state, solution.relaxed, 2))
         except Exception:
             QMessageBox.critical(self, "Calculation Error", traceback.format_exc())
             self.statusBar().showMessage("Error.")
@@ -3649,8 +3658,14 @@ class MainWindow(QMainWindow):
                 "scenarios": [s.to_dict() for s in self.scenarios],
                 "active_scenario": self._active_scenario_idx,
             }
-            with open(path, "w", encoding="utf-8") as f:
+            # Written beside it and then put in its place, so that a crash
+            # leaves the project as it was
+            part = Path(path + ".part")
+            with open(part, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            part.replace(path)
             self.statusBar().showMessage(f"Saved: {path}")
             self._project_path = Path(path)
             for si in range(4):
@@ -5231,7 +5246,7 @@ class AllocateCapitalDialog(QDialog):
                     if col_type:
                         t = str(row.get(col_type, ""))
                         amfi_ft = t.strip()
-                        ftype = tax_category(t)
+                        ftype = tax_category(t, name)
                         _log.debug(f"    {name[:40]:<40s} AMFI='{t[:35]}' → {ftype}  alloc={alloc:.2f}")
                     std_used = _fb_pct(row, "Std_Dev_used", "Std_Dev_10Y", "Std_Dev_5Y", "Std_Dev_3Y")
                     dd_used  = _fb_pct(row, "Max_DD_used",  "Max_DD_10Y",  "Max_DD_5Y",  "Max_DD_3Y")
@@ -5418,7 +5433,7 @@ class AllocateCapitalDialog(QDialog):
                 if col_type:
                     t = str(row.get(col_type, ""))
                     amfi_ft = t.strip()
-                    ftype = tax_category(t)
+                    ftype = tax_category(t, name)
                 std_used = _fb_pct(row, "Std_Dev_used", "Std_Dev_10Y", "Std_Dev_5Y", "Std_Dev_3Y")
                 dd_used  = _fb_pct(row, "Max_DD_used",  "Max_DD_10Y",  "Max_DD_5Y",  "Max_DD_3Y")
                 new_funds.append(FundEntry(

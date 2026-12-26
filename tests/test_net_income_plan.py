@@ -221,3 +221,11 @@ def test_other_income_reduces_what_must_be_withdrawn():
     _, _, _, _, b = project_plan(rich)
     assert sum(b.gross.values()) < sum(a.gross.values()), (
         "other income should displace withdrawals, not stack on top")
+
+
+def test_a_year_that_is_not_solved_in_time_is_short():
+    """It used to be in neither the shortfalls nor the converged years."""
+    got = solve_schedule({1: 12.0}, lambda g: {1: 0.01 * g[1]})
+    assert not got.converged
+    assert got.net[1] == pytest.approx(0.01 * got.gross[1])
+    assert got.shortfalls[1] == pytest.approx(12 - got.net[1])

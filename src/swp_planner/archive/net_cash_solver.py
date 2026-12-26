@@ -140,21 +140,16 @@ def solve_gross_for_net(
         return SolveOutcome(0.0, net_at_zero, target, 0.0, False, True, 1)
 
     net_at_max = net_of_gross(max_gross)
-    if net_at_max < target - tol:
+    # Where relief is withdrawn, less can leave more in hand: the target may be
+    # met before the end though not at it
+    if net_at_max < target - tol and not any(
+            net_of_gross(g) >= target - tol
+            for g in _probe_points(max_gross, breakpoints)):
         return SolveOutcome(max_gross, net_at_max, target,
                             target - net_at_max, True, True, 2)
 
     # ── is cash in hand actually rising across the interval? ──────────────
-    grid = {max_gross * i / _PROBES for i in range(_PROBES + 1)}
-    for b in (breakpoints or ()):
-        b = float(b)
-        if 0.0 <= b <= max_gross:
-            grid.add(b)
-            # Straddle each kink: the slope changes AT it, so a sample either
-            # side is what reveals the direction on both.
-            grid.add(min(max_gross, b + 1e-4))
-            grid.add(max(0.0, b - 1e-4))
-    probes = sorted(grid)
+    probes = _probe_points(max_gross, breakpoints)
     values = [net_of_gross(g) for g in probes]
     monotone = all(b >= a - tol for a, b in zip(values, values[1:]))
     used = len(probes) + 2
@@ -179,6 +174,19 @@ def solve_gross_for_net(
         target, net_of_gross, 0.0, max_gross, tol, max_iter)
     return SolveOutcome(gross, net, target, max(0.0, target - net),
                         False, True, used + it)
+
+
+def _probe_points(max_gross, breakpoints):
+    grid = {max_gross * i / _PROBES for i in range(_PROBES + 1)}
+    for b in (breakpoints or ()):
+        b = float(b)
+        if 0.0 <= b <= max_gross:
+            grid.add(b)
+            # Straddle each kink: the slope changes AT it, so a sample either
+            # side is what reveals the direction on both.
+            grid.add(min(max_gross, b + 1e-4))
+            grid.add(max(0.0, b - 1e-4))
+    return sorted(grid)
 
 
 def _bisect_first_crossing(target, fn, lo, hi, tol, max_iter):

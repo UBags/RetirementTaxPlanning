@@ -387,8 +387,9 @@ class FundEntry:
         return w * self.trough_cagr + (1 - w) * self.peak_cagr
 
 
-def tax_category(amfi_fund_type: str) -> str:
+def tax_category(amfi_fund_type: str, name: str = "") -> str:
     """Map AMFI 'Fund Type' string to tax category: 'debt', 'equity', or 'other'.
+    Index funds and ETFs need the fund's `name` as well: see true_type().
 
     Tax categories (FY 2025-26 onwards):
       equity  — Equity-oriented (≥65% domestic equity): LTCG 12.5% + ₹1.25L exemption
@@ -396,7 +397,8 @@ def tax_category(amfi_fund_type: str) -> str:
       other   — Gold ETFs, International ETFs, non-equity ETFs, hybrid (35-65%):
                 LTCG 12.5% flat (>12m listed), no exemption, no indexation
     """
-    t = amfi_fund_type.lower()
+    from swp_planner.funddata.fund_kind import true_type
+    t = true_type(amfi_fund_type, name).lower()
     # Normalise multiple spaces
     import re
     t = re.sub(r'\s+', ' ', t).strip()
@@ -404,7 +406,7 @@ def tax_category(amfi_fund_type: str) -> str:
     # ── Equity-oriented (>= 65% domestic equity) ─────────────────────
     if any(k in t for k in ("equity scheme", "arbitrage")):
         return "equity"
-    if "index fund" in t:
+    if "index fund" in t and "debt scheme" not in t:
         # Nifty 50, Sensex index funds are equity-oriented
         return "equity"
     if "aggressive hybrid" in t:
