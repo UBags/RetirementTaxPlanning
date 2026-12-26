@@ -24,48 +24,31 @@ Two simulation modes are available:
     ``block_length`` consecutive years so that multi-year bear/bull runs
     are kept intact as a unit.
 
-    Data acquisition:
-      * Equity: mfapi.in public API → Nifty 50 Index Fund (UTI/HDFC/Nippon)
-        NAV history.  Same API used by get_funds_data.py; works wherever
-        get_funds_data.py works.  Tries 6 scheme codes in order of data
-        length (UTI Regular has data from ~2000).
-        NAV discontinuities (splits/consolidations) are corrected using the
-        same _NAV_BASE_FIXES table and auto-detect logic from get_funds_data.py.
-        Falls back to AMFI portal DownloadNAVHistoryReport (same domain as
-        NAVAll.txt) if mfapi.in fails for all codes.
-        Fetched series saved to <script_dir>/mc_nifty50_nav.csv so subsequent
-        runs skip the download (refreshed if file is >7 days old).
+    Where it comes from:
+      * Equity: the Nifty 50 at the end of each March, built in
+        (NIFTY_50_MARCH).
       * Debt: Nifty Composite Debt Index extracted directly from the embedded
         _NIFTY_DEBT_DATA table in get_funds_data.py — NO network call needed.
         Pre-2016 months stitched with synthetic 5Y bond model (same as
         get_funds_data.get_debt_benchmark_monthly).
-        Fetched series saved to <script_dir>/mc_debt_index.csv for audit.
+        Kept for a week in data/cache/mc_debt_index.csv.
 
-    WHY BOTH EQUITY AND DEBT SERIES?
-    The portfolio is almost always a MIX of equity and debt funds.  Using only
-    one historical series would misstate the simulated volatility:
-      • 80% debt / 20% equity  →  ~4% annual std, not equity's ~22%.
-      • 80% equity / 20% debt  →  ~18% annual std, not debt's ~2%.
-    The blended portfolio return for each simulated year is:
-        r_portfolio = (w_equity + w_other) * r_equity_centred
-                    +  w_debt              * r_debt_centred
-    where equity and debt blocks share the same block-start index, preserving
-    the historically observed correlation between crashes in both markets.
-    "Other" (Gold ETFs, hybrid, international) is treated as equity for
-    volatility purposes — a conservative / higher-vol assumption.
+    WHAT IS TAKEN FROM HISTORY
+    How far each year was from the average of its index, not its level. For a
+    year of the plan the deviations of Nifty 50 and of the debt index are
+    weighted by what the plan holds in that very year, and scaled by how much
+    the funds held move compared with the index (standard deviations, both from
+    monthly figures): an equity savings fund is not the Nifty, nor a money
+    market fund the composite debt index. Gold, hybrid and foreign funds go
+    with the Nifty.
 
-    Anchoring:
-    Raw historical returns are *centred* per-FY to each chunk's expected return:
-        r_centred = r_historical - mean(r_history) + mu_det[fy]
-    This preserves historical volatility / tail shape while keeping the
-    simulation mean aligned to each chunk's return assumption.
-    Per-FY return band (HANDOVER 2.2), deliberately asymmetric:
+    Years are joined by date. Only financial years that both series have are
+    used, March to March, and blocks are taken from an unbroken run of them, so
+    that what happened to both in 2008-09 stays together.
+
+    Band (HANDOVER 2.2), deliberately asymmetric, on the blended return:
         floor = mu_det[fy] − 2.5 × sigma[fy]
         cap   = mu_det[fy] + 3.0 × sigma[fy]
-    Both are applied AFTER per-FY centring, so both are measured from
-    mu_det rather than from the raw historical mean.  The base return is
-    already left-skewed by the min(Avg_CAGR_*) choice (HANDOVER 2.1), so
-    less downside room is needed and the upside tail is given more.
 
 2.  LOG-NORMAL (``use_bootstrap=False``, or automatic fallback)
     ─────────────────────────────────────────────────────────────
@@ -73,10 +56,25 @@ Two simulation modes are available:
     (perfect-correlation upper bound = sum(w_i * sigma_i), matching the
     'Std:X.XX%' shown in View Fund Selection & Allocation).
 
-OUTPUT (MCResults)
-──────────────────
-All fields from the original version are preserved for backward compatibility.
-New metadata fields: method_used, n_equity_years, n_debt_years, block_length.
+CREDIT CRISES
+─────────────
+The history of an index says little about a fund whose bonds default. So on
+top, and not averaged out again, there is a chance each year that debt funds
+other than gilt and overnight lose part of their value, all at once. Both
+figures are assumptions for the user to set, not estimates.
+
+HOW A YEAR IS PROJECTED
+───────────────────────
+From the plan itself: what each purse has at the start, its growth, and the
+money that comes in and goes out, each with its growth to the end of the year.
+A simulated year multiplies what was there all year by
+(1 + simulated) / (1 + planned), and money that came or went during it by the
+square root of that. Without any volatility the result is the plan. Withdrawals stay as planned; where one purse runs out the other pays.
+Taxes are those of the plan.
+
+A path fails when income is not met (`ruin`), not when nothing is held: a plan
+whose first money comes in its second year has not failed in its first.
+`depleted_by_fy` has the share of paths with nothing left.
 """
 
 from __future__ import annotations
@@ -86,7 +84,7 @@ import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 
@@ -127,7 +125,7 @@ class MCResults:
     cash_p95: np.ndarray
     cash_det: np.ndarray        # deterministic base-case net cash (30,)
 
-    # Shape (30,) – fraction of sims ruined BY this FY
+    # Shape (30,) – fraction of sims whose income was not met BY this FY
     ruin_by_fy: np.ndarray
 
     # Raw arrays (n_sims, 30) – kept for fan chart + worst/best paths (float32)
@@ -176,13 +174,60 @@ class MCResults:
     n_equity_years: int = 0              # Nifty 50 years in historical pool
     n_debt_years:   int = 0              # Debt Index years in historical pool
     block_length:   int = 3              # bootstrap block length in years
+    #: Share of sims that had money and then had none left, by FY
+    depleted_by_fy: Optional[np.ndarray] = None
+    #: Share of simulated years cut off at the band
+    clamped: float = 0.0
+    #: The financial years history was drawn from: "2006-07 to 2024-25"
+    history: str = ""
+    credit_chance: float = 0.0
+    credit_loss: float = 0.0
+
+
+@dataclass(frozen=True)
+class History:
+    """An index, by financial year."""
+    returns: dict               # {year in which it begins: fraction}
+    sigma: float                # a year, from monthly returns
+
+    def __len__(self) -> int:
+        return len(self.returns)
+
+
+def _fy_returns(monthly_levels: "pd.Series", low: float, high: float) -> History:
+    """From month-end levels. A financial year goes from the end of one March to
+    the end of the next: twelve months, not the eleven from the end of April."""
+    march = {d.year: float(v) for d, v in monthly_levels.items()
+             if d.month == 3}
+    out = {y: march[y + 1] / march[y] - 1.0 for y in sorted(march)
+           if y + 1 in march}
+    # Ten years, as `std_dev` of a fund at most is
+    monthly = monthly_levels.pct_change().dropna().iloc[-120:]
+    return History({y: r for y, r in out.items() if low <= r <= high},
+                   float(monthly.std() * math.sqrt(12)))
+
+
+def nifty_history() -> History:
+    """The Nifty 50 by financial year."""
+    m = NIFTY_50_MARCH
+    return History({y: m[y + 1] / m[y] - 1.0 for y in m if y + 1 in m},
+                   NIFTY_50_SIGMA)
+
+
+def _joined(eq: History, debt: History) -> list:
+    """The longest unbroken run of financial years that both have."""
+    best, run = [], []
+    for y in sorted(set(eq.returns) & set(debt.returns)):
+        run = run + [y] if run and run[-1] == y - 1 else [y]
+        if len(run) > len(best):
+            best = run
+    return best
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Cache file paths  (data/cache/, see swp_planner.paths)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_EQUITY_CACHE_CSV = CACHE_DIR / "mc_nifty50_nav.csv"
 _DEBT_CACHE_CSV   = CACHE_DIR / "mc_debt_index.csv"
 _CACHE_MAX_AGE_DAYS = 7          # re-download if cached file is older than this
 
@@ -195,294 +240,66 @@ def _cache_is_fresh(path: Path) -> bool:
     return age < timedelta(days=_CACHE_MAX_AGE_DAYS)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# NAV split / consolidation correction
-# Mirrors the _NAV_BASE_FIXES table + auto-detect logic in get_funds_data.py.
+# Nifty 50  –  part of the program, no download
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Hard-coded known discontinuities for Nifty 50 index-related funds.
-# Format: scheme_code_str → (cutoff_date_str, multiplier_for_navs_BEFORE_cutoff)
-# Multiplier > 1  → pre-split NAVs scaled UP   (consolidation: low → high NAV)
-# Multiplier < 1  → pre-split NAVs scaled DOWN  (split: high → low NAV)
-_NAV_BASE_FIXES: dict[str, tuple[str, float]] = {
-    # ── Nifty 50 ETF face-value splits (high → low NAV) ──────────────────
-    "112351": ("2017-07-28", 1 / 10),    # Kotak Nifty 50 ETF
-    "135320": ("2023-09-26", 1 / 10),    # UTI Nifty 50 ETF
-    "135853": ("2021-02-22", 1 / 10),    # HDFC Nifty 50 ETF
-    "115512": ("2021-11-29", 1 / 10),    # ABSL Nifty 50 ETF
-    # ── Overnight / Liquid fund consolidations (low → high NAV) ──────────
-    "120785": ("2018-05-03", 100),       # UTI Overnight Fund (wrong code guard)
-    "140196": ("2017-07-02", 100),       # Edelweiss Liquid Fund
-    "145536": ("2022-08-17",  10),       # ICICI Prudential Overnight Fund
+#: Close on the last trading day of each March (NSE). Without dividends, which
+#: does not matter here: only how far a year was from the average is used.
+#: Add a figure every April.
+NIFTY_50_MARCH = {
+    2000: 1528.45, 2001: 1148.20, 2002: 1129.55, 2003: 978.20, 2004: 1771.90,
+    2005: 2035.65, 2006: 3402.55, 2007: 3821.55, 2008: 4734.50, 2009: 3020.95,
+    2010: 5249.10, 2011: 5833.75, 2012: 5295.55, 2013: 5682.55, 2014: 6704.20,
+    2015: 8491.00, 2016: 7738.40, 2017: 9173.75, 2018: 10113.70,
+    2019: 11623.90, 2020: 8597.75, 2021: 14690.70, 2022: 17464.75,
+    2023: 17359.75, 2024: 22326.90, 2025: 23519.35, 2026: 22331.40,
 }
+#: A year, from ten years of monthly returns, as `std_dev` of a fund is: that
+#: of the index funds on the Nifty 50
+NIFTY_50_SIGMA = 0.1665
 
-
-def _apply_nav_fixes(df: "pd.DataFrame", code_str: str) -> "pd.DataFrame":
-    """
-    Apply NAV split/consolidation corrections to a DataFrame with columns
-    ['date', 'nav'] sorted ascending by date.
-
-    Step 1: Apply hard-coded fix from _NAV_BASE_FIXES if the code is known.
-    Step 2: If no hard-coded fix, run auto-detect: look for a single-day NAV
-            change > 60% in either direction (same logic as get_funds_data.py).
-    Returns the corrected DataFrame (copy, original untouched).
-    """
-    import pandas as pd
-
-    df = df.copy()
-
-    if code_str in _NAV_BASE_FIXES:
-        cutoff_str, multiplier = _NAV_BASE_FIXES[code_str]
-        cutoff = pd.Timestamp(cutoff_str)
-        mask = df["date"] < cutoff
-        df.loc[mask, "nav"] = df.loc[mask, "nav"] * multiplier
-        return df
-
-    # Auto-detect: scan for a single large NAV jump (one fix per fund)
-    navs  = df["nav"].values
-    dates = df["date"].values
-    for i in range(1, len(navs)):
-        if navs[i - 1] <= 0:
-            continue
-        ratio = navs[i] / navs[i - 1]
-        if ratio < 0.40:                        # Split: NAV fell > 60%
-            if ratio < 0.02:
-                multiplier = 1 / 100
-            elif ratio < 0.15:
-                multiplier = 1 / 10
-            else:
-                multiplier = ratio
-            mask = df["date"] < dates[i]
-            df.loc[mask, "nav"] = df.loc[mask, "nav"] * multiplier
-            break
-        elif ratio > 2.5:                       # Consolidation: NAV jumped
-            if ratio > 50:
-                multiplier = 100
-            elif ratio > 5:
-                multiplier = 10
-            else:
-                multiplier = ratio
-            mask = df["date"] < dates[i]
-            df.loc[mask, "nav"] = df.loc[mask, "nav"] * multiplier
-            break
-
-    return df
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Nifty 50 equity proxy  –  mfapi.in → AMFI portal fallback, with CSV cache
-# ─────────────────────────────────────────────────────────────────────────────
-
-# Scheme codes tried in order; UTI Regular (101035) has data from ~2000 and
-# is the longest available Nifty 50 index fund series.
-_NIFTY50_SCHEME_CODES = [
-    ("101035", "UTI Nifty 50 Index Fund Regular Growth"),        # from ~2000
-    ("100644", "HDFC Index Fund Nifty 50 Plan Regular Growth"),  # from ~2002
-    ("120716", "UTI Nifty 50 Index Fund Direct Growth"),         # from 2013
-    ("120468", "HDFC Index Fund Nifty 50 Plan Direct Growth"),   # from 2013
-    ("120594", "Nippon India Index Fund Nifty 50 Direct"),       # from 2013
-    ("122639", "SBI Nifty 50 Index Fund Direct Growth"),         # from 2013
-]
-_MIN_EQUITY_FY = 15   # minimum complete April–March FYs required
-
-
-def _nav_df_from_mfapi(scheme_code: str) -> "Optional[pd.DataFrame]":
-    """
-    Fetch daily NAV history from mfapi.in.
-    Returns DataFrame ['date', 'nav'] sorted ascending, or None on failure.
-    """
-    try:
-        import pandas as pd
-        import requests
-        resp = requests.get(
-            f"https://api.mfapi.in/mf/{scheme_code}",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20,
-        )
-        resp.raise_for_status()
-        records = resp.json().get("data", [])
-        if not records:
-            return None
-        df = pd.DataFrame(records)
-        df["date"] = pd.to_datetime(df["date"], dayfirst=True, errors="coerce")
-        df["nav"]  = pd.to_numeric(df["nav"], errors="coerce")
-        df = df.dropna(subset=["date", "nav"]).sort_values("date").reset_index(drop=True)
-        return df if not df.empty else None
-    except Exception:
-        return None
-
-
-def _nav_df_from_amfi_portal(scheme_code: str) -> "Optional[pd.DataFrame]":
-    """
-    Fetch daily NAV history from the AMFI portal DownloadNAVHistoryReport.
-    Same domain as NAVAll.txt (portal.amfiindia.com) — proven reachable.
-    Returns DataFrame ['date', 'nav'] sorted ascending, or None on failure.
-    """
-    try:
-        import pandas as pd
-        import requests
-        url = (
-            "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx"
-            f"?frmdt=01-Apr-2000&todt=31-Mar-2030&Sch={scheme_code}"
-        )
-        resp = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        rows = []
-        for line in resp.text.splitlines():
-            parts = line.split(";")
-            if len(parts) < 6:
-                continue
-            try:
-                nav_val  = float(parts[2].strip())
-                date_val = pd.to_datetime(parts[5].strip(), dayfirst=True,
-                                          errors="coerce")
-                if date_val is not pd.NaT and nav_val > 0:
-                    rows.append({"date": date_val, "nav": nav_val})
-            except (ValueError, IndexError):
-                continue
-        if not rows:
-            return None
-        df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-        return df if not df.empty else None
-    except Exception:
-        return None
-
-
-def _nav_df_to_fy_returns(df: "pd.DataFrame") -> "Optional[np.ndarray]":
-    """
-    Convert a daily NAV DataFrame (['date', 'nav'], sorted ascending) to
-    April-to-March (Indian FY) annual return fractions.
-    Returns None if fewer than _MIN_EQUITY_FY complete FYs are found.
-    """
-    eom = df.set_index("date")["nav"].resample("ME").last().dropna()
-    annual = []
-    fy_starts = sorted(set(
-        d.year if d.month >= 4 else d.year - 1 for d in eom.index))
-    for fy in fy_starts:
-        apr = eom[(eom.index.year == fy)     & (eom.index.month == 4)]
-        mar = eom[(eom.index.year == fy + 1) & (eom.index.month == 3)]
-        if apr.empty or mar.empty:
-            continue
-        r = float(mar.iloc[-1] / apr.iloc[0]) - 1.0
-        if -0.90 <= r <= 4.0:   # sanity bounds
-            annual.append(r)
-    return np.array(annual) if len(annual) >= _MIN_EQUITY_FY else None
-
-
-def _load_equity_cache() -> "Optional[pd.DataFrame]":
-    """Load the cached NAV DataFrame from CSV (mc_nifty50_nav.csv).
-    Returns None if file is missing or stale (> _CACHE_MAX_AGE_DAYS old)."""
-    if not _cache_is_fresh(_EQUITY_CACHE_CSV):
-        return None
-    try:
-        import pandas as pd
-        df = pd.read_csv(_EQUITY_CACHE_CSV, parse_dates=["date"])
-        df["nav"] = pd.to_numeric(df["nav"], errors="coerce")
-        df = df.dropna(subset=["date", "nav"]).sort_values("date").reset_index(drop=True)
-        return df if not df.empty else None
-    except Exception:
-        return None
-
-
-def _save_equity_cache(df: "pd.DataFrame") -> None:
-    """Save equity NAV DataFrame to mc_nifty50_nav.csv.
-    Columns saved: date (YYYY-MM-DD), nav.  Failure is non-fatal."""
-    try:
-        df[["date", "nav"]].to_csv(
-            ensure_parent(_EQUITY_CACHE_CSV), index=False, date_format="%Y-%m-%d")
-    except Exception:
-        pass
-
-
-def _fetch_nifty50_annual_returns() -> "Optional[np.ndarray]":
-    """
-    Return Nifty 50 April-to-March annual returns as a float array.
-
-    Sources tried in order:
-      1. Local CSV cache (mc_nifty50_nav.csv) — skips download for 7 days.
-      2. mfapi.in API (same as get_funds_data.py) for each of 6 scheme codes.
-      3. AMFI portal DownloadNAVHistoryReport (same domain as NAVAll.txt).
-    In steps 2-3, NAV split/consolidation corrections are applied before
-    computing annual returns.  The best result (most FY years) is cached.
-
-    Returns None only if all sources fail for all scheme codes.
-    """
-
-    # ── 1. Try local cache ────────────────────────────────────────────────────
-    cached_df = _load_equity_cache()
-    if cached_df is not None:
-        result = _nav_df_to_fy_returns(cached_df)
-        if result is not None:
-            return result
-
-    # ── 2 & 3. Try each scheme code via mfapi then AMFI portal ───────────────
-    best_df: Optional[pd.DataFrame] = None
-    best_n_years = 0
-
-    for code, _name in _NIFTY50_SCHEME_CODES:
-        for fetch_fn in (_nav_df_from_mfapi, _nav_df_from_amfi_portal):
-            df = fetch_fn(code)
-            if df is None:
-                continue
-            df = _apply_nav_fixes(df, code)
-            result = _nav_df_to_fy_returns(df)
-            if result is not None and len(result) > best_n_years:
-                best_n_years = len(result)
-                best_df = df
-                if best_n_years >= 20:   # 20+ years is plenty; stop searching
-                    break
-        if best_n_years >= 20:
-            break
-
-    if best_df is not None:
-        _save_equity_cache(best_df)          # write mc_nifty50_nav.csv
-        return _nav_df_to_fy_returns(best_df)
-
-    return None
+_MIN_JOINED = 10      # years in a row that both histories have
+#: Rs lakh a year. Less than this unpaid is rounding
+NOT_MET = 0.01
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Nifty Composite Debt Index — extracted from get_funds_data.py (zero network)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _load_debt_cache() -> "Optional[np.ndarray]":
+def _load_debt_cache() -> Optional[History]:
     """Load cached debt annual returns from mc_debt_index.csv.
-    Returns None if missing or stale."""
+    Returns None if missing or stale. Files from before returns were taken from
+    March to March have no `march_to_march` column, and are made again."""
     if not _cache_is_fresh(_DEBT_CACHE_CSV):
         return None
     try:
         import pandas as pd
         df = pd.read_csv(_DEBT_CACHE_CSV)
-        col = "annual_return_fraction"
-        if col not in df.columns:
+        if len(df) < 10:
             return None
-        arr = pd.to_numeric(df[col], errors="coerce").dropna().values
-        return arr if len(arr) >= 10 else None
+        return History({int(fy[2:6]): float(r) for fy, r in zip(
+            df["fy"], df["march_to_march"])}, float(df["sigma"].iloc[0]))
     except Exception:
         return None
 
 
-def _save_debt_cache(annual_returns: np.ndarray,
-                     fy_labels: "list[str]") -> None:
-    """Save debt annual returns to mc_debt_index.csv.
-    Columns: fy (e.g. 'FY2000-2001'), annual_return_fraction."""
+def _save_debt_cache(h: History) -> None:
+    """Columns: fy (e.g. 'FY2000-2001'), march_to_march, sigma."""
     try:
         import pandas as pd
         pd.DataFrame({
-            "fy": fy_labels,
-            "annual_return_fraction": annual_returns,
+            "fy": [f"FY{y}-{y + 1}" for y in h.returns],
+            "march_to_march": list(h.returns.values()),
+            "sigma": h.sigma,
         }).to_csv(ensure_parent(_DEBT_CACHE_CSV), index=False)
     except Exception:
         pass
 
 
-def _fetch_debt_index_annual_returns() -> "Optional[np.ndarray]":
+def debt_history() -> Optional[History]:
     """
-    Return Nifty Composite Debt Index April-to-March annual returns.
+    Return Nifty Composite Debt Index returns by financial year.
 
     Source: embedded _NIFTY_DEBT_DATA in get_funds_data.py (weekly Nifty
     Composite Debt Index prices, Apr-2016 → present) stitched with a
@@ -515,26 +332,11 @@ def _fetch_debt_index_annual_returns() -> "Optional[np.ndarray]":
         monthly.index = pd.DatetimeIndex(monthly.index)
         prices = (1.0 + monthly).cumprod()
 
-        annual_rets: list[float] = []
-        fy_labels:   list[str]   = []
-        fy_starts = sorted(set(
-            d.year if d.month >= 4 else d.year - 1 for d in prices.index))
-        for fy in fy_starts:
-            apr = prices[(prices.index.year == fy)     & (prices.index.month == 4)]
-            mar = prices[(prices.index.year == fy + 1) & (prices.index.month == 3)]
-            if apr.empty or mar.empty:
-                continue
-            r = float(mar.iloc[-1] / apr.iloc[0]) - 1.0
-            if -0.50 <= r <= 0.50:   # sanity bounds for debt
-                annual_rets.append(r)
-                fy_labels.append(f"FY{fy}-{fy + 1}")
-
-        if len(annual_rets) < 10:
+        got = _fy_returns(prices, -0.50, 0.50)      # sanity bounds for debt
+        if len(got) < 10:
             return None
-
-        arr = np.array(annual_rets)
-        _save_debt_cache(arr, fy_labels)     # write mc_debt_index.csv
-        return arr
+        _save_debt_cache(got)                       # write mc_debt_index.csv
+        return got
 
     except Exception:
         return None
@@ -545,11 +347,10 @@ def _fetch_debt_index_annual_returns() -> "Optional[np.ndarray]":
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _block_bootstrap_returns(
-    eq_hist:       np.ndarray,   # equity annual returns, shape (n_e,)
-    dbt_hist:      np.ndarray,   # debt annual returns,   shape (n_d,)
-    w_equity:      float,        # equity weight (0–1)
-    w_debt:        float,        # debt weight   (0–1)
-    w_other:       float,        # other weight  (0–1) — treated as equity proxy
+    eq_dev:        np.ndarray,   # equity: each year less the average, (n,)
+    dbt_dev:       np.ndarray,   # debt, for the same years, (n,)
+    w_equity,                    # (30,) or a number: weight x how much the
+    w_debt,                      #   funds held move compared with the index
     mu_det:        np.ndarray,   # per-FY deterministic expected returns (30,)
     n_sims:        int,
     block_length:  int,
@@ -558,78 +359,86 @@ def _block_bootstrap_returns(
     rng:           np.random.Generator,
 ) -> np.ndarray:
     """
-    Generate (n_sims, 30) portfolio returns via FULLY VECTORISED block bootstrap.
+    (n_sims, 30) portfolio returns in blocks of consecutive years.
 
-    No Python loop over simulations — all n_sims paths built in two NumPy
-    fancy-index gather operations.
-
-    Algorithm:
-      1. Draw ALL (n_sims × n_blocks) block-start indices at once.
-         Equity and debt share the SAME indices → preserves observed crisis
-         correlation (both asset classes crash together).
-      2. Build integer index arrays eq_idx / dbt_idx of shape (n_sims, 30)
-         in a tiny inner loop over n_blocks (≤ 10 iterations regardless of
-         n_sims), clamping each start to avoid overrunning either history array.
-      3. Gather all returns in two vectorised fancy-index ops:
-           raw_eq  = eq_hist[eq_idx]    # (n_sims, 30) — C-level loop
-           raw_dbt = dbt_hist[dbt_idx]
-      4. Centre per-FY (using mu_det), blend, and floor — all element-wise array ops.
-
-    ~13× faster than the equivalent Python loop (e.g. 22 ms vs 340 ms for
-    10 000 simulations).
+    Both series are drawn with the same years, which keeps what happened to
+    them together. All starts are drawn at once; the only loop is over blocks.
     """
-    N_YEARS  = 30
-    n_e, n_d = len(eq_hist), len(dbt_hist)
+    N_YEARS = 30
+    n = len(eq_dev)
+    if n != len(dbt_dev):
+        raise ValueError("Equity and debt have to be for the same years.")
+    block = max(1, min(block_length, n))
+    n_blocks = math.ceil(N_YEARS / block)
+    starts = rng.integers(0, n - block + 1, size=(n_sims, n_blocks))
+    idx = (starts[:, :, None] + np.arange(block)).reshape(n_sims, -1)[:, :N_YEARS]
 
-    # Clamp block_length to the shortest available history so that
-    # np.random.integers never receives a non-positive upper bound.
-    effective_block = min(block_length, n_e, n_d)
-    if effective_block < 1:
-        effective_block = 1
+    port = mu_det + w_equity * eq_dev[idx] + w_debt * dbt_dev[idx]
+    # HANDOVER 2.2: both bounds are measured from mu_det
+    return np.minimum(np.maximum(port, floors), caps)
 
-    n_blocks = math.ceil(N_YEARS / effective_block)
-    eq_mean  = float(eq_hist.mean())
-    dbt_mean = float(dbt_hist.mean())
 
-    # Shared upper bound so the same block-start index fits both series
-    max_start = min(max(0, n_e - effective_block), max(0, n_d - effective_block))
+def _held(state: AppState, det_y) -> dict:
+    """What is held at the start of each year, as shares (30,): `equity` (with
+    gold, hybrid and foreign funds), `debt`, and `credit`, the part of it in
+    debt funds other than gilt and overnight. With `sigma_equity` and
+    `sigma_debt`, the volatility of the funds in each, None where not known."""
+    out = {k: np.zeros(30) for k in ("equity", "debt", "credit")}
+    sig = {k: [None] * 30 for k in ("equity", "debt")}
+    for i in range(30):
+        y = det_y[max(0, i - 1)]                    # the year before's end
+        value = {k: getattr(y, f"corpus_{k}_personal")
+                 + getattr(y, f"corpus_{k}_huf")
+                 for k in ("debt", "equity", "other")}
+        total = sum(value.values())
+        funds = state.get_funds_for_year(i + 1)
+        if total <= 1e-9:                           # nothing yet: the mix
+            value = {k: sum(f.allocation for f in funds if f.fund_type == k)
+                     for k in value}
+            total = sum(value.values()) or 1.0
+        out["debt"][i] = value["debt"] / total
+        out["equity"][i] = 1.0 - out["debt"][i] if any(
+            value.values()) else 0.0
+        for k in sig:
+            mine = [f for f in funds if (f.fund_type == "debt") == (k == "debt")]
+            known = [f for f in mine if f.std_dev]
+            w = sum(f.allocation for f in known)
+            if w > 0:
+                sig[k][i] = sum(f.allocation * f.std_dev for f in known) / w / 100
+            elif i:                                 # left from earlier periods
+                sig[k][i] = sig[k][i - 1]
+            if k == "debt":
+                risky = sum(f.allocation for f in mine if not any(
+                    x in (f.amfi_fund_type or "").lower()
+                    for x in ("gilt", "overnight")))
+                whole = sum(f.allocation for f in mine)
+                out["credit"][i] = out["debt"][i] * (
+                    risky / whole if whole else 1.0)
+    return {**out, "sigma_equity": sig["equity"], "sigma_debt": sig["debt"]}
 
-    # ── Step 1: draw all block starts at once — shape (n_sims, n_blocks) ─────
-    starts = rng.integers(0, max_start + 1, size=(n_sims, n_blocks))
 
-    # ── Step 2: build per-position index arrays ───────────────────────────────
-    # eq_idx[sim, year] = index into eq_hist for that sim at that year position
-    eq_idx  = np.empty((n_sims, N_YEARS), dtype=np.intp)
-    dbt_idx = np.empty((n_sims, N_YEARS), dtype=np.intp)
-
-    pos = 0
-    for b in range(n_blocks):
-        if pos >= N_YEARS:
+def _flows(rows, start: float) -> Tuple[np.ndarray, ...]:
+    """Of a purse, by year (30,): what a rupee held all year grows to, money in
+    and money out with growth to the end of the year, and money out as paid."""
+    grow, came, went, paid = (np.ones(30), np.zeros(30), np.zeros(30),
+                              np.zeros(30))
+    has = start
+    for r in rows:
+        i = r.fy_year - 1
+        end = r.corpus_debt_end + r.corpus_equity_end + r.corpus_other_end
+        if i >= 30:
             break
-        take = min(effective_block, N_YEARS - pos)
-        # Clamp so slice never overruns either history array
-        se = np.minimum(starts[:, b], n_e - take)   # shape (n_sims,)
-        sd = np.minimum(starts[:, b], n_d - take)
-        for off in range(take):
-            eq_idx [:, pos + off] = se + off
-            dbt_idx[:, pos + off] = sd + off
-        pos += take
-
-    # ── Step 3: gather all returns in two vectorised ops ─────────────────────
-    raw_eq  = eq_hist [eq_idx]    # (n_sims, 30) — one C-level gather
-    raw_dbt = dbt_hist[dbt_idx]   # (n_sims, 30)
-
-    # ── Step 4: centre per-FY, blend, apply the per-FY band ──────────────────
-    # Centre each bootstrapped year around its chunk-specific mu_det rather
-    # than a single global mean.  mu_det shape (30,) broadcasts over sims.
-    port = ((w_equity + w_other) * (raw_eq  - eq_mean  + mu_det[np.newaxis, :]) +
-             w_debt              * (raw_dbt  - dbt_mean + mu_det[np.newaxis, :]))
-    # HANDOVER 2.2: clamp AFTER centring, so both bounds are measured from
-    # mu_det and not from whatever this bootstrap sample happened to average.
-    port = np.maximum(port, floors[np.newaxis, :])
-    port = np.minimum(port, caps[np.newaxis, :])
-
-    return port
+        out = r.wd_debt + r.wd_equity + r.wd_other
+        new = r.windfall_personal + r.windfall_huf
+        if r.month_idx == 0 and start > 0:
+            new = max(0.0, new - start)             # shown as money in
+        g = (end + out - new) / has if has > 1e-9 else 1.0
+        grow[i] *= g
+        came[i] = came[i] * g + new
+        went[i] = went[i] * g + out
+        paid[i] += out
+        has = end
+    return grow, came, went, paid
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -740,9 +549,11 @@ def run_monte_carlo(
     block_length:   int   = 3,
     gross_schedule: Optional[dict] = None,
     transition_plan=None,
+    credit_chance:  float = 0.0,
+    credit_loss:    float = 0.0,
 ) -> MCResults:
     """
-    Run Monte Carlo sequence-of-returns simulation.
+    Run Monte Carlo sequence-of-returns simulation. See the module docstring.
 
     Parameters
     ----------
@@ -758,6 +569,11 @@ def run_monte_carlo(
         Falls back to log-normal if data is unavailable.
     block_length  : Consecutive years per bootstrap block (default 3).
         Larger values = stronger volatility clustering.
+    gross_schedule : The withdrawals project_plan() settled on. With it, a year
+        in which the plan itself does not meet its income counts as not met in
+        every path. Without it annual_requirements are gross withdrawals.
+    credit_chance, credit_loss : 0 to 1. Each year, how likely a credit crisis
+        is, and how much debt funds other than gilt and overnight then lose.
     """
     # Every array below is MC_FIXED_HORIZON-long.  A shorter or longer plan
     # would silently get a 30-year answer, so refuse instead: wrong numbers
@@ -785,54 +601,6 @@ def run_monte_carlo(
     floors = mu_det - floor_multiplier * sigmas
     caps   = mu_det + cap_multiplier   * sigmas
 
-    # ── Select simulation method ──────────────────────────────────────────────
-    method_used  = "log_normal"
-    n_eq_yrs = n_dbt_yrs = 0
-
-    if use_bootstrap:
-        eq_hist  = _fetch_nifty50_annual_returns()
-        dbt_hist = _fetch_debt_index_annual_returns()
-
-        if eq_hist is not None and dbt_hist is not None:
-            n_eq_yrs  = len(eq_hist)
-            n_dbt_yrs = len(dbt_hist)
-
-            total = state.total_allocation()
-            if total > 0:
-                w_eq  = state.total_equity_allocation() / total
-                w_dbt = state.total_debt_allocation()   / total
-                w_oth = state.total_other_allocation()  / total
-            else:
-                w_eq, w_dbt, w_oth = 0.2, 0.8, 0.0
-
-            r_sim       = _block_bootstrap_returns(
-                eq_hist=eq_hist, dbt_hist=dbt_hist,
-                w_equity=w_eq, w_debt=w_dbt, w_other=w_oth,
-                mu_det=mu_det, n_sims=n_sims, block_length=block_length,
-                floors=floors, caps=caps, rng=rng,
-            )
-            method_used = "block_bootstrap"
-
-        else:
-            if eq_hist is None and dbt_hist is None:
-                _what = ("both Nifty 50 equity NAV (mfapi.in / AMFI portal) "
-                         "and Debt Index (get_funds_data) unavailable")
-            elif eq_hist is None:
-                _what = ("Nifty 50 equity NAV unavailable — tried mfapi.in "
-                         "and AMFI portal for all scheme codes")
-            else:
-                _what = ("Debt Index unavailable — get_funds_data.py not "
-                         "importable or data too short")
-            import textwrap as _tw
-            _msg = _tw.fill(
-                f"Block bootstrap: {_what}. Falling back to log-normal.",
-                width=80,
-            )
-            warnings.warn(_msg, RuntimeWarning, stacklevel=2)
-            r_sim = _lognormal_returns(mu_det, sigmas, n_sims, floors, caps, rng)
-    else:
-        r_sim = _lognormal_returns(mu_det, sigmas, n_sims, floors, caps, rng)
-
     # ── Deterministic base from engine ───────────────────────────────────────
     from swp_planner.core.engine import Engine
     from swp_planner.core.pro_rated_utils import months_in_fy
@@ -841,143 +609,127 @@ def run_monte_carlo(
     # the simulation are describing different plans.
     p_mon, det_y, h_mon, _ = Engine(state, gross_schedule=gross_schedule,
                               transition_plan=transition_plan).run()
-    det_corpus   = np.array([r.corpus_debt_personal + r.corpus_equity_personal +
-                              r.corpus_other_personal for r in det_y])
-    det_huf_corp = np.array([r.corpus_debt_huf + r.corpus_equity_huf +
-                              r.corpus_other_huf       for r in det_y])
+    det_corpus, det_huf_corp = (np.array([
+        getattr(r, f"corpus_debt_{p}") + getattr(r, f"corpus_equity_{p}")
+        + getattr(r, f"corpus_other_{p}") for r in det_y])
+        for p in ("personal", "huf"))
     det_net_cash = np.array([r.net_cash_total for r in det_y])
-    det_net_pers = np.array([r.net_cash_personal for r in det_y])
-    det_net_huf  = np.array([r.net_cash_huf      for r in det_y])
-    det_tax_pers = np.array([r.tax_personal   for r in det_y])
-    det_tax_sav  = np.array([r.tax_saved      for r in det_y])
-    # The GROSS withdrawal per FY, not the requirement. Since Phase B
-    # state.annual_requirements is a NET target -- cash the plan must leave
-    # in hand -- and the schedule delivering it is solved deterministically
-    # by net_income_plan.project_plan(), then stress-tested here across
-    # return paths. Reading the target as a withdrawal would understate the
-    # draw by whatever other income contributes, which on the live project is
-    # most of it. With no schedule the old reading stands, which is what the
-    # bootstrap snapshots were taken under.
-    det_req      = np.array([
-        (gross_schedule or {}).get(fy, state.get_requirement(fy))
-        * months_in_fy(state.investment_date, fy) / 12
-        for fy in range(1, MC_FIXED_HORIZON + 1)])
+    held = _held(state, det_y)
 
-    # ── HUF absolute cash flows (do NOT scale by simulated corp_p) ───────────
-    # HUF inflows and outflows are POLICY-FIXED (windfall,
-    # scheduled WD) and must not be expressed as a fraction of the simulated
-    # personal corpus.  The original fractional approach caused a catastrophic
-    # explosion when the personal corpus approached zero (denominator = 1.0 guard
-    # inflated the fraction to the literal lakh value, multiplying by corp_p ≫ 0).
-    #
-    # det_huf_wd[fi]   : total HUF withdrawals in FY fi
-    #   = scheduled (0/5/10 L) + any personal-shortfall top-up from this FY.
-    #   Derived directly from the monthly HUF rows so it includes the top-up.
-    #
-    # huf_inflow[fi]   : new money entering HUF in FY fi
-    #   = det_huf_corp[fi] - det_huf_corp[fi-1]*(1+mu_det[fi]) + det_huf_wd[fi]
-    #   This is the model-consistent inflow regardless of source
-    #   (windfall, etc.).
-    #   Clamped to ≥ 0 (tiny negatives arise from monthly-vs-annual compounding).
-    det_huf_wd = np.array([
-        sum(r.wd_debt + r.wd_equity + r.wd_other for r in h_mon if r.fy_year == fy)
-        for fy in range(1, 31)], dtype=np.float64)
+    # ── Select simulation method ──────────────────────────────────────────────
+    method_used, history = "log_normal", ""
+    n_eq_yrs = n_dbt_yrs = 0
+    eq_hist = dbt_hist = None
+    if use_bootstrap:
+        eq_hist  = nifty_history()
+        dbt_hist = debt_history()
+        years = _joined(eq_hist, dbt_hist) if eq_hist and dbt_hist else []
+        if len(years) >= _MIN_JOINED:
+            n_eq_yrs, n_dbt_yrs = len(eq_hist), len(dbt_hist)
+            history = (f"{years[0]}-{(years[0] + 1) % 100:02d} to "
+                       f"{years[-1]}-{(years[-1] + 1) % 100:02d}")
 
-    huf_inflow = np.empty(30, dtype=np.float64)
-    for _fi in range(30):
-        _prev = det_huf_corp[_fi - 1] if _fi > 0 else 0.0
-        huf_inflow[_fi] = (det_huf_corp[_fi]
-                           - _prev * (1.0 + mu_det[_fi])
-                           + det_huf_wd[_fi])
-    huf_inflow = np.maximum(huf_inflow, 0.0)  # clamp rounding artefacts
+            def moves(h, sigmas_held):
+                """(each year less the average, how the funds compare)"""
+                r = np.array([h.returns[y] for y in years])
+                return r - r.mean(), np.array([
+                    1.0 if s is None or not h.sigma else s / h.sigma
+                    for s in sigmas_held])
+            eq_dev, eq_scale = moves(eq_hist, held["sigma_equity"])
+            dbt_dev, dbt_scale = moves(dbt_hist, held["sigma_debt"])
+            r_sim = _block_bootstrap_returns(
+                eq_dev, dbt_dev, held["equity"] * eq_scale,
+                held["debt"] * dbt_scale, mu_det=mu_det, n_sims=n_sims,
+                block_length=block_length, floors=floors, caps=caps, rng=rng)
+            method_used = "block_bootstrap"
+        else:
+            _what = ("the history of the debt index is not available"
+                     if not dbt_hist else f"only {len(years)} financial years "
+                     "in a row are in both histories")
+            import textwrap as _tw
+            _msg = _tw.fill(
+                f"Block bootstrap: {_what}. Falling back to log-normal.",
+                width=80,
+            )
+            warnings.warn(_msg, RuntimeWarning, stacklevel=2)
+    if method_used == "log_normal":
+        r_sim = _lognormal_returns(mu_det, sigmas, n_sims, floors, caps, rng)
+    clamped = float(((r_sim <= floors) | (r_sim >= caps)).mean()
+                    ) if (sigmas > 0).any() else 0.0
 
-    # Money that goes into the personal purse after the start, with what it
-    # earns by the end of that year. It cannot be backed out of the corpus as
-    # the HUF's is: withdrawals run through the same year.
-    pers_inflow = np.zeros(30)
-    last = {r.fy_year: r.month_idx for r in p_mon}
-    for r in p_mon:
-        if r.windfall_personal and r.month_idx > 0 and r.fy_year <= 30:
-            pers_inflow[r.fy_year - 1] += r.windfall_personal * (
-                1.0 + mu_det[r.fy_year - 1]) ** (
-                (last[r.fy_year] - r.month_idx) / 12)
-
-    # ── Fixed (non-SWP) personal cash component ──────────────────────────────
-    # Captures pension, rental, tax-free interest, minus taxes — everything that
-    # is NOT the simulated SWP withdrawal and NOT the HUF scheduled withdrawal.
-    # personal_fixed[fi] = det_net_pers[fi] - p_wd_det[fi] - topup_det[fi]
-    # where p_wd_det = min(det_req, det_corpus) and topup_det = HUF→personal transfer.
-    #
-    # Approximation: p_wd_det = min(det_req, max(det_corpus, 0)).
-    # topup_det = det_net_pers - p_wd_det - personal_other   (circular); instead
-    # use: personal_fixed = det_net_pers - min(det_req, max(det_corpus, 0))
-    # This slightly overstates personal_fixed in depletion years (it absorbs the topup)
-    # but gives consistent total cash = actual_wd_sim + topup_sim + personal_fixed + det_net_huf.
-    _p_wd_det      = np.minimum(det_req, np.maximum(det_corpus, 0.0))
-    personal_fixed = det_net_pers - _p_wd_det   # shape (30,) absolute Lakhs
+    if credit_chance > 0 and credit_loss > 0:
+        # Drawn on its own, so that the same seed gives the same markets
+        crisis = np.random.default_rng([seed, 1]).random(
+            (n_sims, 30)) < credit_chance
+        r_sim = (1.0 + r_sim) * (1.0 - crisis * credit_loss * held["credit"]
+                                 ) - 1.0
 
     # ── Simulate ─────────────────────────────────────────────────────────────
-    # Use float32 throughout to halve memory (240 MB vs 480 MB at 1 M sims).
-    # At 1 M sims the float64 approach causes Windows to page-fault heavily
-    # (corpus_all + cash_all = 480 MB float64 → swap), making the run take
-    # 10–20× longer than necessary.  float32 precision (7 significant digits)
-    # is more than sufficient for corpus values in lakhs.
-    init_p = state.opening_money("personal")
+    # The first year runs from the start of the plan to March. In float64, and
+    # only then rounded: float32 powers differ in the last digit between
+    # processors with AVX-512 and those without.
+    x = (1.0 + r_sim) / (1.0 + mu_det)
+    first_year = months_in_fy(state.investment_date, 1) / 12
+    if first_year < 1:
+        x[:, 0] **= first_year
+    # float32 throughout halves memory (240 MB vs 480 MB at 1 M sims), and
+    # seven digits are more than enough for lakhs.
+    x = x.astype(np.float32)
 
-    r32            = r_sim.astype(np.float32)
-    det_req32      = det_req   .astype(np.float32)
-    pers_inflow32  = pers_inflow.astype(np.float32)
-    huf_inflow32   = huf_inflow.astype(np.float32)
-    det_huf_wd32   = det_huf_wd.astype(np.float32)
-    pers_fixed32   = personal_fixed.astype(np.float32)
-    det_net_huf32  = det_net_huf   .astype(np.float32)
+    purses = []
+    for rows, name, end in ((p_mon, "personal", det_corpus),
+                            (h_mon, "huf", det_huf_corp)):
+        start = state.opening_money(name)
+        grow, came, went, paid = _flows(rows, start)
+        # Whatever the rows do not show, so that the plan comes out exactly
+        before = np.concatenate([[start], end[:-1]])
+        came = came + end - (before * grow + came - went)
+        purses.append([np.full(n_sims, start, dtype=np.float32),
+                       *(a.astype(np.float32) for a in (grow, came, went, paid))])
+
+    # A year the plan itself leaves short is short in every path
+    det_short = np.zeros(30)
+    if gross_schedule is not None:
+        det_short = np.array([
+            state.get_requirement(fy) * months_in_fy(state.investment_date, fy)
+            / 12 for fy in range(1, 31)]) - det_net_cash
 
     corpus_all  = np.empty((n_sims, 30), dtype=np.float32)
     cash_all    = np.empty((n_sims, 30), dtype=np.float32)
-    corp_p      = np.full(n_sims, np.float32(init_p), dtype=np.float32)
-    corp_h      = np.zeros(n_sims, dtype=np.float32)
-    ever_ruined = np.zeros(n_sims, dtype=bool)
+    first_short = np.full(n_sims, 99, dtype=np.int8)     # FY; 99: never
+    had, empty  = np.zeros(n_sims, dtype=bool), np.zeros(n_sims, dtype=bool)
     ruin_by_fy  = np.zeros(30, dtype=np.float64)
-
-    # The first year runs from the start of the plan to March
-    first_year = months_in_fy(state.investment_date, 1) / 12
-    if first_year < 1:
-        # In float64, and only then rounded: float32 powers differ in the last
-        # digit between processors with AVX-512 and those without.
-        r32[:, 0] = (1.0 + r_sim[:, 0].astype(np.float64)) ** first_year - 1.0
-
+    depleted    = np.zeros(30, dtype=np.float64)
+    zero = np.float32(0.0)
     for fi in range(30):
-        r = r32[:, fi]
+        full, half = x[:, fi], np.sqrt(x[:, fi])
+        left, lack = [], []
+        for has, grow, came, went, _ in purses:
+            v = has * grow[fi] * full + (came[fi] - went[fi]) * half
+            left.append(np.maximum(zero, v))
+            lack.append(np.maximum(zero, -v))
+        unpaid = np.zeros(n_sims, dtype=np.float32)
+        for me, other in ((0, 1), (1, 0)):
+            # Where one purse runs out, the other pays
+            helped = np.minimum(lack[me], left[other])
+            left[other] = left[other] - helped
+            grow, went, paid = (purses[me][k] for k in (1, 3, 4))
+            if went[fi] > 0:
+                # From its value at the end of the year to rupees when due
+                unpaid += (lack[me] - helped) / half * (paid[fi] / went[fi])
+        for k in (0, 1):
+            purses[k][0] = left[k]
+        corpus = left[0] + left[1]
+        corpus_all[:, fi] = corpus
+        cash_all[:, fi] = np.float32(det_net_cash[fi]) - unpaid
 
-        # ── Personal ─────────────────────────────────────────────────────────
-        corp_p    = corp_p * (np.float32(1.0) + r) + pers_inflow32[fi]
-        p_can_pay = np.minimum(det_req32[fi], corp_p)
-        shortfall = det_req32[fi] - p_can_pay
-        corp_p    = np.maximum(np.float32(0.0), corp_p - p_can_pay)
-
-        # ── HUF ──────────────────────────────────────────────────────────────
-        # HUF grows at the same simulated return, receives fixed absolute
-        # inflows (windfalls), pays fixed scheduled WD.
-        corp_h = corp_h * (np.float32(1.0) + r) + huf_inflow32[fi]
-        # Top up personal shortfall from HUF (mirrors engine logic)
-        huf_topup = np.minimum(shortfall, np.maximum(np.float32(0.0),
-                                corp_h - det_huf_wd32[fi]))
-        corp_h = np.maximum(np.float32(0.0),
-                            corp_h - det_huf_wd32[fi] - huf_topup)
-
-        corpus_all[:, fi] = corp_p + corp_h
-
-        # Total cash received: personal SWP + HUF topup + fixed personal income
-        # + HUF scheduled net cash (absolute from deterministic run).
-        # Using det_net_huf32 as fixed keeps HUF scheduled cash invariant to
-        # simulated returns (HUF tax, etc. don't change materially with returns).
-        cash_all[:, fi] = (p_can_pay + huf_topup
-                           + pers_fixed32[fi]
-                           + det_net_huf32[fi])
-
-        # Track ruin inline — avoids second pass over (n_sims,30) matrix later
-        ever_ruined |= (corpus_all[:, fi] <= np.float32(0.01))
-        ruin_by_fy[fi] = ever_ruined.mean()
+        short = (unpaid > NOT_MET) | (det_short[fi] > 2 * NOT_MET)
+        first_short[short & (first_short == 99)] = fi + 1
+        ruin_by_fy[fi] = (first_short < 99).mean()
+        empty |= had & (corpus <= np.float32(0.01))
+        had |= corpus > np.float32(0.01)
+        depleted[fi] = empty.mean()
+    ever_ruined = first_short < 99
 
     # ── Marginal ruin path ───────────────────────────────────────────────────
     mri = mrc = mrr = mrfy = None
@@ -988,8 +740,7 @@ def run_monte_carlo(
         mri      = int(ri[best])
         mrc      = corpus_all[mri].astype(np.float64)
         mrr      = r_sim[mri]
-        fr       = np.where(corpus_all[mri] <= np.float32(0.01))[0]
-        mrfy     = int(fr[0] + 1) if len(fr) else 30
+        mrfy     = int(first_short[mri])
 
     # ── Percentiles — np.quantile with interpolation='lower' ─────────────────
     # np.quantile uses the introselect partial-sort algorithm: O(N) per
@@ -1022,4 +773,6 @@ def run_monte_carlo(
         method_used=method_used,
         n_equity_years=n_eq_yrs, n_debt_years=n_dbt_yrs,
         block_length=block_length,
+        depleted_by_fy=depleted, clamped=clamped, history=history,
+        credit_chance=credit_chance, credit_loss=credit_loss,
     )

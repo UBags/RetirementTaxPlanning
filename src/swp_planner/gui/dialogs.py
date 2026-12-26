@@ -993,7 +993,7 @@ class MonteCarloDialog(QDialog):
     def __init__(self, state: AppState, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Monte Carlo: Sequence-of-Returns Risk")
-        self.resize(520, 580)
+        self.resize(620, 760)
         self.state = state
 
         import numpy as _np
@@ -1029,12 +1029,12 @@ class MonteCarloDialog(QDialog):
 
         # ── Method selection ──────────────────────────────────────────────────
         self.chk_bootstrap = QCheckBox(
-            "Use Historical Block Bootstrap  (recommended — fetches live Nifty data)")
+            "Use Historical Block Bootstrap  (recommended)")
         self.chk_bootstrap.setChecked(True)
         self.chk_bootstrap.setToolTip(
             "Resamples actual Nifty 50 + Debt Index annual returns to capture "
             "fat tails and volatility clustering in Indian markets. "
-            "Requires internet access. Falls back to log-normal if unavailable.")
+            "Each year of the plan moves with what it holds in that year.")
         form.addRow("Simulation method:", self.chk_bootstrap)
 
         # Block length (only relevant when bootstrap is on)
@@ -1115,6 +1115,26 @@ class MonteCarloDialog(QDialog):
             "downside, which the conservative base return already covers.")
         form.addRow("Cap multiplier (N × σ):", self.spin_cap_mult)
 
+        # ── Credit crises ─────────────────────────────────────────────────────
+        self.spin_credit_chance = QDoubleSpinBox()
+        self.spin_credit_chance.setRange(0.0, 50.0)
+        self.spin_credit_chance.setDecimals(1)
+        self.spin_credit_chance.setValue(5.0)
+        self.spin_credit_chance.setSuffix(" % a year")
+        self.spin_credit_loss = QDoubleSpinBox()
+        self.spin_credit_loss.setRange(0.0, 50.0)
+        self.spin_credit_loss.setDecimals(1)
+        self.spin_credit_loss.setValue(5.0)
+        self.spin_credit_loss.setSuffix(" % of their value")
+        for box in (self.spin_credit_chance, self.spin_credit_loss):
+            box.setToolTip(
+                "Bonds that default, as in 2018 to 2020, hardly show in the "
+                "history of an index. In such a year all debt funds other than "
+                "gilt and overnight lose this much on top. An assumption, not "
+                "an estimate: 0 leaves it out.")
+        form.addRow("Chance of a credit crisis:", self.spin_credit_chance)
+        form.addRow("Debt funds then lose:", self.spin_credit_loss)
+
         # Build per-chunk band display.
         # NOTE: this preview is static, computed at dialog-open time from
         # the DEFAULT multipliers. It does not follow the spinners. That
@@ -1155,7 +1175,7 @@ class MonteCarloDialog(QDialog):
         for line in [
             "📊  Fan chart — corpus percentiles (P5/P25/P50/P75/P95) vs deterministic",
             "📊  Net cash fan chart — annual spendable income by percentile",
-            "📊  Ruin probability curve — % of paths where corpus depletes by FY N",
+            "📊  Income not met — % of paths that fail by FY N",
             "📊  Sequence-of-returns illustrator — best/worst/median single paths",
             "📊  Summary table — key statistics across all simulations",
         ]:
@@ -1173,7 +1193,8 @@ class MonteCarloDialog(QDialog):
     def get_params(self):
         """
         Returns (n_sims, sigma_override_or_None, floor_multiplier,
-                 cap_multiplier, seed, use_bootstrap, block_length).
+                 cap_multiplier, seed, use_bootstrap, block_length,
+                 credit_chance, credit_loss).
 
         cap_multiplier was added by HANDOVER 2.2 and is inserted directly
         after floor_multiplier so the two bounds read together. The only
@@ -1188,7 +1209,9 @@ class MonteCarloDialog(QDialog):
         use_bootstrap = self.chk_bootstrap.isChecked()
         block_length  = self.spin_block.value()
         return (n, sigma, floor_mult, cap_mult, seed,
-                use_bootstrap, block_length)
+                use_bootstrap, block_length,
+                self.spin_credit_chance.value() / 100.0,
+                self.spin_credit_loss.value() / 100.0)
 
 # ─────────────────────────────────────────────────────────────
 # Glide-Path Parameters Dialog

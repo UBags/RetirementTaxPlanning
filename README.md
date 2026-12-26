@@ -80,7 +80,7 @@ Paths are relative to `src/swp_planner/`.
 | `core/engine.py` | 30-year monthly SWP simulation (per-fund FIFO lot tracking, rebalancing, tax, harvesting). Also `optimize_withdrawal_split()`. |
 | `optimiser/allocate_funds.py` | Portfolio optimiser: loads `Fund_Metrics_Output.csv`, runs MILP (PuLP) + SLSQP (SciPy), multi-pass aim/track/frontier-walk strategies, sticky-portfolio Mode A & B. |
 | `core/glide_path.py` | Builds the year-by-year weight schedule (`GlidePath`) from chunk `target_weights`, with linear interpolation across transition windows. |
-| `simulation/monte_carlo.py` | Sequence-of-returns stress test: Historical Block Bootstrap (preferred) or Log-Normal. Produces `MCResults` with fan-chart percentile bands and ruin probabilities. |
+| `simulation/monte_carlo.py` | Sequence-of-returns stress test: Historical Block Bootstrap (preferred) or Log-Normal, with optional credit crises. Produces `MCResults` with fan-chart percentile bands and how often income is not met. |
 | `config/configuration.py` | Singleton config reader for `config/RetirementTaxPlanning.configuration`. |
 | `paths.py` | Project root, `config/`, `data/` sub-folders and `outputs/`; all default paths resolve here. |
 | `funddata/get_funds_data.py` | Downloads NAV history from mfapi.in / AMFI; computes rolling CAGR, Sharpe, Sortino, Calmar, Max-DD, Alpha, Beta, Treynor; writes `Fund_Metrics_Output.csv`. |
@@ -210,20 +210,24 @@ The transition window of `spread_years` is **centred on the chunk boundary**. Be
 
 ## Monte Carlo Analysis
 
-![Monte Carlo fan chart: P5–P95 and P25–P75 bands, median and deterministic base case over 30 financial years, with ruin probability](docs/images/04_monte_carlo.png)
+![Monte Carlo fan chart: P5–P95 and P25–P75 bands, median and deterministic base case over 30 financial years](docs/images/04_monte_carlo.png)
 
-*2,000 block-bootstrap paths of the total corpus. The header strip gives σ, the per-period return floors, ruin probability and the median and P5 final corpus; the View selector also offers a net-cash fan chart, ruin probability by year, sample sequence-of-returns paths and summary statistics.*
+*2,000 block-bootstrap paths of the total corpus. The header strip gives σ, the per-period return floors, how often income is not met and the median and P5 final corpus; the View selector also offers a net-cash fan chart, income not met by year, sample sequence-of-returns paths and summary statistics.*
 
 <img src="docs/diagrams/09-monte-carlo.png" width="380" alt="Monte Carlo flow: bootstrap or log-normal returns, 360-month paths, MCResults and chart views">
 
 **Blended portfolio return** for each simulated year:
 
 ```
-r_portfolio = (w_equity + w_other) × r_equity_centred
-            +  w_debt              × r_debt_centred
+r = r_plan + w_equity × k_equity × (Nifty 50 − its average)
+           + w_debt   × k_debt   × (debt index − its average)
 ```
 
-"Other" funds (Gold, Hybrid, International) are treated as equity for volatility — a conservative assumption.
+- `w` is what the plan holds in that very year; gold, hybrid and foreign funds count as equity. `k` is how much the funds held move compared with the index (standard deviations).
+- Both indices are taken from the same financial years, March to March, in blocks of consecutive years. Both are part of the program; nothing is downloaded.
+- Without volatility the simulation gives the plan itself, including the short first year and money that comes in later.
+- **Credit crises**: with a chance you set (5% a year), debt funds other than gilt and overnight lose a further share of their value (5%). These two figures are assumptions, not estimates.
+- A simulation fails when the income of a year is not met, even after one purse has helped the other. *Nothing left* is shown separately.
 
 ---
 
@@ -403,9 +407,6 @@ all add `src/` to the path themselves. In PyCharm, mark `src/` as a Sources Root
 Moving an existing checkout to this layout: after `git pull`, run
 `python3 scripts/migrate_local_layout.py` (dry run) and then with `--apply`
 to move untracked inputs, caches and `<user>/` folders into `data/` and `outputs/`.
-
-Optional (for block-bootstrap Monte Carlo):
-- `requests` (already listed) — used to fetch Nifty 50 NAV from mfapi.in
 
 **Verify dependencies:**
 ```bash

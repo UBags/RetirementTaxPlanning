@@ -95,7 +95,7 @@ def test_sensitivity_and_monte_carlo_start_from_the_same_plan(
         def get_scenarios(self): return [dict(name="low", return_chunks=alt)]
 
     class MC(Sens):
-        def get_params(self): return 200, None, 2.5, 3.0, 1, False, 3
+        def get_params(self): return 200, None, 2.5, 3.0, 1, False, 3, 0, 0
     monkeypatch.setattr(gui, "SensitivityDialog", Sens)
     monkeypatch.setattr(gui, "MonteCarloDialog", MC)
     window._run_sensitivity()

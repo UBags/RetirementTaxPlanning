@@ -2311,7 +2311,8 @@ class MainWindow(QMainWindow):
         """Inline summary table shown in the Monte Carlo tab."""
         cols = ["FY", "P5 Corpus", "P25 Corpus", "Median Corpus",
                 "P75 Corpus", "P95 Corpus", "Det. Corpus",
-                "P5 Net Cash", "Median Cash", "Det. Cash", "Ruin %"]
+                "P5 Net Cash", "Median Cash", "Det. Cash", "Not Met %",
+                "Nothing Left %"]
         t = QTableWidget(30, len(cols))
         t.setHorizontalHeaderLabels(cols)
         t.setAlternatingRowColors(True)
@@ -2348,13 +2349,22 @@ class MainWindow(QMainWindow):
                 ruin_item.setForeground(QColor("#c0392b"))
                 f = QFont(); f.setBold(True); ruin_item.setFont(f)
             t.setItem(i, 10, ruin_item)
+            gone = (res.depleted_by_fy[i] if res.depleted_by_fy is not None
+                    else 0.0)
+            t.setItem(i, 11, it(f"{gone*100:.1f}%",
+                                CLR_RISK if gone > 0 else None))
+        for j, tip in ((10, "Share of the simulations in which the income of "
+                            "this or an earlier year was not met"),
+                       (11, "Share of the simulations in which both purses had "
+                            "run empty by this year")):
+            t.horizontalHeaderItem(j).setToolTip(tip)
         return t
 
     def _build_marginal_ruin_panel(self, res) -> QWidget:
         """
         Detailed panel for the marginal ruin path:
         the best-performing (highest cumulative return) simulation that still
-        results in personal corpus depletion.  This is the most instructive
+        does not pay the income of every year.  This is the most instructive
         near-miss — it shows the best-case sequence of returns that still fails.
         """
         import numpy as np
@@ -2362,11 +2372,11 @@ class MainWindow(QMainWindow):
         geom_ret = float(np.exp(np.log1p(res.marginal_ruin_returns).mean()) - 1)
 
         container = QGroupBox(
-            f"⚠  Marginal Ruin Path Detail  —  "
+            f"⚠  Income Not Met: Best Path That Fails  —  "
             f"Simulation #{res.marginal_ruin_idx + 1}  |  "
-            f"Ruin in FY {res.marginal_ruin_fy}  |  "
+            f"First Not Met in FY {res.marginal_ruin_fy}  |  "
             f"Geometric mean return: {geom_ret*100:.3f}%  "
-            f"(best performer among all {int(res.ruin_probability * res.n_sims):,} ruined paths)"
+            f"(best performer among all {int(res.ruin_probability * res.n_sims):,} that fail)"
         )
         container.setStyleSheet(
             "QGroupBox { font-weight:bold; color:#c0392b; "
@@ -2377,10 +2387,9 @@ class MainWindow(QMainWindow):
 
         # Explanation label
         expl = QLabel(
-            "This path had the highest cumulative portfolio return among all simulations that still depleted "
-            "the personal corpus.  The sequence-of-returns effect is visible: even with an above-average "
-            f"geometric mean return of {geom_ret*100:.3f}%, an unfavourable sequence of early low / negative "
-            "returns forced excess withdrawals from a shrunken corpus, creating a death spiral."
+            "This path had the highest cumulative portfolio return among all simulations in which the "
+            f"income was not met every year: {geom_ret*100:.3f}% a year. What matters is when the poor years "
+            "come: early on, withdrawals take a larger part of what is left."
         )
         expl.setWordWrap(True)
         expl.setStyleSheet("color:#555;font-size:11px;padding:2px 4px 6px 4px;")
@@ -2455,7 +2464,7 @@ class MainWindow(QMainWindow):
 
             # Annotate the ruin row
             if is_ruin:
-                t.item(i, 0).setToolTip(f"Personal corpus depleted in FY {fy}")
+                t.item(i, 0).setToolTip(f"Income not met in FY {fy}")
                 for j in range(len(cols)):
                     if t.item(i, j):
                         t.item(i, j).setBackground(CLR_BAD)
@@ -2546,7 +2555,8 @@ class MainWindow(QMainWindow):
             return
 
         n_sims, sigma_override, floor_multiplier, cap_multiplier, seed, \
-            use_bootstrap, block_length = dlg.get_params()
+            use_bootstrap, block_length, credit_chance, \
+            credit_loss = dlg.get_params()
 
         method_str = (f"Block Bootstrap (block={block_length}yr)"
                       if use_bootstrap else "Log-Normal")
@@ -2583,8 +2593,8 @@ class MainWindow(QMainWindow):
         try:
             from swp_planner.simulation.monte_carlo import (
                 MonteCarloHorizonUnsupported,
-                _fetch_debt_index_annual_returns,
-                _fetch_nifty50_annual_returns,
+                debt_history,
+                nifty_history,
                 run_monte_carlo,
             )
 
@@ -2592,11 +2602,11 @@ class MainWindow(QMainWindow):
 
             eq_hist = dbt_hist = None
             if use_bootstrap:
-                _stage("Fetching Nifty 50 NAV history…", 1)
-                eq_hist = _fetch_nifty50_annual_returns()
+                _stage("Loading Nifty 50 history…", 1)
+                eq_hist = nifty_history()
 
                 _stage("Loading Debt Index data…", 2)
-                dbt_hist = _fetch_debt_index_annual_returns()
+                dbt_hist = debt_history()
 
                 if eq_hist is not None and dbt_hist is not None:
                     _stage(f"Running {n_sims:,} bootstrap simulations…", 3)
@@ -2622,12 +2632,13 @@ class MainWindow(QMainWindow):
                 floor_multiplier=floor_multiplier,
                 cap_multiplier=cap_multiplier,
                 seed=seed, use_bootstrap=use_bootstrap, block_length=block_length,
+                credit_chance=credit_chance, credit_loss=credit_loss,
                 gross_schedule=_sol.gross,
                 transition_plan=_sol.transition_plan,
             )
             res = run_monte_carlo(plan_state, **mc_kwargs)
 
-            _stage("Calculating percentiles & ruin statistics…", 5)
+            _stage("Calculating percentiles & income-not-met statistics…", 5)
             _stage("Done.", 6)
 
         except MonteCarloHorizonUnsupported as exc:
@@ -2658,8 +2669,7 @@ class MainWindow(QMainWindow):
             if res.method_used == "block_bootstrap":
                 method_detail = (
                     f"<b>Block Bootstrap</b> (block={res.block_length}yr  |  "
-                    f"Nifty50: {res.n_equity_years}yr  |  "
-                    f"Debt idx: {res.n_debt_years}yr history)"
+                    f"history of {res.history})"
                 )
             else:
                 method_detail = (
@@ -2667,6 +2677,10 @@ class MainWindow(QMainWindow):
                     + (" <i>(bootstrap data unavailable)</i>"
                        if use_bootstrap else "")
                 )
+            if res.credit_chance and res.credit_loss:
+                method_detail += (
+                    f"  |  credit crisis: {res.credit_chance*100:g}% a year, "
+                    f"{res.credit_loss*100:g}% off non-government debt")
             # Build per-chunk band summary for display (HANDOVER 2.2:
             # floor AND cap; getattr keeps this readable against an
             # MCResults pickled before caps existed).
@@ -2700,7 +2714,7 @@ class MainWindow(QMainWindow):
                 f"{method_detail}  |  "
                 f"<b>{res.n_sims:,} simulations</b>  |  "
                 f"{floor_str}  |  "
-                f"30-yr ruin: <span style='color:{rp_colour};font-weight:bold'>"
+                f"Income not met in 30 years: <span style='color:{rp_colour};font-weight:bold'>"
                 f"{rp:.1f}%</span>  |  "
                 f"Median final corpus: <b>Rs {res.median_final_corpus:,.0f}L</b>  |  "
                 f"P5 final corpus: <b>Rs {res.p5_final_corpus:,.0f}L</b>"
@@ -2734,8 +2748,7 @@ class MainWindow(QMainWindow):
             info = QLabel(_wrap_html(_raw_info))
             info.setWordWrap(True)
             info.setStyleSheet("padding:4px;background:#ecf0f1;border-radius:4px;")
-            hdr.addWidget(info)
-            hdr.addStretch()
+            hdr.addWidget(info, 1)
             hdr.addWidget(_chart_btn(
                 "Show Charts",
                 lambda: self._show_chart_mc(self._last_mc)
@@ -2753,7 +2766,7 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentWidget(self.tab_mc_w)
             self.statusBar().showMessage(
                 f"Monte Carlo done. {n_sims:,} paths. "
-                f"30-yr ruin probability: {rp:.1f}%."
+                f"Income not met in {rp:.1f}% of them."
             )
         except Exception:
             # NO local `import traceback` here. It bound the name as local for
@@ -3802,18 +3815,18 @@ class _MCWorker(QThread):
     def run(self):
         try:
             from swp_planner.simulation.monte_carlo import (
-                _fetch_debt_index_annual_returns,
-                _fetch_nifty50_annual_returns,
+                debt_history,
+                nifty_history,
                 run_monte_carlo,
             )
             use_bootstrap = self._kwargs.get("use_bootstrap", True)
 
             if use_bootstrap:
-                self._signals.stage.emit("Fetching Nifty 50 NAV history…")
-                eq_hist = _fetch_nifty50_annual_returns()
+                self._signals.stage.emit("Loading Nifty 50 history…")
+                eq_hist = nifty_history()
 
                 self._signals.stage.emit("Loading Debt Index data…")
-                dbt_hist = _fetch_debt_index_annual_returns()
+                dbt_hist = debt_history()
 
                 if eq_hist is not None and dbt_hist is not None:
                     self._signals.stage.emit(
@@ -3829,7 +3842,7 @@ class _MCWorker(QThread):
             self._signals.stage.emit("Computing 30-year corpus paths…")
             res = run_monte_carlo(self._state, **self._kwargs)
 
-            self._signals.stage.emit("Calculating percentiles & ruin statistics…")
+            self._signals.stage.emit("Calculating percentiles & income-not-met statistics…")
             self._signals.finished.emit(res)
 
         except Exception:

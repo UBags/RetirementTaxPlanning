@@ -15,7 +15,7 @@ repository layout is described in exactly one place:
                     Fund_Metrics_Errors.csv, amfi_map.csv,
                     Schemes_and_Funds/
         nav/        nav_corpus.json, .nav_corpus_cache.json, nav_sample.csv
-        cache/      mc_nifty50_nav.csv, mc_debt_index.csv
+        cache/      mc_debt_index.csv
         inputs/     hand-maintained inputs not produced by any module
         logs/
         etmoney/, nsdl_active_*.xlsx, manifest.jsonl   (ingest pipeline)

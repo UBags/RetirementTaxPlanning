@@ -3,24 +3,17 @@ Phase 1.2 — network/cache isolation and RNG determinism for monte_carlo.
 
 Three things are pinned here.
 
-1. **The isolation actually isolates.** Outbound TCP raises; the MC NAV caches
-   point at a tmpdir, not at the owner's `mc_nifty50_nav.csv`. These are
-   tested because the failure mode is silent: every equity fetcher ends in
-   `except Exception: return None`, so an unblocked network and a blocked one
-   both produce a green suite — one of them just quietly used real, changing,
-   machine-dependent data.
+1. **The isolation actually isolates.** Outbound TCP raises; the debt history
+   cache points at a tmpdir, not at the owner's.
 
-2. **What offline behaviour actually is.** With TCP blocked,
-   `run_monte_carlo(use_bootstrap=True)` warns and falls back to log-normal.
-   That is correct, and it is also the admission that the block-bootstrap
-   path — the default, the one the owner uses — has never been exercised by a
-   test.
+2. **History needs no network.** The Nifty 50 used to come from an index fund,
+   by a code that was not its own, and without a connection the simulation
+   changed to log-normal. Both indices are part of the program now.
 
 3. **The bootstrap path, against frozen history.** `mc_history.json` is a
-   committed capture of the two input series, so the bootstrap can run
-   deterministically and be snapshotted like the engine is. Generate it with
-   `python scripts/capture_mc_history.py`; without it these tests skip rather
-   than inventing numbers.
+   committed capture of both, by financial year, so that a figure added in
+   April does not move the snapshots by itself. Generate it with
+   `python scripts/capture_mc_history.py`.
 
 The snapshot here is thin on purpose — percentiles and ruin probability, not
 the full (n_sims, 30) array. It exists to catch "someone changed the clamp
@@ -71,56 +64,57 @@ def test_unix_sockets_are_not_blocked():
         s.close()
 
 
-def test_mc_caches_point_outside_the_project(project_root):
+def test_the_mc_cache_points_outside_the_project(project_root):
     """
     A test run must neither read the owner's cache (results would depend on
-    when it was last refreshed) nor let _save_equity_cache() overwrite it.
+    when it was last refreshed) nor overwrite it.
     """
     from swp_planner.simulation import monte_carlo as mc
-    for name in ("_EQUITY_CACHE_CSV", "_DEBT_CACHE_CSV"):
+    for name in ("_DEBT_CACHE_CSV",):
         p = Path(getattr(mc, name)).resolve()
         assert project_root.resolve() not in p.parents, (
             f"{name} still points inside the project at {p} — a test run can "
-            "read or clobber the real NAV cache")
+            "read or clobber the real one")
 
 
-def test_equity_fetch_degrades_to_none_offline():
-    """
-    Not a tautology: it pins that the fetchers SWALLOW the network error
-    rather than propagating it. That swallowing is why the missing isolation
-    was invisible, and if it ever changes to a raise, run_monte_carlo() stops
-    falling back and starts crashing.
-    """
+def test_history_needs_no_network():
     from swp_planner.simulation import monte_carlo as mc
-    assert mc._fetch_nifty50_annual_returns() is None
+    eq, dbt = mc.nifty_history(), mc.debt_history()
+    assert len(eq) >= 26 and len(dbt) >= 25
+    # What everyone knows of the Nifty: 2008-09, 2009-10 and the year to Covid
+    assert eq.returns[2008] == pytest.approx(-.362, abs=.001)
+    assert eq.returns[2009] == pytest.approx(.738, abs=.001)
+    assert eq.returns[2019] == pytest.approx(-.260, abs=.001)
+    assert all(-.05 < r < .2 for r in dbt.returns.values())
+    assert mc.debt_history().returns == pytest.approx(dbt.returns)   # the cache
 
 
-def test_debt_history_needs_no_network():
-    """The debt series is embedded in get_funds_data.py, so it must survive
-    the block. If this skips, the bootstrap fixture cannot be built either."""
+def test_a_financial_year_is_twelve_months():
+    import pandas as pd
+
     from swp_planner.simulation import monte_carlo as mc
-    dbt = mc._fetch_debt_index_annual_returns()
-    if dbt is None:
-        pytest.skip("get_funds_data.py not importable — debt history unavailable")
-    assert len(dbt) > 5
-    assert np.isfinite(dbt).all()
+    ends = pd.date_range("2020-03-31", periods=25, freq="ME")
+    h = mc._fy_returns(pd.Series(1.01 ** np.arange(25), ends), -1, 1)
+    assert h.returns == pytest.approx({2020: 1.01 ** 12 - 1,
+                                       2021: 1.01 ** 12 - 1})
+
+
+def test_only_years_that_both_have_and_that_follow_each_other():
+    from swp_planner.simulation import monte_carlo as mc
+    a = mc.History(dict.fromkeys(range(2000, 2020), 0.0), .1)
+    b = mc.History(dict.fromkeys([2001, *range(2003, 2025)], 0.0), .1)
+    assert mc._joined(a, b) == list(range(2003, 2020))
 
 
 @pytest.mark.slow
-def test_bootstrap_falls_back_to_lognormal_offline(scenario):
-    """
-    The honest statement of what the suite currently covers: with no network
-    and no fixture, the default path is NOT being exercised.
-    """
+def test_bootstrap_runs_offline(scenario):
     from swp_planner.simulation.monte_carlo import run_monte_carlo
     label, state = scenario
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
         res = run_monte_carlo(state, n_sims=80, seed=3, use_bootstrap=True)
-    assert res.method_used == "log_normal", (
-        f"{label}: bootstrap ran offline — the network block is not in effect")
-    assert any("bootstrap" in str(w.message).lower() for w in caught), (
-        f"{label}: fell back to log-normal without warning the caller")
+    assert res.method_used == "block_bootstrap", label
+    assert res.history.startswith("2000-01 to ")
 
 
 # ── 2. RNG determinism ───────────────────────────────────────────────────────
@@ -153,12 +147,10 @@ def test_different_seed_different_paths(scenario):
 def mc_history():
     if not FIXTURE.exists():
         pytest.skip(CAPTURE_HINT)
+    from swp_planner.simulation.monte_carlo import History
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    eq = np.array(data["equity_annual_returns"], dtype=float)
-    dbt = np.array(data["debt_annual_returns"], dtype=float)
-    assert len(eq) >= 15, "frozen equity history too short to bootstrap"
-    assert len(dbt) >= 5, "frozen debt history too short to bootstrap"
-    return eq, dbt
+    return tuple(History({int(y): r for y, r in data[k]["returns"].items()},
+                         data[k]["sigma"]) for k in ("equity", "debt"))
 
 
 @pytest.fixture
@@ -166,8 +158,8 @@ def frozen_bootstrap(mc_history, monkeypatch):
     """Feed the committed history to run_monte_carlo in place of the fetchers."""
     from swp_planner.simulation import monte_carlo as mc
     eq, dbt = mc_history
-    monkeypatch.setattr(mc, "_fetch_nifty50_annual_returns", lambda: eq)
-    monkeypatch.setattr(mc, "_fetch_debt_index_annual_returns", lambda: dbt)
+    monkeypatch.setattr(mc, "nifty_history", lambda: eq)
+    monkeypatch.setattr(mc, "debt_history", lambda: dbt)
     return eq, dbt
 
 
@@ -214,7 +206,8 @@ def test_bootstrap_percentiles_snapshot(frozen_bootstrap, scenario, request):
     label, state = scenario
     _, _, _, _, solution = project_plan(state)
     res = run_monte_carlo(state, n_sims=500, seed=42, use_bootstrap=True,
-                          gross_schedule=solution.gross)
+                          gross_schedule=solution.gross,
+                          transition_plan=solution.transition_plan)
 
     rows = ["fy,corpus_p5,corpus_p50,corpus_p95,ruin_by_fy"]
     for i in range(30):
@@ -253,129 +246,36 @@ def test_bootstrap_percentiles_snapshot(frozen_bootstrap, scenario, request):
 
 # ── 4. what the bootstrap path actually depends on ───────────────────────────
 
-def test_equity_history_is_dead_weight_for_all_debt_portfolios(
-        frozen_bootstrap, scenario):
-    """
-    Every fixture scenario holds 100% debt, so `_block_bootstrap_returns()`
-    weights the Nifty series by (w_equity + w_other) = 0 and the entire equity
-    fetch is multiplied away.
-
-    That fetch — six scheme codes, mfapi then the AMFI portal, the only
-    outbound request the program makes, and the sole reason Phase 1.2 exists —
-    contributes nothing to these plans.
-
-    This test documents the fact rather than asserting it is desirable. It
-    fails informatively the day a scenario holds equity or "other", at which
-    point the equity series starts mattering and the snapshot above gains
-    coverage it does not currently have.
-    """
+def test_the_nifty_does_not_matter_to_a_plan_without_equity(
+        frozen_bootstrap, scenario, monkeypatch):
     from swp_planner.simulation import monte_carlo as mc
-    from swp_planner.simulation.monte_carlo import run_monte_carlo
     label, state = scenario
-
-    w_eq = state.total_equity_allocation()
-    w_oth = state.total_other_allocation()
-    if (w_eq + w_oth) > 0:
-        pytest.skip(f"{label} holds equity/other — the equity series is live here")
-
-    eq, dbt = frozen_bootstrap
-    base = run_monte_carlo(state, n_sims=300, seed=42, use_bootstrap=True)
-
-    import numpy as _np
-    mangled = _np.asarray(eq, dtype=float) + 0.5          # +50pp every year
-    mc._fetch_nifty50_annual_returns = lambda: mangled
-    try:
-        after = run_monte_carlo(state, n_sims=300, seed=42, use_bootstrap=True)
-    finally:
-        mc._fetch_nifty50_annual_returns = lambda: eq
-
-    assert _np.array_equal(base.corpus_p50, after.corpus_p50), (
-        f"{label}: adding 50pp to every Nifty year changed the projection, so "
-        "the equity weight is no longer zero — update this test and the "
-        "snapshot's coverage note")
+    if any(f.fund_type != "debt" for fy in range(1, 31)
+           for f in state.get_funds_for_year(fy)):
+        pytest.skip(f"{label} holds equity or other funds")
+    eq, _ = frozen_bootstrap
+    base = mc.run_monte_carlo(state, n_sims=300, seed=42)
+    monkeypatch.setattr(mc, "nifty_history", lambda: mc.History(
+        {y: r * 3 for y, r in eq.returns.items()}, eq.sigma))
+    after = mc.run_monte_carlo(state, n_sims=300, seed=42)
+    assert np.array_equal(base.corpus_p50, after.corpus_p50), label
 
 
 @pytest.mark.slow
-def test_bootstrap_is_refused_when_the_irrelevant_fetch_fails(
-        frozen_bootstrap, scenario):
-    """
-    The actionable consequence of the test above.
-
-    `run_monte_carlo()` gates on `eq_hist is not None and dbt_hist is not
-    None`. For a 100%-debt portfolio that means an offline owner silently gets
-    the log-normal fallback instead of the bootstrap — because a series that
-    would have been multiplied by zero could not be downloaded.
-
-    Filed as an observation, not fixed here: the gate belongs in §2.x, and
-    changing it changes which generator the owner's real runs use.
-    """
+def test_without_debt_history_it_says_so_and_uses_log_normal(
+        frozen_bootstrap, scenario, monkeypatch):
     from swp_planner.simulation import monte_carlo as mc
-    from swp_planner.simulation.monte_carlo import run_monte_carlo
     label, state = scenario
-    if (state.total_equity_allocation() + state.total_other_allocation()) > 0:
-        pytest.skip(f"{label} holds equity — the equity fetch is load-bearing")
-
-    eq, _dbt = frozen_bootstrap
-    mc._fetch_nifty50_annual_returns = lambda: None
-    try:
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            res = run_monte_carlo(state, n_sims=80, seed=5, use_bootstrap=True)
-    finally:
-        mc._fetch_nifty50_annual_returns = lambda: eq
-
-    assert res.method_used == "log_normal", (
-        f"{label}: the equity-fetch gate no longer forces the fallback — if "
-        "that was fixed deliberately, delete this test and say so in the "
-        "commit message")
+    monkeypatch.setattr(mc, "debt_history", lambda: None)
+    with pytest.warns(RuntimeWarning, match="log-normal"):
+        res = mc.run_monte_carlo(state, n_sims=80, seed=5)
+    assert res.method_used == "log_normal", label
 
 
 @pytest.mark.slow
-def test_band_clamps_a_large_share_of_bootstrap_draws(frozen_bootstrap, scenario):
-    """
-    Measurement, with a sanity ceiling rather than a target.
-
-    `_per_chunk_sigmas()` derives sigma from the FUNDS' own std_dev (~1.0-1.5%
-    for diversified debt funds), while the bootstrap draws from raw INDEX
-    history (debt index sigma ~3%). The band is therefore narrower than the
-    distribution it is clamping, and a large fraction of draws land exactly on
-    an edge — measured at roughly a third on the fixture corpus.
-
-    That is worth knowing, because the module docstring advertises that the
-    bootstrap "preserves historical volatility / tail shape". At these rates
-    it substantially does not. §2.2 widened the effect by adding the cap; it
-    did not create it.
-
-    The ceiling below is deliberately loose. It fails only if the band
-    collapses to the point where the bootstrap is a two-point distribution,
-    which would make the whole method decorative.
-    """
-    from swp_planner.simulation import monte_carlo as mc
+def test_the_band_hardly_cuts_the_bootstrap(frozen_bootstrap, scenario):
+    """A third of the draws used to lie on an edge: the index moves more than
+    the funds held, and its deviations were taken as they were."""
+    from swp_planner.simulation.monte_carlo import run_monte_carlo
     label, state = scenario
-    eq, dbt = frozen_bootstrap
-
-    mu = np.array([state.get_return_rate(fy) for fy in range(1, 31)])
-    sig = mc._per_chunk_sigmas(state)
-    floors, caps = mu - 2.5 * sig, mu + 3.0 * sig
-    w_eq = state.total_equity_allocation()
-    w_dbt = state.total_debt_allocation()
-    w_oth = state.total_other_allocation()
-    tot = w_eq + w_dbt + w_oth
-    if tot <= 0:
-        pytest.skip(f"{label}: no allocation")
-
-    port = mc._block_bootstrap_returns(
-        eq_hist=np.asarray(eq, float), dbt_hist=np.asarray(dbt, float),
-        w_equity=w_eq / tot, w_debt=w_dbt / tot, w_other=w_oth / tot,
-        mu_det=mu, n_sims=1500, block_length=3,
-        floors=floors, caps=caps, rng=np.random.default_rng(42),
-    )
-    at_edge = (np.isclose(port, floors[None, :]).mean()
-               + np.isclose(port, caps[None, :]).mean())
-
-    assert at_edge < 0.75, (
-        f"{label}: {at_edge*100:.1f}% of bootstrap draws are pinned to the "
-        "band edges. Above 75% the block bootstrap is a two-point "
-        "distribution and the historical tail shape it claims to preserve is "
-        "gone. Widen the band or derive sigma from the same series the "
-        "bootstrap draws from.")
+    assert run_monte_carlo(state, n_sims=1500).clamped < .1, label

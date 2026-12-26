@@ -9,4 +9,8 @@ outside it may depend on it (tests/test_archive.py).
 net_cash_solver
     The least gross withdrawal that leaves a given amount in hand. The planner
     solves all years at once instead: core/net_income_plan.py.
+
+nav_by_code
+    The daily NAVs of a scheme from mfapi.in or the AMFI portal. The simulation
+    has the Nifty 50 built in instead, and the app its own NAV database.
 """

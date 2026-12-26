@@ -113,11 +113,10 @@ def main() -> int:
     from swp_planner.simulation import monte_carlo as mc
     hist = json.loads((ROOT / "tests" / "golden" / "fixtures" / "mc_history.json")
                       .read_text(encoding="utf-8"))
-    import numpy as np
-    eq = np.asarray(hist["equity_annual_returns"], dtype=float)
-    dbt = np.asarray(hist["debt_annual_returns"], dtype=float)
-    mc._fetch_nifty50_annual_returns = lambda: eq
-    mc._fetch_debt_index_annual_returns = lambda: dbt
+    eq, dbt = (mc.History({int(y): r for y, r in hist[k]["returns"].items()},
+                          hist[k]["sigma"]) for k in ("equity", "debt"))
+    mc.nifty_history = lambda: eq
+    mc.debt_history = lambda: dbt
     # Through MainWindow._run_monte_carlo, accepting the parameter dialog's
     # defaults, so the run gets exactly the arguments a user's run gets
     # (notably the deterministic solve's gross withdrawal schedule).

@@ -106,8 +106,8 @@ def test_block_bootstrap_returns_are_clamped_to_the_band():
     floors, caps = _band(mu, sig)
 
     port = _block_bootstrap_returns(
-        eq_hist=eq_hist, dbt_hist=dbt_hist,
-        w_equity=0.3, w_debt=0.7, w_other=0.0,
+        eq_dev=eq_hist - eq_hist.mean(), dbt_dev=dbt_hist - dbt_hist.mean(),
+        w_equity=0.3, w_debt=0.7,
         mu_det=mu, n_sims=1500, block_length=3,
         floors=floors, caps=caps, rng=np.random.default_rng(3),
     )
@@ -115,34 +115,19 @@ def test_block_bootstrap_returns_are_clamped_to_the_band():
     assert (port <= caps[np.newaxis, :] + 1e-12).all()
 
 
-def test_band_is_measured_from_mu_det_not_the_historical_mean(recwarn):
-    """
-    The ⚠ in §2.2: the cap must be applied at the same point as the floor,
-    AFTER per-FY centring.
-
-    Here the historical pool averages ~30% while mu_det is 7.5%. If the clamp
-    ran before centring, the band would float with the sample and simulated
-    returns would land near 30%. Applied after centring, nothing may exceed
-    mu_det + 3sigma.
-    """
+@pytest.mark.slow
+def test_simulated_years_centre_on_the_plan_not_on_history(monkeypatch):
+    """⚠ in 2.2: what was usual in the past must not become the return."""
     from swp_planner.simulation.monte_carlo import _block_bootstrap_returns
-    rng = np.random.default_rng(5)
-    eq_hist = rng.normal(0.30, 0.10, 25)      # deliberately nothing like mu_det
-    dbt_hist = rng.normal(0.30, 0.10, 25)
+    dev = np.array([-.03, .01, .02, .03, -.02, -.01] * 4)
     mu, sig = _flat(0.075, 0.02)
     floors, caps = _band(mu, sig)
-
     port = _block_bootstrap_returns(
-        eq_hist=eq_hist, dbt_hist=dbt_hist,
-        w_equity=0.5, w_debt=0.5, w_other=0.0,
-        mu_det=mu, n_sims=800, block_length=3,
+        eq_dev=dev, dbt_dev=dev, w_equity=0.5, w_debt=0.5,
+        mu_det=mu, n_sims=4000, block_length=1,
         floors=floors, caps=caps, rng=np.random.default_rng(9),
     )
-    assert port.max() <= caps[0] + 1e-12, (
-        f"max simulated return {port.max():.4f} exceeds the cap {caps[0]:.4f} — "
-        "the band is being measured from the historical mean, not mu_det")
-    assert port.mean() < 0.2, (
-        "simulated mean drifted toward the historical pool; centring is broken")
+    assert port.mean() == pytest.approx(.075, abs=.001)
 
 
 # ── MCResults carries the band ───────────────────────────────────────────────

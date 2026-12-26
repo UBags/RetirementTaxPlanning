@@ -745,7 +745,7 @@ class MonteCarloChart(ChartWindow):
     Five-view chart window for Monte Carlo results:
       0. Corpus Fan Chart         — shaded percentile bands + deterministic line
       1. Net Cash Fan Chart       — same treatment for annual spendable cash
-      2. Ruin Probability Curve   — cumulative % of sims depleted by FY N
+      2. Income Not Met           — cumulative % of sims that fail by FY N
       3. Sequence-of-Returns      — individual best / worst / median paths + 20 random paths
       4. Summary Table            — key statistics in a text/table layout
     """
@@ -753,7 +753,7 @@ class MonteCarloChart(ChartWindow):
     VIEWS = [
         "Corpus Fan Chart (P5–P95)",
         "Net Cash Fan Chart (P5–P95)",
-        "Ruin Probability by Year",
+        "Income Not Met by Year",
         "Sequence-of-Returns Paths",
         "Summary Statistics",
     ]
@@ -777,7 +777,7 @@ class MonteCarloChart(ChartWindow):
             f"  {res.n_sims:,} simulations  |  σ = {res.sigma_used*100:.2f}%  |  "
             f"Floor FY1–10: {res.floor_fy1_10*100:.2f}%  |  "
             f"Floor FY11–30: {res.floor_fy11_30*100:.2f}%  |  "
-            f"30-yr Ruin Prob: {res.ruin_probability*100:.1f}%  |  "
+            f"Income not met: {res.ruin_probability*100:.1f}%  |  "
             f"Median final corpus: Rs {res.median_final_corpus:.0f}L  |  "
             f"P5 final corpus: Rs {res.p5_final_corpus:.0f}L"
         )
@@ -880,7 +880,7 @@ class MonteCarloChart(ChartWindow):
         ax.grid(alpha=0.25)
         ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:,.1f}"))
 
-    # ── View 2: Ruin probability ──────────────────────────────────────────────
+    # ── View 2: Income not met ──────────────────────────────────────────────
 
     def _draw_ruin(self):
         ax  = self.fig.add_subplot(111)
@@ -892,7 +892,11 @@ class MonteCarloChart(ChartWindow):
         ruin_pct = res.ruin_by_fy * 100.0
         ax.fill_between(yrs, 0, ruin_pct, alpha=0.30, color="#c0392b")
         ax.plot(yrs, ruin_pct, color="#c0392b", linewidth=2.2, marker="o",
-                markersize=4, label="Cumulative ruin probability (%)")
+                markersize=4, label="Income not met in this or an earlier year (%)")
+
+        if res.depleted_by_fy is not None:
+            ax.plot(yrs, res.depleted_by_fy * 100.0, color="#2c3e50",
+                    linewidth=1.6, linestyle=":", label="Nothing left (%)")
 
         # Reference lines at 5%, 10%, 25%
         for pct, ls in [(5, ":"), (10, "--"), (25, "-.")]:
@@ -919,12 +923,12 @@ class MonteCarloChart(ChartWindow):
         ax2.tick_params(axis="y", labelcolor="#8e44ad")
 
         ax.set_title(
-            f"Ruin Probability by Year — {res.n_sims:,} simulations  |  "
+            f"Income Not Met by Year — {res.n_sims:,} simulations  |  "
             f"30-yr overall: {res.ruin_probability*100:.1f}%",
             fontweight="bold", fontsize=11
         )
         ax.set_xlabel("Financial Year")
-        ax.set_ylabel("Cumulative ruin probability (%)", fontsize=9)
+        ax.set_ylabel("Simulations with income not met (%)", fontsize=9)
         ax.set_ylim(0, max(ruin_pct.max() * 1.3 + 1, 15))
 
         # Merge legends
@@ -996,7 +1000,7 @@ class MonteCarloChart(ChartWindow):
 
         # ── Build table data ──────────────────────────────────────────────────
         col_labels = ["FY", "P5 Corpus", "P25", "Median", "P75", "P95",
-                      "Det. Corpus", "P5 Cash", "Med. Cash", "Det. Cash", "Ruin %"]
+                      "Det. Corpus", "P5 Cash", "Med. Cash", "Det. Cash", "Not Met %"]
         rows_data = []
         highlight_rows = []   # rows where ruin first crosses 1%, 5%, 10%
         thresholds = {0.01: None, 0.05: None, 0.10: None}
@@ -1063,8 +1067,8 @@ class MonteCarloChart(ChartWindow):
 
         summary = (
             f"{res.n_sims:,} simulations  |  σ = {res.sigma_used*100:.2f}%  |  "
-            f"30-yr ruin: {res.ruin_probability*100:.1f}%  |  "
-            f"Ruin first >1%: {thresh_1pct}  |  >5%: {thresh_5pct}  |  >10%: {thresh_10pct}  |  "
+            f"Income not met: {res.ruin_probability*100:.1f}%  |  "
+            f"First >1%: {thresh_1pct}  |  >5%: {thresh_5pct}  |  >10%: {thresh_10pct}  |  "
             f"Median final corpus: Rs {res.median_final_corpus:,.0f}L  |  "
             f"P5 final corpus: Rs {res.p5_final_corpus:,.0f}L"
         )
@@ -1073,12 +1077,12 @@ class MonteCarloChart(ChartWindow):
     # ── Helper ────────────────────────────────────────────────────────────────
 
     def _annotate_ruin(self, ax, res):
-        """Add a small ruin-probability annotation box to a corpus chart."""
+        """Add a small income-not-met annotation box to a corpus chart."""
         rp = res.ruin_probability * 100
         colour = "#c0392b" if rp > 5 else "#e67e22" if rp > 1 else "#27ae60"
         ax.text(
             0.02, 0.04,
-            f"30-yr ruin probability: {rp:.1f}%",
+            f"Income not met in 30 years: {rp:.1f}%",
             transform=ax.transAxes, fontsize=10, fontweight="bold",
             color=colour,
             bbox=dict(boxstyle="round,pad=0.4", facecolor="white",

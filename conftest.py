@@ -10,7 +10,7 @@ Root pytest configuration.
      silently depend on api.mfapi.in or portal.amfiindia.com being reachable.
      Opt out with @pytest.mark.network.
   4. Redirect monte_carlo's NAV caches into a session tmpdir, so a test run
-     neither reads nor overwrites the owner's mc_nifty50_nav.csv.
+     neither reads nor overwrites the owner's mc_debt_index.csv.
 """
 
 import os
@@ -77,10 +77,9 @@ def _no_network(request, monkeypatch):
 
 
 # ── Phase 1.2: cache isolation ───────────────────────────────────────
-# _EQUITY_CACHE_CSV / _DEBT_CACHE_CSV are module-level Paths beside the source.
-# Left alone, a test run reads whatever the owner last downloaded (so results
-# depend on the age of a file that is not in git) and _save_equity_cache()
-# overwrites it. Point both somewhere disposable for the session.
+# _DEBT_CACHE_CSV is a module-level Path. Left alone, a test run reads whatever
+# the owner last had (so results depend on the age of a file that is not in
+# git) and overwrites it. Point it somewhere disposable for the session.
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -95,7 +94,6 @@ def mc_cache_dir(tmp_path_factory):
         return
 
     d = tmp_path_factory.mktemp("mc_cache")
-    mp.setattr(_mc, "_EQUITY_CACHE_CSV", d / "mc_nifty50_nav.csv")
     mp.setattr(_mc, "_DEBT_CACHE_CSV", d / "mc_debt_index.csv")
     try:
         yield d
