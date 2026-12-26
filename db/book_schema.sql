@@ -115,6 +115,17 @@ ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS
 -- Sold for an emergency: not part of the income that was planned
 ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS
     emergency       BOOLEAN NOT NULL DEFAULT FALSE;
+-- 'change': `units`, all that the account had, became to_units of another fund,
+-- or of the same one. A split, a consolidation or a merger; no money moved.
+ALTER TABLE book.txn DROP CONSTRAINT IF EXISTS txn_kind_check;
+ALTER TABLE book.txn ADD CONSTRAINT txn_kind_check
+    CHECK (kind IN ('buy', 'sell', 'reversal', 'change'));
+ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS to_code INTEGER;
+ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS to_fund TEXT NOT NULL DEFAULT '';
+ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS to_units NUMERIC(20,4);
+ALTER TABLE book.txn DROP CONSTRAINT IF EXISTS txn_change_check;
+ALTER TABLE book.txn ADD CONSTRAINT txn_change_check CHECK (
+    kind <> 'change' OR (to_code IS NOT NULL AND to_units > 0));
 CREATE INDEX IF NOT EXISTS txn_by_date ON book.txn (portfolio_id, txn_date, txn_id);
 
 -- A trigger and not REVOKE: the app connects as the owner of the tables, whom

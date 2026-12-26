@@ -191,7 +191,7 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
                         o=now.gains.long_other)
     drawn, drawn_now, bought_now = ({p: 0.0 for p in PURSES} for _ in range(3))
     for e in entries:
-        if e.emergency:
+        if e.emergency or e.kind == ledger.CHANGE:
             continue                    # its gain counts, but not as income
         now = (e.on.year, e.on.month) == (today.year, today.month)
         if e.kind == BUY and not e.reinvested:

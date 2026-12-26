@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from swp_planner.book import ledger
-from swp_planner.book.ledger import BUY, REVERSAL, SELL, Entry, LedgerError
+from swp_planner.book.ledger import BUY, CHANGE, REVERSAL, SELL, Entry, LedgerError
 from swp_planner.book.market import Event
 from swp_planner.core.models import OtherIncome
 from swp_planner.paths import DB_DIR
@@ -115,7 +115,8 @@ _TXN = ("txn_id, kind, txn_date, purse, account, scheme_code, fund_name, units, 
         "reinvested OR EXISTS (SELECT 1 FROM book.plan_order o WHERE "
         "o.order_id = txn.order_id AND o.action = 'reinvest'), "
         "emergency OR EXISTS (SELECT 1 FROM book.plan_order o WHERE "
-        "o.order_id = txn.order_id AND o.action = 'emergency'), posted_at")
+        "o.order_id = txn.order_id AND o.action = 'emergency'), posted_at, "
+        "to_code, to_fund, to_units")
 
 
 @dataclass
@@ -196,10 +197,11 @@ class Book:
         cur.execute(f"SELECT {_TXN} FROM book.txn WHERE portfolio_id = %s "
                     "ORDER BY txn_id", (self.id,))
         return [Entry(kind, on, purse, account, code, fund, units, nav, stamp,
-                      load, stt, order, reverses, note, again, urgent, id, posted)
+                      load, stt, order, reverses, note, again, urgent, *to, id,
+                      posted)
                 for (id, kind, on, purse, account, code, fund, units, nav,
                      stamp, load, stt, order, reverses, note, again, urgent,
-                     posted)
+                     posted, *to)
                 in cur.fetchall()]
 
     def entries(self) -> List[Entry]:
@@ -241,46 +243,57 @@ class Book:
 
     def record(self, *new: Entry) -> List[int]:
         """Add these, all or none. LedgerError if they cannot have happened."""
-        today, ids = self.today, []
         self._not_closed(*(e.on for e in new))
+        today = self.today
         with self.conn, self.conn.cursor() as cur:
             self._lock(cur)
-            for e in new:
-                if e.on > today:
-                    raise LedgerError(f"{e.on:%d %b %Y} is after "
-                                      f"{today:%d %b %Y}, the date of this book.")
-                if e.kind not in (BUY, SELL):
-                    raise LedgerError(f"Not a purchase or a sale: {e.kind}")
-                if e.units <= 0 or e.nav <= 0:
-                    raise LedgerError("Units and NAV must be more than 0.")
-                ids.append(self._insert(cur, e))
+            ids = [self._add(cur, e, today) for e in new]
             ledger.position(self._entries(cur))         # raises; nothing kept
         return ids
+
+    def record_statement(self, wrong: List[int], new: List[Entry]) -> None:
+        """Take back `wrong` and add `new`, all or none."""
+        self._not_closed(*(e.on for e in new),
+                         *(e.on for e in self.entries() if e.id in wrong))
+        today = self.today
+        with self.conn, self.conn.cursor() as cur:
+            self._lock(cur)
+            for i in wrong:
+                self._take_back(cur, i, "the statement differs")
+            for e in new:
+                self._add(cur, e, today)
+            ledger.position(self._entries(cur))
+
+    def _add(self, cur, e: Entry, today: dt.date) -> int:
+        if e.on > today:
+            raise LedgerError(f"{e.on:%d %b %Y} is after {today:%d %b %Y}, the "
+                              "date of this book.")
+        if e.kind not in (BUY, SELL, CHANGE):
+            raise LedgerError(f"Not a purchase or a sale: {e.kind}")
+        if e.kind == CHANGE and not (e.to_code and e.to_units
+                                     and e.to_units > 0):
+            raise LedgerError("Enter what the units became.")
+        if e.units <= 0 or e.nav <= 0:
+            raise LedgerError("Units and NAV must be more than 0.")
+        return self._insert(cur, e)
 
     def _insert(self, cur, e: Entry) -> int:
         cur.execute(
             "INSERT INTO book.txn (portfolio_id, kind, txn_date, purse, account, "
             "scheme_code, fund_name, units, nav, stamp_duty, exit_load, stt, "
-            "order_id, reverses, note, reinvested, emergency) VALUES (%s, %s, "
-            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING txn_id",
+            "order_id, reverses, note, reinvested, emergency, to_code, to_fund, "
+            f"to_units) VALUES ({', '.join(['%s'] * 20)}) RETURNING txn_id",
             (self.id, e.kind, e.on, e.purse, e.account.strip(), e.code, e.fund,
              e.units, e.nav, e.stamp, e.load, e.stt, e.order_id, e.reverses,
-             e.note, e.reinvested, e.emergency))
+             e.note, e.reinvested, e.emergency, e.to_code, e.to_fund,
+             e.to_units))
         return cur.fetchone()[0]
 
     def reverse(self, txn_id: int, note: str = "") -> int:
         self._not_closed(*(e.on for e in self.entries() if e.id == txn_id))
         with self.conn, self.conn.cursor() as cur:
             self._lock(cur)
-            entries = self._entries(cur)
-            old = next((e for e in ledger.in_force(entries) if e.id == txn_id),
-                       None)
-            if old is None:
-                raise LedgerError("This entry is not in force, so there is "
-                                  "nothing to reverse.")
-            new = self._insert(cur, replace(
-                old, kind=REVERSAL, reverses=txn_id, note=note, order_id=None))
+            new = self._take_back(cur, txn_id, note)
             try:
                 ledger.position(self._entries(cur))
             except LedgerError as exc:
@@ -288,6 +301,15 @@ class Book:
                                   "since. Reverse that sale first.\n\n"
                                   f"({exc})") from None
         return new
+
+    def _take_back(self, cur, txn_id: int, note: str) -> int:
+        old = next((e for e in ledger.in_force(self._entries(cur))
+                    if e.id == txn_id), None)
+        if old is None:
+            raise LedgerError("This entry is not in force, so there is "
+                              "nothing to reverse.")
+        return self._insert(cur, replace(
+            old, kind=REVERSAL, reverses=txn_id, note=note, order_id=None))
 
     # ── what was planned ────────────────────────────────────────────────────
     def adopt(self, state: dict, orders: List[Order], option: int,

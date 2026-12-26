@@ -18,6 +18,10 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, Iterable, List, Optional, Tuple
 
 BUY, SELL, REVERSAL = "buy", "sell", "reversal"
+#: Units became others with no money moving: a split or consolidation, or a
+#: fund merged into another. Cost and dates of purchase stay, and so there is
+#: no gain.
+CHANGE = "change"
 PAISA, UNIT = Decimal("0.01"), Decimal("0.0001")
 #: On every purchase: 0.005% of what is invested
 STAMP_DUTY = Decimal("0.00005")
@@ -47,6 +51,10 @@ class Entry:
     note: str = ""
     reinvested: bool = False            # bought with the proceeds of a sale
     emergency: bool = False             # sold for more than the planned income
+    #: CHANGE: `units`, all there were, became so many of this fund
+    to_code: Optional[int] = None
+    to_fund: str = ""
+    to_units: Optional[Decimal] = None
     id: Optional[int] = None
     #: When it was entered, which can be long after it happened
     posted: Optional[dt.datetime] = field(default=None, compare=False)
@@ -62,6 +70,8 @@ class Entry:
     @property
     def cash(self) -> Decimal:
         """What left the bank for a purchase, or reached it from a sale."""
+        if self.kind == CHANGE:
+            return Decimal(0)
         return (self.value + self.stamp if self.kind == BUY
                 else self.value - self.load - self.stt)
 
@@ -123,12 +133,16 @@ def purchase(amount, nav) -> Tuple[Decimal, Decimal]:
 
 
 def in_force(entries: Iterable[Entry]) -> List[Entry]:
-    """Without reversals and what they take back, in order of date."""
+    """Without reversals and what they take back, in order of date. Within a
+    day purchases come first, whenever they were entered: units sold are the
+    oldest either way, and a purchase that is corrected later has to stay ahead
+    of a sale of that day. Splits and mergers come last."""
     entries = list(entries)
     gone = {e.reverses for e in entries if e.kind == REVERSAL}
     kept = [e for e in entries if e.kind != REVERSAL and e.id not in gone]
-    # Not yet stored, so without a number: the last of its day
-    return sorted(kept, key=lambda e: (e.on, e.id is None, e.id or 0))
+    # Not yet stored, so without a number: the last of its kind
+    return sorted(kept, key=lambda e: (e.on, (BUY, SELL, CHANGE).index(e.kind),
+                                       e.id is None, e.id or 0))
 
 
 def position(entries: Iterable[Entry], upto: dt.date = None) -> Position:
@@ -142,6 +156,13 @@ def position(entries: Iterable[Entry], upto: dt.date = None) -> Position:
         h.fund = e.fund
         if e.kind == BUY:
             h.lots.append(Lot(e.on, e.units, e.nav, e.id))
+            continue
+        if e.kind == CHANGE:
+            if abs(e.units - h.units) > max(UNIT, h.units / 10000):
+                raise LedgerError(
+                    f"{e.on:%d %b %Y}: {e.units:,.4f} units of {e.fund} were to "
+                    f"change, but {e.account} held {h.units:,.4f} then.")
+            _change(holdings, h, e)
             continue
         if e.units > h.units:
             raise LedgerError(
@@ -162,6 +183,22 @@ def position(entries: Iterable[Entry], upto: dt.date = None) -> Position:
             else:
                 h.lots[0] = replace(lot, units=lot.units - units)
     return Position({k: h for k, h in holdings.items() if h.lots}, sales)
+
+
+def _change(holdings: Dict[Key, Holding], h: Holding, e: Entry) -> None:
+    lots, h.lots = h.lots, []
+    to = holdings.setdefault((e.purse, e.account, e.to_code),
+                             Holding(e.to_fund))
+    to.fund, left = e.to_fund, e.to_units
+    held = sum((x.units for x in lots), Decimal(0))
+    for i, x in enumerate(lots):
+        # What rounding leaves goes to the last
+        units = left if i == len(lots) - 1 else (
+            e.to_units * x.units / held).quantize(UNIT)
+        left -= units
+        if units > 0:
+            to.lots.append(replace(x, units=units, nav=x.units * x.nav / units))
+    to.lots.sort(key=lambda x: x.on)
 
 
 def tax_year(on: dt.date) -> int:

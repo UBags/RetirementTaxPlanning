@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from swp_planner.book import ledger, store
-from swp_planner.book.ledger import BUY, SELL, Entry, LedgerError
+from swp_planner.book.ledger import BUY, CHANGE, SELL, Entry, LedgerError
 from swp_planner.book.navs import Navs
 from swp_planner.book.simulate import navs_of
 from swp_planner.core.models import AppState
@@ -457,11 +457,23 @@ class BookDialog(QDialog):
         self.b_reverse.setToolTip("Entries are never changed. Reverse a wrong "
                                   "one, and enter it again.")
         self.b_reverse.clicked.connect(self._reverse)
+        b_change = QPushButton("Split or Merger...")
+        b_change.setToolTip("Units that turned into others without a sale")
+        b_change.clicked.connect(self._change)
+        b_funds = QPushButton("Check Funds...")
+        b_funds.setToolTip("Splits, mergers, changed categories and unusual "
+                           "falls of what is held")
+        b_funds.clicked.connect(self._check_funds)
+        b_import = QPushButton("Import Statement...")
+        b_import.setToolTip("Compare with a statement of CAMS, KFintech or your "
+                            "broker, and take over what is missing")
+        b_import.clicked.connect(self._import)
         for name, table, label, buttons in (
                 ("To Do", self.t_do, self.l_do,
                  (self.b_record, self.b_all, b_other)),
-                ("Holdings", self.t_held, self.l_held, ()),
-                ("Transactions", self.t_txn, None, (self.b_reverse,))):
+                ("Holdings", self.t_held, self.l_held, (b_change, b_funds)),
+                ("Transactions", self.t_txn, None,
+                 (self.b_reverse, b_import))):
             page = QWidget()
             col = QVBoxLayout(page)
             if label:
@@ -641,9 +653,13 @@ class BookDialog(QDialog):
         _fill(self.t_txn, [
             (e.id, f"{e.on:%d %b %Y}", PURSES[e.purse], e.account,
              "Sell (emergency)" if e.emergency and e.kind == SELL else
+             "Split or merger" if e.kind == CHANGE else
              KINDS.get(e.kind, f"Reverses no. {e.reverses}")
              + (f" (reversed by no. {gone[e.id]})" if e.id in gone else ""),
-             e.fund, f"{e.units:,.4f}", e.nav, rupees(e.value, True),
+             e.fund if e.kind != CHANGE else
+             f"{e.fund} → {e.to_units:,.4f} of {e.to_fund}",
+             f"{e.units:,.4f}", "" if e.kind == CHANGE else e.nav,
+             "" if e.kind == CHANGE else rupees(e.value, True),
              rupees(e.stamp + e.load + e.stt, True),
              rupees(e.cash, True) if e.kind in KINDS else "")
             for e in self.txns], 6,
@@ -960,6 +976,35 @@ class BookDialog(QDialog):
                for o in self.orders):
             d = d.replace(day=1) - dt.timedelta(1)      # still to be done
         return expected.get(f"{d:%Y-%m}")
+
+    def _change(self):
+        from swp_planner.gui.statement_dialog import ChangeDialog
+        if not ledger.position(self.book.entries()).holdings:
+            QMessageBox.information(self, TITLE, "Nothing is held yet.")
+            return
+        if ChangeDialog(self.book, self.codes, self).exec():
+            self._refresh()
+
+    def _import(self):
+        from swp_planner.gui.statement_dialog import StatementDialog
+        StatementDialog(self.book, {c: n for n, c in self.codes.items()},
+                        self).exec()
+        self._refresh()
+
+    def _check_funds(self):
+        from swp_planner.book.fund_check import check
+        from swp_planner.gui.simulate_dialogs import TableDialog
+        found = check(self.book, self.state, self.codes, self.types)
+        if not found:
+            QMessageBox.information(self, "Check Funds", "Nothing has changed "
+                                    "about the funds you hold.")
+            return
+        TableDialog(
+            "Check Funds", "What the NAVs and the fund metrics say about the "
+            "funds you hold. Look at the ones marked ⚠ first.",
+            ["Fund", "", "What"],
+            [(w.fund, "⚠" if w.serious else "", w.text) for w in found], 9,
+            self, wide="What").exec()
 
     def _market(self):
         from swp_planner.gui.simulate_dialogs import MarketDialog

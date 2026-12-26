@@ -186,7 +186,7 @@ class StressDialog(_Form):
 
 class TableDialog(QDialog):
     def __init__(self, title: str, text: str, headings, rows, number_from: int,
-                 parent=None):
+                 parent=None, wide: str = ""):
         from swp_planner.gui.book_dialog import _fill, _table
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -195,7 +195,7 @@ class TableDialog(QDialog):
         note = QLabel(text)
         note.setWordWrap(True)
         col.addWidget(note)
-        self.table = _table(headings, headings[0])
+        self.table = _table(headings, wide or headings[0])
         _fill(self.table, rows, number_from)
         col.addWidget(self.table)
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
