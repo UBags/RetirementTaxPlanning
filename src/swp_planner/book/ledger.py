@@ -46,7 +46,10 @@ class Entry:
     reverses: Optional[int] = None
     note: str = ""
     reinvested: bool = False            # bought with the proceeds of a sale
+    emergency: bool = False             # sold for more than the planned income
     id: Optional[int] = None
+    #: When it was entered, which can be long after it happened
+    posted: Optional[dt.datetime] = field(default=None, compare=False)
 
     @property
     def key(self) -> Key:

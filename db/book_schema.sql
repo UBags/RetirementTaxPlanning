@@ -54,6 +54,24 @@ CREATE TABLE IF NOT EXISTS book.plan_order (
 CREATE INDEX IF NOT EXISTS plan_order_by_month
     ON book.plan_order (plan_id, due_month);
 
+-- 'emergency': a sale for cash beyond the income that was planned
+ALTER TABLE book.plan_order DROP CONSTRAINT IF EXISTS plan_order_action_check;
+ALTER TABLE book.plan_order ADD CONSTRAINT plan_order_action_check
+    CHECK (action IN ('buy', 'sell', 'reinvest', 'emergency'));
+-- The corpus the plan expects at the end of each month, {"2027-01": Rs lakh}
+ALTER TABLE book.plan ADD COLUMN IF NOT EXISTS
+    expected        JSONB  NOT NULL DEFAULT '{}';
+
+-- What was decided at a yearly check: lower the income by so much, or not.
+CREATE TABLE IF NOT EXISTS book.decision (
+    decision_id     BIGSERIAL PRIMARY KEY,
+    portfolio_id    BIGINT NOT NULL REFERENCES book.portfolio ON DELETE CASCADE,
+    decided_on      DATE   NOT NULL,
+    suggested       NUMERIC(5,2) NOT NULL,     -- percent
+    chosen          NUMERIC(5,2) NOT NULL,     -- percent, 0: left as it was
+    saved_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS book.txn (
     txn_id          BIGSERIAL PRIMARY KEY,
     portfolio_id    BIGINT NOT NULL REFERENCES book.portfolio ON DELETE CASCADE,
@@ -77,6 +95,9 @@ CREATE TABLE IF NOT EXISTS book.txn (
 -- Bought with the proceeds of a sale, and not with new money
 ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS
     reinvested      BOOLEAN NOT NULL DEFAULT FALSE;
+-- Sold for an emergency: not part of the income that was planned
+ALTER TABLE book.txn ADD COLUMN IF NOT EXISTS
+    emergency       BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS txn_by_date ON book.txn (portfolio_id, txn_date, txn_id);
 
 -- A trigger and not REVOKE: the app connects as the owner of the tables, whom
@@ -110,7 +131,7 @@ DO $$
 DECLARE
     t TEXT;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['txn', 'plan', 'plan_order'] LOOP
+    FOREACH t IN ARRAY ARRAY['txn', 'plan', 'plan_order', 'decision'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS keep_rows ON book.%I', t);
         EXECUTE format('DROP TRIGGER IF EXISTS keep_all ON book.%I', t);
         EXECUTE format('CREATE TRIGGER keep_rows BEFORE UPDATE OR DELETE ON '

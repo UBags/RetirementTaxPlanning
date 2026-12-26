@@ -1727,9 +1727,13 @@ class MainWindow(QMainWindow):
     def _open_split(self):          SplitDialog(self.state, self).exec()
     def _open_schedule(self):
         if InvestmentScheduleDialog(self.state, self).exec():
-            self._propagate_shared_fields()
-            for s in self.scenarios:
-                s.scale_allocations(s.money_in())
+            self._schedule_changed()
+
+    def _schedule_changed(self):
+        self._propagate_shared_fields()
+        for s in self.scenarios:
+            s.scale_allocations(s.money_in())
+
     def _open_huf_withdrawals(self):
         HUFWithdrawalDialog(self.state, self).exec()
         self._propagate_shared_fields()
@@ -2473,7 +2477,8 @@ class MainWindow(QMainWindow):
                      != results_file.fingerprint(self.state.to_dict()))
             BookDialog(conn, self.user_name or "default", self.state, si + 1,
                        None if stale else results,
-                       self.output_dir / weekly_metrics.METRICS, self).exec()
+                       self.output_dir / weekly_metrics.METRICS, self,
+                       self._schedule_changed).exec()
         finally:
             conn.close()
 

@@ -344,3 +344,46 @@ def test_the_simulation_gets_the_personal_money_too():
     for fy in (1, 2, 4, 8):
         assert r.corpus_p50[fy - 1] == pytest.approx(r.corpus_det[fy - 1],
                                                      rel=.03)
+
+
+def test_a_fund_house_counts_in_both_purses():
+    """A quarter at most with one house: the other purse has its share
+    already, so this one buys less of it."""
+    funds = {n: fund(n, f"Kind {i}") for i, n in enumerate(
+        ["Axis one", "Birla two", "Canara three", "DSP four", "Edel five"])}
+    t = dict.fromkeys(funds, .2)
+    limits = Limits(per_type=100, per_amc=25)
+    alone = allocate_inflow({}, 100.0, t, funds, limits)
+    assert alone["Axis one"] == pytest.approx(20)
+    both = allocate_inflow({}, 100.0, t, funds, limits, {
+        "Axis one": 40.0, "Birla two": 60.0})
+    assert both.get("Axis one", 0) == pytest.approx(10, abs=.1)
+    assert both.get("Birla two", 0) == pytest.approx(0, abs=.1)
+    assert sum(both.values()) == pytest.approx(100)
+
+
+def test_a_sub_category_counts_in_both_purses():
+    funds = {"Axis one": fund("Axis one", "A"), "Birla two": fund("Birla two", "A"),
+             "Canara three": fund("Canara three", "B"),
+             "DSP four": fund("DSP four", "C")}
+    t = {"Axis one": .3, "Canara three": .35, "DSP four": .35}
+    got = allocate_inflow({}, 100.0, t, funds, Limits(per_type=40, per_amc=100),
+                          {"Birla two": 70.0, "DSP four": 30.0})
+    assert got["Axis one"] == pytest.approx(200 * .4 - 70, abs=.1)
+    assert got["DSP four"] <= 200 * .4 - 30 + .1
+
+
+def test_the_other_purse_never_keeps_money_from_going_in():
+    funds = {"Axis one": fund("Axis one")}
+    assert allocate_inflow({}, 5.0, {"Axis one": 1.0}, funds, Limits(per_amc=10),
+                           {"Axis one": 500.0}) == {"Axis one": 5.0}
+
+
+def test_confidence_is_kept_and_older_projects_are_certain():
+    s = empty_state()
+    s.windfalls = [WindfallEntry(2028, 50.0, "huf", 4, confidence=60.0)]
+    w, = AppState.from_dict(s.to_dict()).windfalls
+    assert w.confidence == 60 and not w.certain
+    d = s.to_dict()
+    del d["windfalls"][0]["confidence"]
+    assert AppState.from_dict(d).windfalls[0].certain

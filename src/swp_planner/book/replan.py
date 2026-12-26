@@ -6,6 +6,9 @@ The option's requirements, schedule, other income and allocations are used as
 they stand. What happened before today comes from the ledger: the lots with
 their dates and prices, this tax year's gains, and the money taken out in it.
 Money that the schedule has before this month counts only if it was invested.
+
+Only money that is certain is planned with. What is merely expected (a
+confidence below 100% in the schedule) changes the outlook, and nothing else.
 """
 from __future__ import annotations
 
@@ -14,12 +17,12 @@ import datetime as dt
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from swp_planner.book import ledger
 from swp_planner.book.ledger import BUY, SELL, LedgerError
 from swp_planner.book.navs import Navs
-from swp_planner.book.store import Book, Order, orders_of
+from swp_planner.book.store import Book, Order, expected_of, orders_of
 from swp_planner.core.engine import Holdings, Lot, account_name
 from swp_planner.core.models import AppState, FundEntry
 from swp_planner.core.net_income_plan import financial_year_of_month, project_plan
@@ -27,6 +30,9 @@ from swp_planner.core.pro_rated_utils import plan_months
 
 LAKH = 100000
 PURSES = ("personal", "huf")
+#: With more uncertain rows than this the chance is not worked out: each may
+#: double the number of plans to try
+MOST_UNCERTAIN = 5
 
 
 @dataclass
@@ -41,6 +47,36 @@ class Replan:
     not_invested: float = 0.0
     #: held, but in no period's mix any more
     leaving: List[str] = field(default_factory=list)
+    #: "2027-01" -> corpus at the end of the month, Rs lakh
+    expected: Dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class Start:
+    """Where planning goes on from."""
+    state: AppState                     # with every row of the schedule
+    codes: Dict[str, int]
+    #: None: nothing is held yet, so the plan starts at its beginning
+    holdings: Optional[Holdings] = None
+    #: the engine's name of an account -> the real one, where they differ
+    real: Dict[str, str] = field(default_factory=dict)
+    not_invested: float = 0.0
+    transitions: object = None
+
+    @property
+    def month(self) -> int:
+        return self.holdings.month if self.holdings else 0
+
+    @property
+    def year(self) -> int:
+        """The plan year it is in."""
+        return financial_year_of_month(self.state, self.month)
+
+    @property
+    def uncertain(self) -> list:
+        """Rows still to come that are not certain."""
+        return [w for w in self.state.windfalls if not w.certain
+                and self.state.inflow_month(w) >= self.month]
 
 
 def _month_of(state: AppState, day: dt.date) -> int:
@@ -150,6 +186,8 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
             gains[s.key[0]][t[0]] += float(s.gain) / LAKH
     drawn, drawn_now, bought_now = ({p: 0.0 for p in PURSES} for _ in range(3))
     for e in entries:
+        if e.emergency:
+            continue                    # its gain counts, but not as income
         now = (e.on.year, e.on.month) == (today.year, today.month)
         if e.kind == BUY and not e.reinvested:
             bought_now[e.purse] += float(e.value + e.stamp) / LAKH * now
@@ -163,9 +201,9 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
                     gains, drawn, drawn_now, bought_now, metrics_month), real
 
 
-def plan_again(book: Book, state: AppState, codes: Dict[str, int],
+def start_from(book: Book, state: AppState, codes: Dict[str, int],
                types: Dict[str, str], metrics: Path = None,
-               metrics_date: dt.date = None) -> Replan:
+               metrics_date: dt.date = None) -> Start:
     """`state`: the option to go on with; it is not changed. `metrics_date`:
     when the fund metrics were worked out. In a test book the plan's own
     figures are used, as its NAVs come from them."""
@@ -173,6 +211,16 @@ def plan_again(book: Book, state: AppState, codes: Dict[str, int],
         raise LedgerError("This option has no funds yet: run Allocate Capital "
                           "for it first.")
     state = copy.deepcopy(state)
+    state.huf_annual_requirements = {}
+    out = Start(state, codes)
+    if state.chunk_boundary_years():
+        # Once, and on the whole schedule: how a change of period is spread
+        # should not depend on what is being compared
+        from swp_planner.core.transition_driver import plan_transitions
+        out.transitions = plan_transitions(state).plan
+    entries = ledger.in_force(book.entries())
+    if not entries:
+        return out
     known = [AppState.from_dict(book.plan_state(p.id)) for p in book.plans()]
     since = 0
     if not book.is_test and metrics is not None:
@@ -181,30 +229,140 @@ def plan_again(book: Book, state: AppState, codes: Dict[str, int],
                     if metrics_date else 0)
         since = min(since, _month_of(state, book.today))
     navs = Navs(book.conn, known[::-1] if book.is_test else [])
-    holdings, real = holdings_of(book, state, navs, codes, types, known,
-                                 metrics, since)
-    state.huf_annual_requirements = {}
-    personal, yearly, huf, _, solution = project_plan(state, holdings=holdings)
-
-    orders = [replace(o, account=real.get(o.account, o.account))
-              for o in orders_of(personal, huf, codes)]
-    fy = financial_year_of_month(state, holdings.month)
-    first = ledger.tax_year(state.investment_date)
-    last, now = yearly[-1], next(y for y in yearly if y.year == fy)
+    out.holdings, out.real = holdings_of(book, state, navs, codes, types, known,
+                                         metrics, since)
     planned = sum(w.amount for w in state.windfalls
-                  if state.inflow_month(w) < holdings.month)
-    invested = sum(float(e.value + e.stamp) / LAKH
-                   for e in ledger.in_force(book.entries())
+                  if w.certain and state.inflow_month(w) < out.month)
+    invested = sum(float(e.value + e.stamp) / LAKH for e in entries
                    if e.kind == BUY and not e.reinvested
-                   and state.month_index(e.on.year, e.on.month) < holdings.month)
+                   and state.month_index(e.on.year, e.on.month) < out.month)
+    out.not_invested = max(0.0, planned - invested)
+    return out
+
+
+def project(start: Start, coming: FrozenSet[int] = frozenset(),
+            cut: float = 0.0, holdings: Holdings = None) -> Replan:
+    """The plan from there on. `coming`: which of start.uncertain also arrive,
+    by position; `cut`: percent off the income requirement from this tax year
+    on; `holdings`: instead of those at the start."""
+    state = copy.copy(start.state)
+    unsure = start.uncertain
+    state.windfalls = [w for w in state.windfalls if w.certain or any(
+        w is unsure[i] for i in coming)]
+    if cut:
+        state.annual_requirements = {
+            y: state.get_requirement(y) * (1 - cut / 100 * (y >= start.year))
+            for y in state.fy_range()}
+    held = holdings or start.holdings
+    options = {}
+    if held is not None:
+        options["holdings"] = held
+    if start.transitions is not None:
+        options["transition_plan"] = start.transitions
+    personal, yearly, huf, _, solution = project_plan(state, **options)
+    first = ledger.tax_year(state.investment_date)
+    last = yearly[-1]
+    now = next(y for y in yearly if y.year == start.year)
     return Replan(
-        orders=orders,
-        held=sum(x.units for funds in holdings.lots.values()
-                 for accounts in funds.values() for lots in accounts.values()
-                 for x in lots),
+        orders=[replace(o, account=start.real.get(o.account, o.account))
+                for o in orders_of(personal, huf, start.codes)],
+        held=worth(held) if held else 0.0,
         left=sum(getattr(last, f"corpus_{k}_{p}")
                  for k in ("debt", "equity", "other") for p in PURSES),
         short={first + y - 1: v for y, v in solution.shortfalls.items()},
         tax_now=now.tax_personal + now.tax_huf,
-        not_invested=max(0.0, planned - invested),
-        leaving=[f.name for f in holdings.funds])
+        not_invested=start.not_invested,
+        leaving=[f.name for f in held.funds] if held else [],
+        expected=expected_of(personal, huf))
+
+
+def worth(holdings: Holdings) -> float:
+    """Rs lakh today: a lot's units are at a NAV of 1."""
+    return sum(x.units for funds in holdings.lots.values()
+               for accounts in funds.values() for lots in accounts.values()
+               for x in lots)
+
+
+def plan_again(book: Book, state: AppState, codes: Dict[str, int],
+               types: Dict[str, str], metrics: Path = None,
+               metrics_date: dt.date = None) -> Replan:
+    """The plan from what is held, with the money that is certain."""
+    return project(start_from(book, state, codes, types, metrics, metrics_date))
+
+
+# ── money that may come ──────────────────────────────────────────────────────
+
+@dataclass
+class Outlook:
+    certain: Replan                     # none of the uncertain money comes
+    everything: Replan                  # all of it does
+    #: Chance that the income is met in every year, 0 to 1; None: too many
+    #: rows to work it out
+    chance: Optional[float]
+
+
+def chance_met(chances: List[float], met: Callable[[FrozenSet[int]], bool]
+               ) -> float:
+    """How likely it is that what comes is enough, if each row comes, or does
+    not, by itself. More money is never worse, so most cases need no plan:
+    once some rows are enough, so are they with any others."""
+    known: Dict[FrozenSet[int], bool] = {}
+    everyone = frozenset(range(len(chances)))
+
+    def enough(rows: FrozenSet[int]) -> bool:
+        if rows not in known:
+            known[rows] = (any(ok and k <= rows for k, ok in known.items())
+                           or not any(not ok and rows <= k
+                                      for k, ok in known.items())
+                           and met(rows))
+        return known[rows]
+
+    def chance(sure: FrozenSet[int], still: FrozenSet[int]) -> float:
+        if not enough(sure | still):
+            return 0.0
+        if not still or enough(sure):
+            return 1.0
+        i = min(still)
+        rest = still - {i}
+        return (chances[i] * chance(sure | {i}, rest)
+                + (1 - chances[i]) * chance(sure, rest))
+    return chance(frozenset(), everyone)
+
+
+def outlook(start: Start, tick: Callable[[], None] = lambda: None) -> Outlook:
+    """`tick` is called before each plan that is worked out."""
+    done: Dict[FrozenSet[int], Replan] = {}
+
+    def plan(rows: FrozenSet[int]) -> Replan:
+        if rows not in done:
+            tick()
+            done[rows] = project(start, rows)
+        return done[rows]
+    unsure = start.uncertain
+    every = frozenset(range(len(unsure)))
+    return Outlook(plan(frozenset()), plan(every),
+                   chance_met([w.confidence / 100 for w in unsure],
+                              lambda rows: not plan(rows).short)
+                   if len(unsure) <= MOST_UNCERTAIN else None)
+
+
+# ── the yearly check ─────────────────────────────────────────────────────────
+
+def least_cut(start: Start, tick: Callable[[], None] = lambda: None
+              ) -> Tuple[Replan, int]:
+    """(the plan with all expected money, the smallest whole percent off the
+    income from this tax year on that lasts to the end of the plan)."""
+    every = frozenset(range(len(start.uncertain)))
+    tick()
+    now = project(start, every)
+    if not now.short:
+        return now, 0
+    low, high = 0, 100
+    while high - low > 1:
+        mid = (low + high) // 2
+        tick()
+        if project(start, every, cut=mid).short:
+            low = mid
+        else:
+            high = mid
+    return now, high

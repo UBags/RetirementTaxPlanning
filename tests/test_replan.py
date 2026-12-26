@@ -10,9 +10,17 @@ from functools import lru_cache
 import pytest
 
 from swp_planner.book import ledger
+from swp_planner.book.emergency import ways
 from swp_planner.book.ledger import BUY, SELL, Entry, LedgerError
 from swp_planner.book.navs import Navs
-from swp_planner.book.replan import plan_again
+from swp_planner.book.replan import (
+    chance_met,
+    least_cut,
+    outlook,
+    plan_again,
+    project,
+    start_from,
+)
 from swp_planner.book.store import Plan, orders_of
 from swp_planner.core.models import (
     AllocationChunk,
@@ -59,7 +67,7 @@ class Book:
         self.navs = Navs(None, [state])
 
     def plans(self):
-        return [Plan(1, dt.date(2027, 1, 1), 1, "")]
+        return [Plan(1, dt.date(2027, 1, 1), 1, "", None)]
 
     def plan_state(self, _):
         return self.state
@@ -247,6 +255,7 @@ def test_gains_already_made_this_year_use_up_the_tax_free_room(book):
 
 
 def test_a_date_outside_the_plan(book):
+    book.carry_out(dt.date(2027, 1, 28))
     book.today = dt.date(2026, 5, 1)
     with pytest.raises(LedgerError, match="outside the plan"):
         again(book)
@@ -259,3 +268,138 @@ def test_the_option_is_not_changed(book):
     again(book, s)
     assert s.to_dict() == before
     assert AppState.from_dict(before).to_dict() == before
+
+
+# ── money that may come ──────────────────────────────────────────────────────
+
+def begin(book, state=None):
+    return start_from(book, state or option(), CODES,
+                      {n: "Debt Scheme - Any" for n in CODES})
+
+
+def unsure(*rows):
+    """The option, with these rows of the schedule not certain."""
+    s = option()
+    for i, percent in rows:
+        s.windfalls[i].confidence = percent
+    return s
+
+
+def test_money_that_is_not_certain_is_not_planned_with(book):
+    book.carry_out(dt.date(2027, 9, 28))
+    s = unsure((1, 60.0), (2, 90.0))
+    r = again(book, s)
+    assert not any(o.action == "buy" for o in r.orders)
+    assert r.short                              # 24 L a year out of 300 L
+    seen = []
+    out = outlook(begin(book, s), lambda: seen.append(1))
+    assert out.certain.short == r.short and not out.everything.short
+    assert out.everything.left == pytest.approx(planned()[2], rel=.003)
+    assert out.chance == pytest.approx(1 - .4 * .1)     # either one is enough
+    assert len(seen) == 4
+    expected = out.everything.expected
+    assert expected[max(expected)] == pytest.approx(out.everything.left, abs=.01)
+
+
+def test_before_anything_is_held_it_starts_at_the_beginning(book):
+    book.done = []
+    whole = project(begin(book))
+    assert whole.left == pytest.approx(planned()[2], rel=1e-6)
+    assert whole.orders == book.todo
+    part = project(begin(book, unsure((1, 50.0), (2, 50.0))))
+    assert sum(o.amount for o in part.orders if o.action == "buy"
+               ) == pytest.approx(300e5, abs=1)
+
+
+@pytest.mark.parametrize("need,chances,expected", [
+    (0, [.5, .5], 1), (3, [.5, .5], 0), (1, [.5, .5], .75), (2, [.5, .5], .25),
+    (2, [.9, .8, .5], .9 * .8 + .9 * .5 + .8 * .5 - 2 * .9 * .8 * .5)])
+def test_the_chance_of_enough(need, chances, expected):
+    tried = []
+    got = chance_met(chances, lambda r: tried.append(r) or len(r) >= need)
+    assert got == pytest.approx(expected)
+    assert len(tried) == len(set(tried)) <= 2 ** len(chances)
+
+
+# ── the yearly check ─────────────────────────────────────────────────────────
+
+def test_the_least_cut_that_lasts(book):
+    book.carry_out(dt.date(2030, 7, 28))
+    now, cut = least_cut(begin(book))
+    assert cut == 0 and not now.short
+    s = option()
+    s.annual_requirements = dict.fromkeys(range(1, 31), 60.0)
+    start = begin(book, s)
+    now, cut = least_cut(start)
+    assert now.short and 0 < cut < 100
+    assert not project(start, cut=cut).short
+    assert project(start, cut=cut - 1).short
+
+
+# ── emergencies ──────────────────────────────────────────────────────────────
+
+def test_ways_to_raise_cash(book):
+    book.carry_out(dt.date(2032, 2, 28))
+    start = begin(book)
+    least, keep = ways(start, "personal", 50.0, book.today)
+    before = project(start)
+    for w in (least, keep):
+        assert sum(o.amount for o in w.orders) == pytest.approx(50e5, abs=5)
+        assert {(o.action, o.kind, o.purse) for o in w.orders} == {
+            ("emergency", SELL, "personal")}
+        assert min(o.amount for o in w.orders) >= 1000
+        after = project(start, holdings=w.after)
+        assert after.held == pytest.approx(before.held - 50, abs=1e-6)
+        assert after.left < before.left - 50
+    assert least.gain <= keep.gain + 1e-6 and least.tax <= keep.tax + 1e-6
+    # The funds are nearer to their shares than after the other way
+    share = {"Calm": .5, "Steady": .4, "Shares": .1}
+
+    def off(w):
+        value = {n: sum(x.units for a in accounts.values() for x in a)
+                 for n, accounts in w.after.lots["personal"].items()}
+        total = sum(value.values())
+        return sum(abs(v / total - share[n]) for n, v in value.items())
+    assert off(keep) <= off(least) + 1e-9
+    # What the start holds is untouched, so both can be shown
+    assert project(start).left == before.left
+    with pytest.raises(LedgerError, match="less than that"):
+        ways(start, "huf", 5000.0, book.today)
+
+
+def test_a_fund_that_is_sold_out_can_be_bought_again(book):
+    """June 2028 brings more money, after all of the first was needed."""
+    book.carry_out(dt.date(2028, 4, 28))
+    start = begin(book)
+    held = sum(x.units for f in start.holdings.lots["personal"].values()
+               for lots in f.values() for x in lots)
+    for w in ways(start, "personal", held, book.today):
+        assert not w.after.lots["personal"]
+        assert any(o.action == "buy" for o in project(
+            start, holdings=w.after).orders)
+
+
+def test_new_units_are_pointed_out(book):
+    book.carry_out(dt.date(2027, 6, 28))
+    for w in ways(begin(book), "personal", 10.0, book.today):
+        assert w.young == pytest.approx(10.0)
+
+
+def test_an_emergency_is_not_part_of_the_years_income(book):
+    """The planned withdrawals go on; as an ordinary sale it would have been
+    taken as months of income drawn already."""
+    book.carry_out(dt.date(2032, 7, 28), lambda o: False)
+    usual = again(book)
+    units = (D("2000000") / book.price("Calm", dt.date(2032, 7, 5))
+             ).quantize(ledger.UNIT)
+
+    def drawn(r):
+        return sum(o.amount for o in r.orders if o.kind == SELL
+                   and o.due < dt.date(2033, 4, 1)) - sum(
+            o.amount for o in r.orders if o.action == "reinvest"
+            and o.due < dt.date(2033, 4, 1))
+    book.add(SELL, dt.date(2032, 7, 5), "Calm", units, emergency=True)
+    r = again(book)
+    assert float(drawn(r)) == pytest.approx(float(drawn(usual)), rel=.03)
+    book.done[-1] = replace(book.done[-1], emergency=False)
+    assert drawn(again(book)) < drawn(usual) * D("0.5")

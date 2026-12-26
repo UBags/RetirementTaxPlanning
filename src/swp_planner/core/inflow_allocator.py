@@ -19,6 +19,11 @@ possible, subject to:
   * no purchase is too small to be accepted, and no fund is taken up for less
     than the smallest share allowed.
 
+The limits on sub-categories and fund houses are for both purses together: what
+goes wrong at a fund house goes wrong in both. What the other purse holds is
+given as `elsewhere`. Where that leaves no way to place the money, they are
+applied to this purse alone.
+
 Return and risk give way, at a price, when the holdings leave no other way.
 The rest always has a solution: buying only funds that are short of their
 target cannot pass a limit which the target keeps.
@@ -66,11 +71,14 @@ class Limits:
 
 def allocate_inflow(held: Dict[str, float], amount: float,
                     target: Dict[str, float], funds: dict,
-                    limits: Limits = Limits()) -> Dict[str, float]:
+                    limits: Limits = Limits(),
+                    elsewhere: Optional[Dict[str, float]] = None
+                    ) -> Dict[str, float]:
     """{fund: amount to buy}, adding up to `amount`.
 
     held: value of each fund in this purse; target: shares adding up to 1;
-    funds: name -> FundEntry, for every name in either.
+    elsewhere: value of each fund in the other purse;
+    funds: name -> FundEntry, for every name in any of them.
     """
     if amount <= 0:
         return {}
@@ -81,19 +89,22 @@ def allocate_inflow(held: Dict[str, float], amount: float,
     t = np.array([target.get(k, 0.0) for k in names])
     T = H.sum() + amount
     least = min(MIN_BUY, amount)
-    for min_share in (limits.min_per_fund / 100, 0.0):
-        for smallest in (least, 0.0):
-            x = _solve(names, H, t, T, amount, funds, limits, smallest,
-                       min_share)
-            if x is not None:
-                x[x < 1e-9] = 0.0
-                x *= amount / x.sum()
-                return {k: float(v) for k, v in zip(names, x) if v > 0}
+    other = {k: v for k, v in (elsewhere or {}).items() if v > 0}
+    for there in ((other, {}) if other else ({},)):
+        for min_share in (limits.min_per_fund / 100, 0.0):
+            for smallest in (least, 0.0):
+                x = _solve(names, H, t, T, amount, funds, limits, smallest,
+                           min_share, there)
+                if x is not None:
+                    x[x < 1e-9] = 0.0
+                    x *= amount / x.sum()
+                    return {k: float(v) for k, v in zip(names, x) if v > 0}
     # Not reached with a target that adds up to 1; the money still goes in.
     return {k: amount * v / t.sum() for k, v in zip(names, t) if v > 0}
 
 
-def _solve(names, H, t, T, amount, funds, limits, smallest, min_share):
+def _solve(names, H, t, T, amount, funds, limits, smallest, min_share,
+           elsewhere):
     # Unknowns: x (n), whether each fund is bought (n), the largest shortfall
     # as a share of its target, and how far return, volatility and drawdown
     # are past their limits.
@@ -111,17 +122,28 @@ def _solve(names, H, t, T, amount, funds, limits, smallest, min_share):
         low.append(lo)
         high.append(hi)
 
-    def capped(mask, cap):
-        """This group's value stays within its cap, its target or what it is."""
-        room = max(cap / 100 * T, (t * mask).sum() * T, (H * mask).sum())
-        add(mask, hi=room - (H * mask).sum())
+    both = T + sum(elsewhere.values())
+
+    def capped(mask, cap, there):
+        """This group's value stays within its cap, its target or what it is,
+        with what the other purse has `there`."""
+        now = (H * mask).sum() + there
+        room = max(cap / 100 * both, (t * mask).sum() * both, now)
+        add(mask, hi=room - now)
 
     add(np.ones(n), lo=amount, hi=amount)
-    kinds = [funds[k].amfi_fund_type or funds[k].fund_type for k in names]
-    houses = [k.split()[0].title() for k in names]
-    for groups, cap in ((kinds, limits.per_type), (houses, limits.per_amc)):
+
+    def kind(k):
+        return funds[k].amfi_fund_type or funds[k].fund_type
+
+    def house(k):
+        return k.split()[0].title()
+
+    for of, cap in ((kind, limits.per_type), (house, limits.per_amc)):
+        groups = [of(k) for k in names]
         for g in sorted(set(groups)):
-            capped(np.array([x == g for x in groups], float), cap)
+            capped(np.array([x == g for x in groups], float), cap,
+                   sum(v for k, v in elsewhere.items() if of(k) == g))
     equity = np.array([funds[k].fund_type == "equity" for k in names], float)
     floor = min(limits.min_equity / 100, (t * equity).sum())
     if floor > 0:

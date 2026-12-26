@@ -653,6 +653,14 @@ class WindfallEntry:
     amount: float                # Rs lakhs
     target: str                  # "personal" or "huf"
     month: int = 0               # 1-12
+    #: Chance, in percent, that it comes, and then. Below 100 it is expected,
+    #: and not certain: the record of investments shows what difference it
+    #: makes, but does not count on it.
+    confidence: float = 100.0
+
+    @property
+    def certain(self) -> bool:
+        return self.confidence >= 100.0
 
 @dataclass
 class HUFWithdrawalChunk:
@@ -998,7 +1006,8 @@ class AppState:
             return OtherIncome(**{k: v for k, v in d2.items() if k in valid})
         def make_windfalls(lst):
             return [WindfallEntry(w["year"], w["amount"], w["target"],
-                                  w.get("month", 0)) for w in lst]
+                                  w.get("month", 0),
+                                  w.get("confidence", 100.0)) for w in lst]
         def make_income_changes(lst):
             return [IncomeChange(c["year"], c["month"],
                                  make_income(c.get("personal")),

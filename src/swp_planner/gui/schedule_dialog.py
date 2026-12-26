@@ -110,7 +110,7 @@ class InvestmentScheduleDialog(QDialog):
     def __init__(self, state: AppState, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Investment Schedule")
-        self.resize(820, 560)
+        self.resize(1160, 560)
         self.state = state
         d = state.investment_date
         self._first = (d.year, d.month)
@@ -136,7 +136,11 @@ class InvestmentScheduleDialog(QDialog):
             "chooses which funds to buy, given what is held by then. "
             "<b>Other Income</b> sets the income from that month on; until "
             "you change it, a row carries on from the one before it. For a "
-            "change of income without new money, leave the amount at 0.")
+            "change of income without new money, leave the amount at 0. "
+            "<b>Confidence</b> below 100% marks money that may not come: Run "
+            "Calculations counts it, but Investments \u2192 Record of "
+            "Investments buys only with what is certain, and shows what the "
+            "rest would change.")
         text.setWordWrap(True)
         layout.addWidget(text)
 
@@ -153,9 +157,10 @@ class InvestmentScheduleDialog(QDialog):
         bar.addStretch()
         layout.addLayout(bar)
 
-        self.table = QTableWidget(0, 5)
+        self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["Month", "Year", "Amount", "For", "Other income from then"])
+            ["Month", "Year", "Amount", "For", "Other income from then",
+             "Confidence"])
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(
@@ -211,7 +216,16 @@ class InvestmentScheduleDialog(QDialog):
                 lambda _, e=e, c=target: self._set(e, target=c.currentData()))
             income.clicked.connect(
                 lambda _=False, row=row: self._ask(row))
-            for col, w in enumerate((month, year, amount, target, income)):
+            sure = QDoubleSpinBox()
+            sure.setRange(1, 100)
+            sure.setDecimals(0)
+            sure.setSingleStep(5)
+            sure.setSuffix("%")
+            sure.setValue(e.confidence)
+            sure.valueChanged.connect(
+                lambda v, e=e: self._set(e, confidence=v))
+            for col, w in enumerate((month, year, amount, target, income,
+                                     sure)):
                 self.table.setCellWidget(i, col, w)
         if select is not None and self.rows:
             self.table.selectRow(min(select, len(self.rows) - 1))
@@ -285,7 +299,10 @@ class InvestmentScheduleDialog(QDialog):
                        if r.entry.target == p) for p in ("personal", "huf")}
         self.summary.setText(
             f"Money in: \u20b9{new['personal']:,.2f} L personal, "
-            f"\u20b9{new['huf']:,.2f} L HUF.")
+            f"\u20b9{new['huf']:,.2f} L HUF."
+            + (f" Of this, \u20b9{unsure:,.2f} L is not certain."
+               if (unsure := fsum(r.entry.amount for r in self.rows
+                                  if not r.entry.certain)) else ""))
 
     # ── Other income ──────────────────────────────────────────────────────────
     def _income_on(self, date: Date, before: bool = False

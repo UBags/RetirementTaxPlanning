@@ -50,7 +50,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import fsum
 from typing import Dict, List, Optional, Tuple
 
@@ -213,6 +213,19 @@ class Holdings:
     #: The plan month in which the funds' figures were worked out: returns
     #: ahead are counted from there
     metrics_month: int = 0
+
+    def buckets(self, purse: str, accounts: int = 1) -> Dict[str, "FolioSet"]:
+        """What a purse holds, for selling from: copies of the lots."""
+        out = {}
+        for name, held in self.lots.get(purse, {}).items():
+            if not held:
+                continue                # sold out: as if never held
+            bk = out[name] = new_folio_set(accounts)
+            bk.order = sorted(held, key=lambda a: int(a[1:]))
+            bk.folios = {a: FIFOBucket() for a in bk.order}
+            for a, lots in held.items():
+                bk.folios[a].lots = [replace(x) for x in lots]
+        return out
 
 
 #: Rs lakh. Less than a paisa: a leftover of rounding. Anything more is money
@@ -1917,9 +1930,13 @@ class Engine:
                 mix, then = self._mix_ahead(fy)
                 held = {n: b.current_value(p_fund_navs[n]) + buys.get(n, 0.0)
                         for n, b in buckets.items()}
+                other = (h_fund_buckets if purse == "personal"
+                         else p_fund_buckets)
                 for n, v in allocate_inflow(
                         held, placed, mix, {**all_funds_map, **then, **now},
-                        Limits.of(state.allocation_params, fy)).items():
+                        Limits.of(state.allocation_params, fy),
+                        {n: b.current_value(p_fund_navs[n])
+                         for n, b in other.items()}).items():
                     buys[n] = buys.get(n, 0.0) + v
             out = dict(debt=0.0, equity=0.0, other=0.0, total=spread + placed)
             for n, v in buys.items():
@@ -1969,12 +1986,7 @@ class Engine:
 
         for buckets, purse in ((p_fund_buckets, "personal"),
                                (h_fund_buckets, "huf")) if now_held else ():
-            for name, accounts in now_held.lots.get(purse, {}).items():
-                bk = buckets[name]
-                bk.order = sorted(accounts, key=lambda a: int(a[1:]))
-                bk.folios = {a: FIFOBucket() for a in bk.order}
-                for a, lots in accounts.items():
-                    bk.folios[a].lots = list(lots)
+            buckets.update(now_held.buckets(purse, state.accounts_per_fund))
 
         # HUF aggregate buckets — kept for backward-compat with h_acc and
         # YearSummary fields (corpus_debt_huf etc.).  Rebuilt every April

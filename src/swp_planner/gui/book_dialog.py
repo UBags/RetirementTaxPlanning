@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -43,7 +44,8 @@ from swp_planner.core.models import AppState
 
 PURSES = {"personal": "Personal", "huf": "HUF"}
 KINDS = {BUY: "Buy", SELL: "Sell"}
-ACTIONS = KINDS | {"reinvest": "Buy with sale money"}
+ACTIONS = KINDS | {"reinvest": "Buy with sale money",
+                   "emergency": "Sell (emergency)"}
 TITLE = "Record of Investments"
 
 
@@ -144,6 +146,10 @@ class RecordDialog(QDialog):
         self.w_again.setToolTip("Not ticked: new money, as in the Investment "
                                 "Schedule")
         form.addRow("", self.w_again)
+        self.w_urgent = QCheckBox("Emergency: beyond the planned income")
+        self.w_urgent.setToolTip("Its gain counts for tax, but the planned "
+                                 "withdrawals go on as before")
+        form.addRow("", self.w_urgent)
         note = QLabel("NAV, units and stamp duty are worked out for you. Change "
                       "them to match your statement: fund houses round units "
                       "differently.")
@@ -161,7 +167,9 @@ class RecordDialog(QDialog):
             self.w_fund.setCurrentText(order.fund)
             self.w_amount.setText(str(order.left))
             self.w_again.setChecked(order.action == "reinvest")
-            for w in (self.w_action, self.w_purse, self.w_fund, self.w_again):
+            self.w_urgent.setChecked(order.action == "emergency")
+            for w in (self.w_action, self.w_purse, self.w_fund, self.w_again,
+                      self.w_urgent):
                 w.setEnabled(False)     # else it is not this order
         else:
             self.w_fund.setCurrentIndex(-1)
@@ -191,6 +199,7 @@ class RecordDialog(QDialog):
             w.setEnabled(self.action == SELL)
         if not self.order:
             self.w_again.setEnabled(self.action == BUY)
+            self.w_urgent.setEnabled(self.action == SELL)
         day = self.w_date.date().toPython()
         fund = self.w_fund.currentText().strip()
         got = self.navs.on(self._code(), fund, day) if fund else None
@@ -242,7 +251,8 @@ class RecordDialog(QDialog):
         return Entry(self.action, self.w_date.date().toPython(),
                      self.w_purse.currentData(), account, code, fund, units, nav,
                      stamp, load, stt, self.order.id if self.order else None,
-                     reinvested=self.action == BUY and self.w_again.isChecked())
+                     reinvested=self.action == BUY and self.w_again.isChecked(),
+                     emergency=self.action == SELL and self.w_urgent.isChecked())
 
     def _save(self):
         try:
@@ -253,15 +263,116 @@ class RecordDialog(QDialog):
         self.accept()
 
 
+class _Cancelled(Exception):
+    pass
+
+
+class EmergencyDialog(QDialog):
+    """Cash beyond the planned income: how much, and what to sell for it."""
+
+    def __init__(self, start, today: dt.date, work, parent=None):
+        """`work`: BookDialog._work"""
+        super().__init__(parent)
+        self.setWindowTitle("Emergency Withdrawal")
+        self.resize(760, 520)
+        self.start, self.today, self.work = start, today, work
+        self.way, self.ways = None, []
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.w_purse = QComboBox()
+        for key, name in PURSES.items():
+            total = sum(x.units for a in start.holdings.lots[key].values()
+                        for lots in a.values() for x in lots)
+            if total > 0:
+                self.w_purse.addItem(f"{name} ({rupees(total * 100000)} held)",
+                                     key)
+        self.w_amount = QLineEdit()
+        self.w_amount.setPlaceholderText("Rupees")
+        b = QPushButton("Show Ways to Raise It")
+        b.clicked.connect(self._show)
+        form.addRow("From:", self.w_purse)
+        form.addRow("Cash needed (₹):", self.w_amount)
+        form.addRow("", b)
+        layout.addLayout(form)
+        self.w_way = QComboBox()
+        self.w_way.currentIndexChanged.connect(self._pick)
+        layout.addWidget(self.w_way)
+        self.table = _table(["Account", "Fund", "Sell"])
+        layout.addWidget(self.table)
+        self.l_effect = QLabel()
+        self.l_effect.setWordWrap(True)
+        layout.addWidget(self.l_effect)
+        self.box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.b_add = self.box.addButton("Add to To Do List",
+                                        QDialogButtonBox.ButtonRole.AcceptRole)
+        self.b_add.setEnabled(False)
+        self.box.accepted.connect(self.accept)
+        self.box.rejected.connect(self.reject)
+        layout.addWidget(self.box)
+
+    def _show(self):
+        from swp_planner.book.emergency import ways
+        from swp_planner.book.replan import project
+        self.ways, self.way = [], None
+        self.b_add.setEnabled(False)
+        self.table.setRowCount(0)
+        self.l_effect.clear()
+
+        def do(tick):
+            amount = _number(self.w_amount, "Cash needed")
+            found = ways(self.start, self.w_purse.currentData(),
+                         float(amount) / 100000, self.today)
+            tick()
+            return (found, project(self.start),
+                    [(tick(), project(self.start, holdings=w.after))[1]
+                     for w in found])
+        got = self.work("Working out what it changes...", do)
+        if got is None:
+            return
+        self.ways, self.before, self.plans = got
+        self.w_way.blockSignals(True)
+        self.w_way.clear()
+        for w in self.ways:
+            self.w_way.addItem(
+                f"{w.name}: tax {rupees(w.tax * 100000)}, {len(w.orders)} sale(s)")
+        self.w_way.blockSignals(False)
+        self._pick(0)
+
+    def _pick(self, i: int):
+        if not 0 <= i < len(self.ways):
+            return
+        self.way, plan, was = self.ways[i], self.plans[i], self.before
+        w = self.way
+        _fill(self.table, [(o.account, o.fund, rupees(o.amount))
+                           for o in w.orders], 2)
+        text = [f"Gain {rupees(w.gain * 100000)}. Tax on it: "
+                f"{rupees(w.tax * 100000)}, on top of this tax year's sales so "
+                "far."]
+        if w.young > 1e-6:
+            text += [f"{rupees(w.young * 100000)} comes from units held for under "
+                     "a year, which may have an exit load. Check before you sell."]
+        lost = min(plan.short, default=None), min(was.short, default=None)
+        text += [f"Left at the end of the plan: {rupees(plan.left * 100000)} "
+                 f"instead of {rupees(was.left * 100000)}.",
+                 "Your income is still met in every year." if not plan.short else
+                 f"Your income is fully met until March {lost[0]}" + (
+                     f" instead of March {lost[1]}." if lost[1] else
+                     " instead of to the end of the plan.")]
+        self.l_effect.setText("<br>".join(text))
+        self.b_add.setEnabled(True)
+
+
 class BookDialog(QDialog):
     def __init__(self, conn, owner: str, state: AppState, option: int,
-                 results, metrics: Path, parent=None):
+                 results, metrics: Path, parent=None,
+                 on_change=lambda: None):
         """`results`: the cash flows of the option on screen, None unless they
-        are up to date."""
+        are up to date. `on_change` is called when the option was changed
+        here."""
         super().__init__(parent)
         self.setWindowTitle(TITLE)
         self.resize(1100, 640)
-        self.conn, self.owner = conn, owner
+        self.conn, self.owner, self.on_change = conn, owner, on_change
         self.state, self.option, self.results = state, option, results
         self.metrics = metrics
         self.codes, self.types = self._codes(metrics)
@@ -290,6 +401,25 @@ class BookDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.l_plan, 1)
         row.addWidget(self.b_plan)
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        self.b_check = QPushButton("Yearly Check...")
+        for b, slot, tip in (
+                (QPushButton("Investment Schedule..."), self._schedule,
+                 "New money, and money you expect, for the option on screen."),
+                (QPushButton("Outlook..."), self._outlook,
+                 "What the money that is expected, but not certain, would "
+                 "change."),
+                (self.b_check, self._check,
+                 "Whether your income lasts, given what is held now, and if not, "
+                 "what would.\nNothing is changed unless you say so."),
+                (QPushButton("Emergency Withdrawal..."), self._emergency,
+                 "What to sell for cash beyond the planned income, and what it "
+                 "costs.")):
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, slot=slot: slot())
+            row.addWidget(b)
+        row.addStretch()
         layout.addLayout(row)
 
         self.tabs = QTabWidget()
@@ -436,12 +566,13 @@ class BookDialog(QDialog):
         self.started = started
         self.b_plan.setText("Plan Again from Holdings..." if started else
                             f"Follow Option {self.option}'s Plan")
-        self.b_plan.setEnabled(started or bool(self.results))
+        unsure = any(not w.certain for w in self.state.windfalls)
+        self.b_plan.setEnabled(started or bool(self.results) or unsure)
         self.b_plan.setToolTip(
             f"Plans the rest from what is held today, with Option {self.option} "
             "as it now stands:\nits income requirement, investment schedule, "
             "other income and funds.\nChange those in the main window first." if
-            started else "" if self.results else
+            started else "" if self.results or unsure else
             "Run Calculations for this option first.")
 
         self.orders = [o for o in b.orders(today) if not o.done]
@@ -457,7 +588,8 @@ class BookDialog(QDialog):
             (f"{len(self.orders)} to do" + (f", {late} from earlier months"
                                             if late else "") + "."
              if self.orders else "Nothing to do now.")
-            + (f" Next: {min(upcoming):%b %Y}." if upcoming else ""))
+            + (f" Next: {min(upcoming):%b %Y}." if upcoming else "")
+            + self._advice(plans, entries, today))
         self.b_record.setEnabled(bool(self.orders))
         self.b_all.setEnabled(bool(self.orders))
 
@@ -494,6 +626,7 @@ class BookDialog(QDialog):
         self.txns = sorted(entries, key=lambda e: (e.on, e.id), reverse=True)
         _fill(self.t_txn, [
             (e.id, f"{e.on:%d %b %Y}", PURSES[e.purse], e.account,
+             "Sell (emergency)" if e.emergency and e.kind == SELL else
              KINDS.get(e.kind, f"Reverses no. {e.reverses}")
              + (f" (reversed by no. {gone[e.id]})" if e.id in gone else ""),
              e.fund, f"{e.units:,.4f}", e.nav, rupees(e.value, True),
@@ -504,30 +637,78 @@ class BookDialog(QDialog):
              for e in self.txns])
         self.b_reverse.setEnabled(bool(entries))
 
+    def _advice(self, plans, entries, today: dt.date) -> str:
+        """When it is time to plan again, or for the yearly check."""
+        if not plans or not self.started:
+            return ""
+        out, last = "", plans[0]
+        # A plan that is older than the entry, whichever day it was made
+        if any(e.emergency and e.posted > last.saved
+               for e in ledger.in_force(entries)):
+            out += ("<br><b>Plan again:</b> there was an emergency withdrawal "
+                    "since this plan was made.")
+        elif self.orders and (last.made_on.year, last.made_on.month) != (
+                today.year, today.month):
+            out += (f"<br>These were chosen on {last.made_on:%d %b %Y}. Plan "
+                    "again to choose them from today's prices and holdings.")
+        year = ledger.tax_year
+        checked = [d for d, *_ in self.book.decisions()]
+        since = checked[0] if checked else plans[-1].made_on
+        if year(since) < year(today):
+            out += "<br><b>The yearly check is due.</b>"
+        return out
+
     # ── what it does ────────────────────────────────────────────────────────
-    def _plan_again(self):
-        from swp_planner.book.replan import plan_again
+    def _start(self):
+        """Where planning goes on from, with the option as it stands."""
+        from swp_planner.book.replan import start_from
         made = dt.date.fromtimestamp(self.metrics.stat().st_mtime) \
             if self.metrics.exists() else None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        return start_from(self.book, self.state, self.codes, self.types,
+                          self.metrics if made else None, made)
+
+    def _work(self, words: str, do):
+        """do(tick) behind a progress window; None if it could not be done or
+        was cancelled."""
+        bar = QProgressDialog(words, "Cancel", 0, 0, self)
+        bar.setWindowTitle(TITLE)
+        bar.setWindowModality(Qt.WindowModality.WindowModal)
+        bar.setMinimumDuration(0)
+        bar.show()
+        steps = 0
+
+        def tick():
+            nonlocal steps
+            steps += 1
+            bar.setLabelText(f"{words}\nPlan {steps}, some seconds each")
+            QApplication.processEvents()
+            if bar.wasCanceled():
+                raise _Cancelled
         try:
-            new = plan_again(self.book, self.state, self.codes, self.types,
-                             self.metrics if made else None, made)
+            tick()
+            return do(tick)
+        except _Cancelled:
+            return None
         except LedgerError as exc:
-            QApplication.restoreOverrideCursor()
+            bar.close()
             QMessageBox.warning(self, TITLE, str(exc))
+            return None
+        finally:
+            bar.close()
+
+    def _plan_again(self):
+        from swp_planner.book.replan import project
+        got = self._work("Planning from what is held...",
+                         lambda tick: (s := self._start(), project(s)))
+        if got is None:
             return
-        QApplication.restoreOverrideCursor()
+        start, new = got
         text = [f"From the {rupees(new.held * 100000)} held today:", ""]
-        if new.short:
-            y, short = next(iter(sorted(new.short.items())))
-            text += [f"⚠ Your income is not fully met in {len(new.short)} "
-                     f"year(s). The first is {y}-{(y + 1) % 100:02d}, short by "
-                     f"{rupees(short * 100000)}."]
-        else:
-            text += ["Your income is fully met in every year of the plan."]
-        text += [f"Left at the end: {rupees(new.left * 100000)}.",
-                 f"Tax for this tax year: {rupees(new.tax_now * 100000)}."]
+        text += self._in_words(new)
+        text += [f"Tax for this tax year: {rupees(new.tax_now * 100000)}."]
+        if start.uncertain:
+            text += ["", self._not_counted(start) + " Outlook shows what it would "
+                     "change."]
         if new.not_invested > 0.01 * max(new.held, 1):
             text += ["", f"{rupees(new.not_invested * 100000)} that the "
                      "Investment Schedule has before this month was not invested, "
@@ -536,6 +717,14 @@ class BookDialog(QDialog):
         if new.leaving:
             text += ["", "Held, but no longer in the option's funds, so they are "
                      "sold over time: " + ", ".join(new.leaving) + "."]
+        plan = self.book.plans()[0] if self.book.plans() else None
+        if plan and plan.option != self.option:
+            text += ["", f"⚠ You are following Option {plan.option}. This is "
+                     f"made with Option {self.option}, the one on screen."]
+        urgent = [o for o in self.orders if o.action == "emergency"]
+        if urgent:
+            text += ["", "⚠ The emergency withdrawal still to do is dropped: "
+                     "record it first if you still want it."]
         text += ["", f"Follow this plan from now on? It lists {len(new.orders):,} "
                  "purchases and sales, and replaces what is still to do. The old "
                  "plan stays on record."]
@@ -544,18 +733,56 @@ class BookDialog(QDialog):
             self._try(lambda: self.book.adopt(
                 self.state.to_dict(), new.orders, self.option,
                 f"Made from the {rupees(new.held * 100000)} held then; leaves "
-                f"{rupees(new.left * 100000)}.", from_holdings=True))
+                f"{rupees(new.left * 100000)}.", from_holdings=True,
+                expected=new.expected))
+
+    @staticmethod
+    def _in_words(plan) -> list:
+        """Whether the income is met, and what is left."""
+        if plan.short:
+            y, short = min(plan.short.items())
+            said = (f"Your income is fully met until March {y}. It falls short "
+                    f"in {len(plan.short)} year(s), first by "
+                    f"{rupees(short * 100000)} in {y}-{(y + 1) % 100:02d}.")
+        else:
+            said = "Your income is fully met in every year of the plan."
+        return [said, f"Left at the end: {rupees(plan.left * 100000)}."]
+
+    @staticmethod
+    def _not_counted(start) -> str:
+        rows = start.uncertain
+        return (f"{rupees(sum(w.amount for w in rows) * 100000)} in "
+                f"{len(rows)} row(s) of the Investment Schedule is not certain, "
+                "and is not counted.")
 
     def _adopt(self):
         if self.started:
             self._plan_again()
             return
+        expected = {}
+        if any(not w.certain for w in self.state.windfalls):
+            from swp_planner.book.replan import project
+            got = self._work("Planning with the money that is certain...",
+                             lambda tick: (s := self._start(), project(s)))
+            if got is None:
+                return
+            start, new = got
+            if QMessageBox.question(
+                    self, TITLE, "\n".join(
+                        [self._not_counted(start), "Without it:", ""]
+                        + self._in_words(new) + ["", "Follow this plan?"])
+                    ) != QMessageBox.StandardButton.Yes:
+                return
+            orders, expected = new.orders, new.expected
+        else:
+            orders = store.orders_of(self.results[0], self.results[2],
+                                     self.codes)
+            expected = store.expected_of(self.results[0], self.results[2])
         if self.book.plans() and QMessageBox.question(
                 self, TITLE, f"Follow Option {self.option}'s plan instead of the "
                 "one followed now? Nothing has been bought yet. The old plan "
                 "stays on record.") != QMessageBox.StandardButton.Yes:
             return
-        orders = store.orders_of(self.results[0], self.results[2], self.codes)
         lost = sorted({o.fund for o in orders if o.code is None})
         if lost:
             QMessageBox.warning(
@@ -564,7 +791,120 @@ class BookDialog(QDialog):
                 + "\n".join(lost[:10]))
             return
         self._try(lambda: self.book.adopt(self.state.to_dict(), orders,
-                                          self.option))
+                                          self.option, expected=expected))
+
+    def _schedule(self):
+        """New money, or what is known of it by now."""
+        from swp_planner.gui.schedule_dialog import InvestmentScheduleDialog
+        if InvestmentScheduleDialog(self.state, self).exec():
+            self._changed()
+
+    def _changed(self):
+        """The option was changed here: the main window has to know."""
+        self.results = None
+        self.on_change()
+        self._refresh()
+
+    def _outlook(self):
+        from swp_planner.book.replan import outlook
+        got = self._work("Working out the outlook...",
+                         lambda tick: (s := self._start(), outlook(s, tick)))
+        if got is None:
+            return
+        start, out = got
+        if not start.uncertain:
+            QMessageBox.information(
+                self, "Outlook", "\n".join(self._in_words(out.certain) + [
+                    "", "All the money in the Investment Schedule is certain. "
+                    "Give a row a confidence below 100% to see what difference "
+                    "it makes."]))
+            return
+        rows = "".join(
+            f"\n   {rupees(w.amount * 100000)}, {PURSES[w.target]}, "
+            f"{dt.date(w.year, w.month or 4, 1):%b %Y}: {w.confidence:.0f}%"
+            for w in start.uncertain)
+        QMessageBox.information(self, "Outlook", "\n".join([
+            "Expected, and not certain:" + rows, "",
+            "If none of it comes:", *self._in_words(out.certain), "",
+            "If all of it comes:", *self._in_words(out.everything), "",
+            "Chance that your income is met in every year: " + (
+                f"about {out.chance:.0%}, if each row comes or not by itself, "
+                "and funds earn what the plan assumes." if out.chance is not None
+                else "not worked out for so many uncertain rows.")]))
+
+    def _check(self):
+        """Once a year: does the income last, and if not, what would?"""
+        from swp_planner.book.replan import least_cut
+        got = self._work("Checking whether your income lasts...",
+                         lambda tick: (s := self._start(), *least_cut(s, tick)))
+        if got is None:
+            return
+        start, now, cut = got
+        text, planned = [], self._planned_now()
+        if planned:
+            off = now.held / planned - 1
+            text += [f"You hold {rupees(now.held * 100000)}. The plan you follow "
+                     f"expected {rupees(planned * 100000)}: you are " + (
+                         "on it." if abs(off) < 0.0005 else
+                         f"{abs(off):.1%} {'behind' if off < 0 else 'ahead'}."),
+                     ""]
+        text += self._in_words(now)
+        if start.uncertain:
+            text += ["This counts the money that is expected but not certain."]
+        income = start.state.get_requirement(start.year)
+        if not cut:
+            self.book.decide(0, 0)
+            QMessageBox.information(self, "Yearly Check", "\n".join(
+                text + ["", f"There is no need to change your income of "
+                        f"{rupees(income * 100000)} a year."]))
+            self._refresh()
+            return
+        text += ["", f"With {cut}% less, {rupees(income * (100 - cut) * 1000)} a "
+                 f"year instead of {rupees(income * 100000)}, it would last to "
+                 "the end of the plan.", "",
+                 "Lower your income by this many percent, from this tax year on "
+                 "(0 leaves it as it is):"]
+        chosen, ok = QInputDialog.getDouble(
+            self, "Yearly Check", "\n".join(text), float(cut), 0, 99, 1)
+        if not ok:
+            return
+        self.book.decide(cut, chosen)
+        if chosen:
+            state = self.state
+            state.annual_requirements = {
+                y: round(state.get_requirement(y)
+                         * (1 - chosen / 100 * (y >= start.year)), 4)
+                for y in state.fy_range()}
+            self._changed()
+            self._plan_again()
+        self._refresh()
+
+    def _planned_now(self) -> Optional[float]:
+        """What the followed plan expected to be held by now, Rs lakh."""
+        plans, d = self.book.plans(), self.book.today
+        if not plans:
+            return None
+        expected = self.book.expected(plans[0].id)
+        if any((o.due.year, o.due.month) == (d.year, d.month)
+               for o in self.orders):
+            d = d.replace(day=1) - dt.timedelta(1)      # still to be done
+        return expected.get(f"{d:%Y-%m}")
+
+    def _emergency(self):
+        start = self._work("Looking at what is held...", lambda tick:
+                           self._start())
+        if start is None:
+            return
+        if start.holdings is None:
+            QMessageBox.information(self, TITLE, "Nothing is held yet.")
+            return
+        d = EmergencyDialog(start, self.book.today, self._work, self)
+        if d.exec() and self._try(lambda: self.book.add_orders(d.way.orders)):
+            self.tabs.setCurrentIndex(0)
+            QMessageBox.information(
+                self, TITLE, f"{len(d.way.orders)} sale(s) are in the To Do list. "
+                "Record each when it is done, and then plan again: the plan you "
+                "follow does not know of them.")
 
     def _record(self, order: Optional[store.Order]) -> bool:
         done = bool(RecordDialog(self.book, self.navs, self.codes, order,
@@ -602,7 +942,8 @@ class BookDialog(QDialog):
             if has < units <= has * Decimal("1.02"):
                 units = has
             held[o.purse, o.account, o.code] = has - units
-            new.append(Entry(SELL, units=units, **common))
+            new.append(Entry(SELL, units=units,
+                             emergency=o.action == "emergency", **common))
         if unknown:
             QMessageBox.warning(self, TITLE, "The NAV of these funds is not "
                                 "known:\n\n" + "\n".join(sorted(unknown)))

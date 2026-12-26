@@ -12,7 +12,7 @@ import datetime as dt
 import json
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from swp_planner.book import ledger
 from swp_planner.book.ledger import BUY, REVERSAL, SELL, Entry, LedgerError
@@ -33,8 +33,9 @@ class Order:
     due: dt.date                        # the first of its month
     purse: str
     account: str
-    action: str                         # buy, sell, or reinvest: buy with
-                                        # the proceeds of another order
+    #: buy, sell, reinvest (buy with the proceeds of another order), or
+    #: emergency (sell for more than the planned income)
+    action: str
     fund: str
     amount: Decimal                     # rupees
     code: Optional[int] = None
@@ -43,7 +44,7 @@ class Order:
 
     @property
     def kind(self) -> str:
-        return SELL if self.action == SELL else BUY
+        return SELL if self.action in (SELL, "emergency") else BUY
 
     @property
     def left(self) -> Decimal:
@@ -60,6 +61,7 @@ class Plan:
     made_on: dt.date
     option: int
     note: str
+    saved: dt.datetime                  # by the clock, also in a test book
 
 
 def connect(dsn: str = None):
@@ -109,7 +111,9 @@ _TXN = ("txn_id, kind, txn_date, purse, account, scheme_code, fund_name, units, 
         "nav, stamp_duty, exit_load, stt, order_id, reverses, note, "
         # Orders say so too: the column is newer than some entries
         "reinvested OR EXISTS (SELECT 1 FROM book.plan_order o WHERE "
-        "o.order_id = txn.order_id AND o.action = 'reinvest')")
+        "o.order_id = txn.order_id AND o.action = 'reinvest'), "
+        "emergency OR EXISTS (SELECT 1 FROM book.plan_order o WHERE "
+        "o.order_id = txn.order_id AND o.action = 'emergency'), posted_at")
 
 
 class Book:
@@ -165,9 +169,10 @@ class Book:
         cur.execute(f"SELECT {_TXN} FROM book.txn WHERE portfolio_id = %s "
                     "ORDER BY txn_id", (self.id,))
         return [Entry(kind, on, purse, account, code, fund, units, nav, stamp,
-                      load, stt, order, reverses, note, again, id)
+                      load, stt, order, reverses, note, again, urgent, id, posted)
                 for (id, kind, on, purse, account, code, fund, units, nav,
-                     stamp, load, stt, order, reverses, note, again)
+                     stamp, load, stt, order, reverses, note, again, urgent,
+                     posted)
                 in cur.fetchall()]
 
     def entries(self) -> List[Entry]:
@@ -195,11 +200,12 @@ class Book:
         cur.execute(
             "INSERT INTO book.txn (portfolio_id, kind, txn_date, purse, account, "
             "scheme_code, fund_name, units, nav, stamp_duty, exit_load, stt, "
-            "order_id, reverses, note, reinvested) VALUES (%s, %s, %s, %s, %s, "
-            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING txn_id",
+            "order_id, reverses, note, reinvested, emergency) VALUES (%s, %s, "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING txn_id",
             (self.id, e.kind, e.on, e.purse, e.account.strip(), e.code, e.fund,
              e.units, e.nav, e.stamp, e.load, e.stt, e.order_id, e.reverses,
-             e.note, e.reinvested))
+             e.note, e.reinvested, e.emergency))
         return cur.fetchone()[0]
 
     def reverse(self, txn_id: int, note: str = "") -> int:
@@ -223,10 +229,10 @@ class Book:
 
     # ── what was planned ────────────────────────────────────────────────────
     def adopt(self, state: dict, orders: List[Order], option: int,
-              note: str = "", from_holdings: bool = False) -> int:
+              note: str = "", from_holdings: bool = False,
+              expected: Dict[str, float] = None) -> int:
         """Keep a plan as the one to follow from today. `from_holdings`: it
-        goes on from what this book holds."""
-        from psycopg2.extras import execute_values
+        goes on from what this book holds. `expected`: see expected_of()."""
         today = self.today
         if ledger.in_force(self.entries()) and not from_holdings:
             raise LedgerError(
@@ -234,22 +240,55 @@ class Book:
                 "not start from them would say to buy everything again.")
         with self.conn, self.conn.cursor() as cur:
             cur.execute("INSERT INTO book.plan (portfolio_id, made_on, option_no, "
-                        "note, state) VALUES (%s, %s, %s, %s, %s) RETURNING "
-                        "plan_id", (self.id, today, option, note,
-                                    json.dumps(state, default=str)))
+                        "note, state, expected) VALUES (%s, %s, %s, %s, %s, %s) "
+                        "RETURNING plan_id", (
+                            self.id, today, option, note,
+                            json.dumps(state, default=str),
+                            json.dumps(expected or {})))
             plan = cur.fetchone()[0]
-            execute_values(
-                cur, "INSERT INTO book.plan_order (plan_id, due_month, purse, "
-                "account, action, scheme_code, fund_name, amount) VALUES %s",
-                [(plan, o.due, o.purse, o.account, o.action, o.code, o.fund,
-                  o.amount) for o in orders], page_size=1000)
+            self._insert_orders(cur, plan, orders)
         return plan
+
+    @staticmethod
+    def _insert_orders(cur, plan: int, orders: List[Order]) -> None:
+        from psycopg2.extras import execute_values
+        execute_values(
+            cur, "INSERT INTO book.plan_order (plan_id, due_month, purse, "
+            "account, action, scheme_code, fund_name, amount) VALUES %s",
+            [(plan, o.due, o.purse, o.account, o.action, o.code, o.fund,
+              o.amount) for o in orders], page_size=1000)
+
+    def add_orders(self, orders: List[Order]) -> None:
+        """More to do, beside what the followed plan has."""
+        plans = self.plans()
+        if not plans:
+            raise LedgerError("Follow a plan first.")
+        with self.conn, self.conn.cursor() as cur:
+            self._insert_orders(cur, plans[0].id, orders)
+
+    def expected(self, plan_id: int) -> Dict[str, float]:
+        return self._all("SELECT expected FROM book.plan WHERE plan_id = %s AND "
+                         "portfolio_id = %s", plan_id, self.id)[0][0]
+
+    # ── yearly checks ───────────────────────────────────────────────────────
+    def decide(self, suggested: float, chosen: float) -> None:
+        today = self.today
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("INSERT INTO book.decision (portfolio_id, decided_on, "
+                        "suggested, chosen) VALUES (%s, %s, %s, %s)",
+                        (self.id, today, suggested, chosen))
+
+    def decisions(self) -> List[Tuple[dt.date, float, float]]:
+        """(when, percent suggested, percent chosen), newest first."""
+        return [(d, float(s), float(c)) for d, s, c in self._all(
+            "SELECT decided_on, suggested, chosen FROM book.decision WHERE "
+            "portfolio_id = %s ORDER BY decision_id DESC", self.id)]
 
     def plans(self) -> List[Plan]:
         """Newest first."""
         return [Plan(*r) for r in self._all(
-            "SELECT plan_id, made_on, option_no, note FROM book.plan WHERE "
-            "portfolio_id = %s ORDER BY plan_id DESC", self.id)]
+            "SELECT plan_id, made_on, option_no, note, saved_at FROM book.plan "
+            "WHERE portfolio_id = %s ORDER BY plan_id DESC", self.id)]
 
     def plan_state(self, plan_id: int) -> dict:
         return self._all("SELECT state FROM book.plan WHERE plan_id = %s AND "
@@ -272,6 +311,16 @@ class Book:
             "due_month <= %s ORDER BY due_month, order_id", plans[0].id,
             upto or dt.date.max)
         return [Order(*r, recorded=done.get(r[-1], Decimal(0))) for r in rows]
+
+
+def expected_of(personal: list, huf: list) -> Dict[str, float]:
+    """The corpus of both purses at the end of each month, Rs lakh."""
+    out: Dict[str, float] = {}
+    for r in [*personal, *(huf or [])]:
+        k = f"{r.calendar_year}-{r.calendar_month:02d}"
+        out[k] = round(out.get(k, 0.0) + r.corpus_debt_end + r.corpus_equity_end
+                       + r.corpus_other_end, 4)
+    return out
 
 
 def orders_of(personal: list, huf: list, codes: Dict[str, int]) -> List[Order]:

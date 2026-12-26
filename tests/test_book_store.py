@@ -168,7 +168,8 @@ def window(qtbot, conn, tmp_path, monkeypatch):
     f.nav, f.avg_cagr_3 = 20.0, 12.0
     s.allocation_chunks = [AllocationChunk(1, 30, [f])]
     trade = lambda a, v: NS(action=a, fund_name="Fund", account="A1", value=v)  # noqa: E731
-    rows = [NS(calendar_year=2027, calendar_month=m, trades=t) for m, t in (
+    rows = [NS(calendar_year=2027, calendar_month=m, trades=t, corpus_debt_end=8.0,
+               corpus_equity_end=1.0, corpus_other_end=1.0) for m, t in (
         (1, [trade("Buy", 10.0)]), (2, [trade("Sell", 1.0)]),
         (3, [trade("Sell", 2.0), trade("Reinvest", 2.0)]))]
     (tmp_path / "m.csv").write_text("Fund Name,AMFI Code\nFund,7\n")
@@ -226,14 +227,14 @@ def test_planning_again_shows_the_outcome_first(window, monkeypatch):
     asked, answer = [], gui.QMessageBox.StandardButton
     new = replan.Replan([order("sell", 2, 5000)], 9.9, 25.0, {2040: 3.0}, 0.5,
                         50.0, ["Old Fund"])
-    monkeypatch.setattr(replan, "plan_again", lambda *a: new)
+    monkeypatch.setattr(replan, "project", lambda *a, **k: new)
     for reply in (answer.No, answer.Yes):
         monkeypatch.setattr(gui.QMessageBox, "question",
                             lambda *a, r=reply: asked.append(a[2]) or r)
         d._adopt()
         assert len(d.book.plans()) == (1 if reply == answer.No else 2)
-    for words in ("₹9,90,000 held today", "The first is 2040-41, short by "
-                  "₹3,00,000", "₹50,00,000 that the Investment Schedule",
+    for words in ("₹9,90,000 held today", "fully met until March 2040",
+                  "₹3,00,000 in 2040-41", "₹50,00,000 that the Investment Schedule",
                   "Old Fund"):
         assert words in asked[0]
     assert "leaves ₹25,00,000" in d.l_plan.text()
@@ -241,7 +242,7 @@ def test_planning_again_shows_the_outcome_first(window, monkeypatch):
 
     def fails(*a):
         raise LedgerError("no NAV")
-    monkeypatch.setattr(replan, "plan_again", fails)
+    monkeypatch.setattr(replan, "project", fails)
     d._adopt()
     assert d.said == ["no NAV"] and len(d.book.plans()) == 2
 
@@ -261,3 +262,97 @@ def test_recording_one_as_on_the_statement(window, qtbot):
     r._save()
     e, = d.book.entries()
     assert e.units == D("49997.498") and d.book.orders()[0].done
+
+
+def test_what_a_plan_expected_and_what_was_decided(book):
+    n = book.adopt({}, [order()], 1, expected={"2027-01": 10.5})
+    assert book.expected(n) == {"2027-01": 10.5}
+    assert book.expected(book.adopt({}, [], 1)) == {}
+    book.decide(7, 5)
+    book.decide(0, 0)
+    assert book.decisions() == [(DAY, 0, 0), (DAY, 7, 5)]
+    with pytest.raises(Exception, match="keeps every row"), book.conn, \
+            book.conn.cursor() as cur:
+        cur.execute("UPDATE book.decision SET chosen = 0")
+
+
+def test_an_emergency_sale(book):
+    """Known by the order or as said, and beside the plan that is followed."""
+    book.adopt({}, [order()], 1)
+    book.record(buy(order_id=book.orders()[0].id))
+    book.add_orders([order("emergency", 1, 500)])
+    o = book.orders()[-1]
+    assert (o.action, o.kind, len(book.plans())) == ("emergency", SELL, 1)
+    sale = dict(purse="personal", account="A1", code=7, fund="Fund",
+                units=D(10), nav=D(10))
+    book.record(Entry(SELL, DAY, order_id=o.id, **sale),
+                Entry(SELL, DAY, emergency=True, **sale),
+                Entry(SELL, DAY, **sale))
+    assert [e.emergency for e in book.entries()] == [False, True, True, False]
+    assert book.orders()[-1].left == 400
+
+
+def test_following_a_plan_when_money_is_not_certain(window, monkeypatch):
+    """The results of the option have that money in, so they are not used."""
+    from swp_planner.book import replan
+    from swp_planner.core.models import WindfallEntry
+    d = window
+    d._new_test()
+    d.state.windfalls = [WindfallEntry(2030, 50.0, "huf", 1, confidence=40)]
+    new = replan.Replan([order()], 0, 25.0, {}, 0, 0, [], {"2027-01": 3.0})
+    monkeypatch.setattr(replan, "project", lambda *a, **k: new)
+    d._adopt()
+    assert d.book.expected(d.book.plans()[0].id) == {"2027-01": 3.0}
+    assert column(d.t_do, 5) == ["₹1,000"]
+
+
+def test_the_yearly_check(window, monkeypatch):
+    from swp_planner.book import replan
+    from swp_planner.gui import book_dialog as gui
+    d = window
+    changed = []
+    d.on_change = lambda: changed.append(1)
+    d._new_test()
+    d._adopt()
+    d._do_all()
+    assert "yearly check" not in d.l_do.text()
+    d.book.move_to(dt.date(2027, 5, 4))
+    d._refresh()
+    assert "yearly check is due" in d.l_do.text()
+    d.state.annual_requirements = dict.fromkeys(range(1, 31), 10.0)
+    now = replan.Replan([], 9.0, 0.0, {2040: 3.0}, 0, 0)
+    monkeypatch.setattr(replan, "project", lambda *a, **k: now)
+    monkeypatch.setattr(replan, "least_cut", lambda *a: (now, 8))
+    asked = []
+    monkeypatch.setattr(gui.QInputDialog, "getDouble", lambda *a: (
+        asked.append(a), (0.0, False))[1])
+    d._check()                                          # cancelled
+    assert not d.book.decisions() and "8% less, ₹9,20,000" in asked[0][2]
+    monkeypatch.setattr(gui.QInputDialog, "getDouble", lambda *a: (5.0, True))
+    d._check()
+    assert d.book.decisions()[0][1:] == (8, 5) and changed
+    year = d._start().year
+    assert d.state.get_requirement(year) == 9.5
+    assert d.state.get_requirement(year - 1) == (10.0 if year > 1 else 0)
+    assert "yearly check is due" not in d.l_do.text()
+
+
+def test_an_emergency_from_the_window(window, qtbot):
+    from swp_planner.gui.book_dialog import EmergencyDialog
+    d = window
+    d._new_test()
+    d._adopt()
+    d._do_all()
+    e = EmergencyDialog(d._start(), d.book.today, d._work, d)
+    qtbot.addWidget(e)
+    e.w_amount.setText("2,00,000")
+    e._show()
+    assert e.w_way.count() == 2 and e.b_add.isEnabled()
+    assert column(e.table, 2) == ["₹2,00,000"]
+    assert "under a year" in e.l_effect.text()
+    d.book.add_orders(e.way.orders)
+    d._refresh()
+    assert column(d.t_do, 3) == ["Sell (emergency)"]
+    d._do_all()
+    assert d.book.entries()[-1].emergency
+    assert "Plan again" in d.l_do.text()
