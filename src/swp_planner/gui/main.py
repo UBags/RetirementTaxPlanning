@@ -475,7 +475,8 @@ def _income(purse: str, what: str) -> Callable:
 
 def _taxable_total(r) -> float:
     return sum(_income("personal", k)(r)
-               for k in ("assessable", "debt", "equity", "other"))
+               for k in ("assessable", "before", "debt", "equity", "other")
+               ) - _income("personal", "losses")(r)
 
 
 def _other_cash(r, *purses: str) -> float:
@@ -514,11 +515,14 @@ def _taxed_tip(purse: str) -> Callable:
 
 def _total_tip(r) -> str:
     parts = [("Other taxable income after standard deductions", "assessable"),
+             ("Other income of this tax year from before the plan", "before"),
              ("Equity gains", "equity"), ("Debt gains", "debt"),
              ("Gold and similar gains", "other")]
     lines = [f"{label}: {_rupees(_income('personal', k)(r))}"
-             for label, k in parts if k != "other"
+             for label, k in parts if k not in ("other", "before")
              or abs(_income("personal", k)(r)) >= 1e-5]
+    if (lost := _income("personal", "losses")(r)) >= 1e-5:
+        lines.append(f"Less losses: {_rupees(lost)}")
     return "\n".join(lines + [f"Total: {_rupees(_taxable_total(r))}"])
 
 

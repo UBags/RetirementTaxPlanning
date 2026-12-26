@@ -182,15 +182,12 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
                 state.month_index(x.on.year, x.on.month)) for x in h.lots]
 
     year = ledger.tax_year(today)
-    gains = {}
+    gains, owed = {}, {}
     for p in PURSES:
         now = taxes.years(state, p, pos.sales, lambda code, then: kind.get(
             name_of(code, then), "debt"), year)[year]
-        # The engine takes debt gains for short-term and the others for long
-        gains[p] = dict(d=now.gains.slab - now.short_in,
-                        e=now.gains.short_equity + now.gains.long_equity
-                        - now.long_in,
-                        o=now.gains.long_other)
+        gains[p] = now.gains
+        owed[p] = now.owed
     drawn, drawn_now, bought_now = ({p: 0.0 for p in PURSES} for _ in range(3))
     for e in entries:
         if e.emergency or e.kind == ledger.CHANGE:
@@ -205,7 +202,7 @@ def holdings_of(book: Book, state: AppState, navs: Navs,
         drawn_now[e.purse] += out * now
     drawn_now = {p: max(0.0, v) for p, v in drawn_now.items()}
     return Holdings(month, lots, [f for f in others if f.name in held.values()],
-                    gains, drawn, drawn_now, bought_now, metrics_month), real
+                    gains, owed, drawn, drawn_now, bought_now, metrics_month), real
 
 
 def kinds_of(book: Book, state: AppState, codes: Dict[str, int],

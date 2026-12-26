@@ -28,7 +28,7 @@ _ROW_LISTS = {"fund_withdrawals": engine.FundWithdrawalDetail,
               "trades": engine.FundTrade}
 _SOURCES = ("engine.py", "inflow_allocator.py", "net_income_plan.py",
             "forward_return.py", "models.py", "pro_rated_utils.py",
-            "transition_plan.py", "transition_driver.py", "tax_allocator.py")
+            "transition_plan.py", "transition_driver.py", "tax_rules.py")
 
 
 @dataclasses.dataclass

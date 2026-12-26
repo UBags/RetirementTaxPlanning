@@ -52,21 +52,37 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from math import fsum
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from swp_planner.config.configuration import config
 from swp_planner.core.inflow_allocator import Limits, allocate_inflow
 from swp_planner.core.models import (
     MAX_ACCOUNTS,
     AppState,
-    EquityTaxChunk,
     FundEntry,
     GlidePath,
     RebalanceCost,
-    TaxChunk,
     _first_available,
 )
 from swp_planner.core.pro_rated_utils import months_in_fy, plan_months
+from swp_planner.core.tax_rules import (
+    DEBT_RULE,
+    LONG,
+    SHORT,
+    Gains,
+    Owed,
+    Room,
+    assessable_income,
+    free_gain_capacity,
+    head,
+    months_to_long,
+    nil_slab_upper,
+    room,
+    settle,
+    tax_of,
+    tax_parts,
+    tax_year,
+)
 from swp_planner.core.transition_plan import (
     TransitionPlan,
     distance_to_target,
@@ -74,142 +90,6 @@ from swp_planner.core.transition_plan import (
     normalise,
     rebalance_moves,
 )
-
-CESS = config.cess_rate
-
-
-# ─── Tax helpers ──────────────────────────────────────────────────────────────
-
-def _nil_slab_upper(chunk: TaxChunk) -> float:
-    if chunk is None:
-        return 0.0
-    for slab in chunk.slabs:
-        if slab.rate == 0.0:
-            return slab.upper
-    return 0.0
-
-
-def compute_slab_tax(income: float, chunk: TaxChunk, entity: str) -> float:
-    if income <= 0 or chunk is None:
-        return 0.0
-    tax = 0.0
-    for slab in chunk.slabs:
-        if income <= slab.lower:
-            break
-        taxable_in_slab = max(0.0, min(income, slab.upper) - slab.lower)
-        tax += taxable_in_slab * slab.rate
-    if entity == "individual":
-        if income <= chunk.exempt_limit:
-            return 0.0
-        excess = income - chunk.exempt_limit
-        tax = min(tax, excess)
-    return tax * (1 + CESS)
-
-
-def free_gain_capacity(chunk: TaxChunk, entity: str,
-                       assessable_other: float,
-                       gain_realised: float = 0.0) -> float:
-    """Slab-taxed gain still realisable this FY at ZERO tax.
-
-    The per-entity headroom the whole tax-minimisation design is built on:
-    personal `H_p = exempt_limit - assessable_other_income - gain_already`,
-    HUF `H_h = nil_band - gain_already`. Debt gains are taxed at slab and are
-    added to assessable other income (see the `total_slab_income` assembly in
-    `run()`), so this is the quantity a withdrawal or a harvest is measured
-    against.
-
-    Pinned to `compute_slab_tax` from both sides by
-    `test_free_gain_capacity.py`: realising exactly this much does not INCREASE
-    tax, realising a rupee more does. Note the wording -- it is not a promise of
-    zero tax. Where assessable other income already exceeds the band, capacity
-    is zero and tax is already being paid; the guarantee is about the margin,
-    not the level.
-
-    The individual limit is the s.87A rebate threshold. **The HUF gets no
-    rebate**, so its free band is the 0% slab and nothing more -- which is why
-    HUF income above the nil band pays 5% immediately while the personal purse
-    pays nothing up to 12L. That asymmetry decides where a shortfall is sent.
-
-    Headroom is a FLOW: it arrives each year and expires unused at year end.
-    Cost basis is a STOCK. Harvesting is the only conversion between them.
-
-    No caller yet. Landed dead, with tests, ahead of the harvest and ration
-    work that needs it -- the same sequence Phase 4b-i used.
-    """
-    if chunk is None:
-        return 0.0
-    limit = (chunk.exempt_limit if entity == "individual"
-             else _nil_slab_upper(chunk))
-    return max(0.0, limit - assessable_other - gain_realised)
-
-
-def compute_ltcg_individual(gains: float, eq_chunk: EquityTaxChunk) -> float:
-    if gains <= 0 or eq_chunk is None:
-        return 0.0
-    taxable = max(0.0, gains - eq_chunk.exempt_limit)
-    return taxable * eq_chunk.tax_rate * (1 + CESS)
-
-
-def compute_ltcg_other_individual(gains: float, oc) -> float:
-    """Tax on 'other' fund LTCG (Gold ETF, International ETF, etc.)
-    12.5% flat — NO exemption, NO indexation."""
-    if oc is None or gains <= 0:
-        return 0.0
-    return gains * oc.tax_rate * (1 + CESS)
-
-
-def compute_ltcg_huf(equity_gains: float, eq_chunk: EquityTaxChunk,
-                     debt_income: float, debt_chunk: TaxChunk) -> float:
-    if equity_gains <= 0 or eq_chunk is None or debt_chunk is None:
-        return 0.0
-    nil_upper = _nil_slab_upper(debt_chunk)
-    unused_basic = max(0.0, nil_upper - debt_income)
-    taxable = max(0.0, equity_gains - eq_chunk.exempt_limit - unused_basic)
-    return taxable * eq_chunk.tax_rate * (1 + CESS)
-
-
-def compute_ltcg_other_huf(other_gains: float, oc,
-                           debt_income: float, debt_chunk: TaxChunk) -> float:
-    """HUF 'other' fund LTCG: 12.5% flat, no exemption.
-    Can still absorb unused basic exemption from debt slab."""
-    if oc is None or other_gains <= 0 or debt_chunk is None:
-        return 0.0
-    nil_upper = _nil_slab_upper(debt_chunk)
-    unused_basic = max(0.0, nil_upper - debt_income)
-    taxable = max(0.0, other_gains - unused_basic)
-    return taxable * oc.tax_rate * (1 + CESS)
-
-
-def set_off(acc: dict) -> Tuple[Dict[str, float], Dict[str, float]]:
-    """(taxable gains, losses left over as negative figures) of a year's
-    gain_d, gain_e and gain_o, any of which can be a loss.
-
-    Debt gains are short-term whatever the time held, and a short-term loss
-    can be set off against any gain; the others are long-term, and their losses
-    only against each other. What is left goes on to the next year. A loss is
-    set off where there is no exemption first.
-    """
-    g = {k: acc["gain_" + k] for k in "deo"}
-    if min(g.values()) >= 0.0:
-        return g, dict.fromkeys(g, 0.0)
-    for loss, against in (("e", "o"), ("o", "e"), ("d", "oe")):
-        for k in against:
-            if g[loss] < 0.0 < g[k]:
-                used = min(-g[loss], g[k])
-                g[loss] += used
-                g[k] -= used
-    return ({k: max(0.0, v) for k, v in g.items()},
-            {k: min(0.0, v) for k, v in g.items()})
-
-
-def gain_so_far(acc: dict) -> Dict[str, float]:
-    """The gains that count towards this year's tax-free limits. Negative
-    where losses are left, as those make room for more."""
-    taxable, left = set_off(acc)
-    return {"d": taxable["d"] + left["d"],
-            "e": taxable["e"] + left["e"] + left["o"] + left["d"],
-            "o": taxable["o"]}
-
 
 # ─── FIFO lot tracker ─────────────────────────────────────────────────────────
 
@@ -234,8 +114,10 @@ class Holdings:
     lots: Dict[str, Dict[str, Dict[str, List["Lot"]]]]
     #: Held, but no longer in the mix of any period
     funds: list = field(default_factory=list)
-    #: purse -> gains so far this financial year, by kind of fund: d, e, o
-    gains: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: purse -> gains so far this financial year
+    gains: Dict[str, Gains] = field(default_factory=dict)
+    #: purse -> losses of earlier years not used up before this one
+    owed: Dict[str, Owed] = field(default_factory=dict)
     #: purse -> taken out so far this financial year, and this month
     drawn: Dict[str, float] = field(default_factory=dict)
     drawn_now: Dict[str, float] = field(default_factory=dict)
@@ -277,6 +159,8 @@ def _by_type(buckets, navs, types: Dict[str, str]) -> Tuple[float, float, float]
 class FIFOBucket:
     def __init__(self):
         self.lots: List[Lot] = []
+        #: (month bought, gain) of what the last redemption sold
+        self.parts: List[Tuple[int, float]] = []
 
     @property
     def total_units(self) -> float:
@@ -290,6 +174,7 @@ class FIFOBucket:
             self.lots.append(Lot(amount / nav, nav, month))
 
     def redeem(self, amount: float, nav: float) -> Tuple[float, float]:
+        self.parts = []
         if amount <= 0 or nav <= 0 or self.total_units == 0:
             return 0.0, 0.0
         units_needed = min(amount / nav, self.total_units)
@@ -303,12 +188,13 @@ class FIFOBucket:
             take = min(lot.units, remaining)
             principal += take * lot.purchase_nav
             gain      += take * (nav - lot.purchase_nav)
+            self.parts.append((lot.purchase_month,
+                               take * (nav - lot.purchase_nav)))
             remaining -= take
             leftover = lot.units - take
             if leftover > 1e-12:
                 new_lots.append(Lot(leftover, lot.purchase_nav, lot.purchase_month))
         self.lots = new_lots
-        return principal, gain
         return principal, gain
 
 
@@ -347,7 +233,7 @@ class FolioSet:
     """
 
     __slots__ = ("folios", "order", "threshold", "max_cohorts",
-                 "_sold", "_sold_gain", "_bought", "_trades")
+                 "_sold", "_sold_gain", "_bought", "_trades", "_parts")
 
     def __init__(self, folio_id: str = DEFAULT_FOLIO,
                  threshold: float = 0.0, max_cohorts: int = 5):
@@ -360,6 +246,7 @@ class FolioSet:
         self._sold = self._sold_gain = self._bought = 0.0
         #: (action, folio) -> [value, units], since the tables last asked
         self._trades: Dict[Tuple[str, str], list] = {}
+        self._parts: List[Tuple[int, float]] = []
 
     # ── what has been sold and bought, for the tables ────────────────────
     def _note_trade(self, action: str, folio: str, value: float,
@@ -376,6 +263,11 @@ class FolioSet:
 
     def take_trades(self) -> Dict[Tuple[str, str], list]:
         out, self._trades = self._trades, {}
+        return out
+
+    def take_parts(self) -> List[Tuple[int, float]]:
+        """(month bought, gain) of all that was sold since the last call."""
+        out, self._parts = self._parts, []
         return out
 
     def _note_sale(self, value: float, gain: float) -> None:
@@ -465,6 +357,7 @@ class FolioSet:
         if folio is not None or len(self.order) == 1:
             folio = folio or self.order[0]
             p, g = self.folios[folio].redeem(amount, nav)
+            self._parts += self.folios[folio].parts
             self._note_trade(SELL, folio, p + g, nav)
             return p, g
 
@@ -482,6 +375,7 @@ class FolioSet:
             if before <= 1e-12:
                 break
             p, g = bucket.redeem(remaining, nav)
+            self._parts += bucket.parts
             if bucket.total_units >= before - 1e-15:
                 break                      # no progress; do not spin
             self._note_trade(SELL, fid, p + g, nav)
@@ -833,7 +727,7 @@ def _sell_ripe(bk: "FolioSet", nav: float, month: int, min_months: int,
 
 
 def harvest(buckets: Dict[str, "FolioSet"], navs: Dict[str, float], names,
-            budget: float, month: int, min_months: int,
+            budget: float, month: int, min_months: Callable[[str], int],
             done: Dict[str, dict],
             excess: Optional[Dict[str, float]] = None) -> float:
     """Sell units of `names` carrying up to `budget` of gain; the gain used.
@@ -858,7 +752,7 @@ def harvest(buckets: Dict[str, "FolioSet"], navs: Dict[str, float], names,
         total, share = fsum(left.values()), budget
         for n in list(left):
             room = share * left[n] / total
-            sold, used = _sell_ripe(buckets[n], navs[n], month, min_months,
+            sold, used = _sell_ripe(buckets[n], navs[n], month, min_months(n),
                                     room, left[n])
             if sold:
                 d = done.setdefault(n, dict(value=0.0, gain=0.0))
@@ -1632,7 +1526,7 @@ class Engine:
         chunk = self.state.get_debt_tax_chunk(fy, "huf")
         band = free_gain_capacity(
             chunk, "huf",
-            self.state.other_income("huf", fy).assessable)
+            assessable_income(self.state, "huf", fy)[0])
         cap = 0.0
         for n, b in buckets.items():
             nav = navs.get(n, 1.0)
@@ -2060,20 +1954,24 @@ class Engine:
 
         def acc_get(d, fy):
             if fy not in d:
+                # Gains by type of fund. Of these, `early_*` are taxed in
+                # another way than most of their type: see _gains()
                 d[fy] = dict(gain_d=0.0, gain_e=0.0, gain_o=0.0,
+                             early_e=0.0, early_o=0.0, late_d=0.0, owed=[],
                              wd_d=0.0, wd_e=0.0, wd_o=0.0,
                              corp_d=0.0, corp_e=0.0, corp_o=0.0)
             return d[fy]
 
         for loss in () if now_held else state.taxpayer.losses:
-            a = acc_get(h_acc if loss.purse == "huf" else p_acc, 1)
-            a["gain_d"] -= loss.short
-            a["gain_e"] -= loss.long
+            acc_get(h_acc if loss.purse == "huf" else p_acc, 1)["owed"].append(
+                (loss.year, loss.short, loss.long))
         for acc, purse in ((p_acc, "personal"),
                            (h_acc, "huf")) if now_held else ():
             a = acc_get(acc, self._fy_year_for_month(now_held.month))
-            for k, v in now_held.gains.get(purse, {}).items():
-                a["gain_" + k] = v
+            g = now_held.gains.get(purse, Gains())
+            a.update(gain_d=g.slab, gain_e=g.short_equity + g.long_equity,
+                     gain_o=g.long_other, early_e=g.short_equity,
+                     owed=list(now_held.owed.get(purse, [])))
             a["wd_d"] = now_held.drawn.get(purse, 0.0)
 
         def still_to_draw(purse, m, amount):
@@ -2142,37 +2040,16 @@ class Engine:
 
             # ── FY boundary: compute prior FY's tax ───────────────────────────
             if fy != prev_fy and 1 <= prev_fy <= horizon:
+                for acc, purse in ((p_acc, "personal"), (h_acc, "huf")):
+                    a = acc_get(acc, prev_fy)
+                    self._settle(purse, prev_fy, a)
+                    acc_get(acc, fy)["owed"] = a["year"].losses
                 a = acc_get(p_acc, prev_fy)
-                # assessable(), not taxable(): what a slab is applied to,
-                # net of s.16(ia) and s.24(a).  taxable() is cash received.
-                assessable_other = state.other_income(
-                    "personal", prev_fy).assessable
-                taxed, left = set_off(a)
-                total_slab_income = assessable_other + taxed["d"]
-                dc = state.get_debt_tax_chunk(prev_fy, "individual")
-                ind_debt_tax = compute_slab_tax(total_slab_income, dc, "individual") if dc else 0.0
-                ec = state.get_equity_tax_chunk(prev_fy, "individual")
-                ind_eq_tax = compute_ltcg_individual(taxed["e"], ec) if ec else 0.0
-                oc = state.get_other_tax_chunk(prev_fy, "individual")
-                ind_other_tax = compute_ltcg_other_individual(taxed["o"], oc)
-                ind_total = ind_debt_tax + ind_eq_tax + ind_other_tax
-
                 fd_tax = self._fd_tax("personal", prev_fy)
-
-                tax_saved = max(0.0, fd_tax - ind_total)
-                # Tax there would be without any sale is not tax on the sales
-                on_sales = dict(
-                    debt=max(0.0, ind_debt_tax - (compute_slab_tax(
-                        assessable_other, dc, "individual") if dc else 0.0)),
-                    equity=ind_eq_tax, other=ind_other_tax)
-                pending[prev_fy + 1]    = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved)
-                pending_by_fy[prev_fy]  = dict(ind_tax=ind_total, fd_tax=fd_tax, tax_saved=tax_saved,
-                                               on_sales=on_sales)
-                for acc, over in ((p_acc, left), (h_acc, set_off(
-                        acc_get(h_acc, prev_fy))[1])):
-                    for k, v in over.items():
-                        if v:
-                            acc_get(acc, fy)["gain_" + k] += v
+                pending_by_fy[prev_fy] = dict(
+                    ind_tax=a["tax"], fd_tax=fd_tax, on_sales=a["on_sales"],
+                    tax_saved=max(0.0, fd_tax - a["tax"]))
+                pending[prev_fy + 1] = pending_by_fy[prev_fy]
 
             prev_fy = fy
 
@@ -2500,7 +2377,7 @@ class Engine:
                         _wd_map = self._least_gain_withdrawal(
                             net_monthly_req, p_fund_buckets, p_fund_navs,
                             fund_types_map, self._equity_room(
-                                "individual", fy, acc_get(p_acc, fy)), m)
+                                "personal", fy, acc_get(p_acc, fy)), m)
                     else:
                         _wd_map = self._compute_smart_withdrawal(
                             fund_values=_fv,
@@ -2645,6 +2522,7 @@ class Engine:
             a["gain_d"] += gain_d;  a["gain_e"] += gain_e;  a["gain_o"] += gain_o
             a["wd_d"]   += wd_d;    a["wd_e"]   += wd_e;    a["wd_o"]   += wd_o
             a["corp_d"]  = p_cd_e;  a["corp_e"]  = p_ce_e;  a["corp_o"]  = p_co_e
+            self._sort_gains(a, p_fund_buckets, fund_types_map, m)
             # topup_from_huf added to p_acc below, after HUF top-up executes
 
             # ── Tax-free LTCG harvesting (March of each FY) ──────────────
@@ -2657,7 +2535,7 @@ class Engine:
                 a["corp_d"], a["corp_e"], a["corp_o"] = p_cd_e, p_ce_e, p_co_e
             elif cm == 3 and 1 <= fy <= horizon:
                 harvest_total = self._execute_ltcg_harvest(
-                    state, fy, m, a, fund_types_map, p_fund_buckets, p_fund_navs, _log)
+                    self._equity_room("personal", fy, a), state, fy, m, a, fund_types_map, p_fund_buckets, p_fund_navs, _log)
 
             p_rows.append(MonthlyRow(
                 month_idx=m, calendar_month=cm, calendar_year=cy, fy_year=fy,
@@ -2940,6 +2818,7 @@ class Engine:
 
             ha = acc_get(h_acc, fy)
             ha["gain_d"] += h_gain_d;  ha["gain_e"] += h_gain_e;  ha["gain_o"] += h_gain_o
+            self._sort_gains(ha, h_fund_buckets, fund_types_map, m)
             ha["wd_d"]   += h_wd_d;    ha["wd_e"]   += h_wd_e;    ha["wd_o"]   += h_wd_o
             ha["corp_d"]  = h_cd_e;    ha["corp_e"]  = h_ce_e;    ha["corp_o"]  = h_co_e
 
@@ -3059,10 +2938,74 @@ class Engine:
                     for r, g in zip(mine, gains):
                         r.sales_tax[kind] = tax * g / total if total else 0.0
 
-    def _equity_room(self, entity: str, fy: int, acc: dict) -> float:
-        ec = self.state.get_equity_tax_chunk(fy, entity)
-        return max(0.0, (ec.exempt_limit if ec else 0.0) 
-                   - gain_so_far(acc)["e"])
+    # ── tax of a year: core/tax_rules.py, for what this engine records ──
+    def _sort_gains(self, acc: dict, buckets, fund_types: Dict[str, str],
+                    month: int) -> None:
+        """Note which of the gains made in `month` are not taxed in the usual
+        way for their type of fund, by how long the units were held."""
+        inv = self.state.investment_date
+        rule = ((DEBT_RULE.year - inv.year) * 12 + DEBT_RULE.month - inv.month)
+        for n, b in buckets.items():
+            parts = b.take_parts()
+            if not parts:
+                continue
+            kind = fund_types.get(n, "debt")
+            for bought, gain in parts:
+                h = head(kind, bought >= rule,
+                         month - bought > months_to_long(kind, n))
+                if h == "short_equity":
+                    acc["early_e"] += gain
+                elif kind == "other" and h == "slab":
+                    acc["early_o"] += gain
+                elif kind == "debt" and h == "long_other":
+                    acc["late_d"] += gain
+
+    @staticmethod
+    def _gains(acc: dict) -> Gains:
+        return Gains(slab=acc["gain_d"] - acc["late_d"] + acc["early_o"],
+                     short_equity=acc["early_e"],
+                     long_equity=acc["gain_e"] - acc["early_e"],
+                     long_other=acc["gain_o"] - acc["early_o"] + acc["late_d"])
+
+    def _settle(self, purse: str, fy: int, acc: dict) -> None:
+        """The tax of a finished year, into its record. In the first year the
+        tax on income from before the plan is not the plan's to pay, but that
+        income counts for the rate and the rebate."""
+        state = self.state
+        whole, before = assessable_income(state, purse, fy)
+        year = tax_year(state.investment_date) + fy - 1
+        now = settle(state, purse, year, whole, self._gains(acc), acc["owed"])
+        tax = now.tax - (tax_of(state, purse, fy, before) if before else 0.0)
+        # Tax there would be without any sale is not tax on the sales
+        parts = tax_parts(state, purse, fy, whole, now.taxable)
+        slab = max(0.0, parts["slab"] - tax_of(state, purse, fy, whole))
+        g = now.taxable
+        early = max(0.0, min(acc["early_o"], g.slab))
+        debt, other = g.slab - early, early
+        if g.slab <= 1e-12:             # other gains have cost the rebate
+            debt, other = 0.0, g.long_other
+        equity = (0.0 if g.slab > 1e-12 else g.short_equity + g.long_equity)
+        share = slab / ((debt + other + equity) or 1.0)
+        acc.update(year=now, tax=tax, before=before, on_sales=dict(
+            debt=debt * share,
+            equity=equity * share + parts["short_equity"]
+            + parts["long_equity"],
+            other=other * share + parts["long_other"]))
+
+    @staticmethod
+    def _losses_used(acc: dict) -> float:
+        now = acc.get("year")
+        return fsum(max(0.0, getattr(now.gains, k) - getattr(now.taxable, k))
+                    for k in SHORT + LONG) if now else 0.0
+
+    def _room(self, purse: str, fy: int, acc: dict) -> Room:
+        return room(self.state, purse, fy,
+                    assessable_income(self.state, purse, fy)[0],
+                    self._gains(acc), acc["owed"])
+
+    def _equity_room(self, purse: str, fy: int, acc: dict) -> float:
+        """What is left of the exemption. The nil slab is left to debt."""
+        return self._room(purse, fy, acc).exempt
 
     def _mix_ahead(self, fy: int):
         """Shares to buy in during `fy`, and the funds of the year they are
@@ -3094,23 +3037,15 @@ class Engine:
         limit: s.87A for the individual, the nil slab for the HUF.
 
         Equity and other gains are taken off the slab limit too. For the
-        individual that is the cautious reading of s.87A, where total income
-        decides whether the rebate is due; for the HUF, gains above the
-        exemption use the nil slab. Runs after the year's withdrawals, which
+        individual total income decides whether the rebate is due (s.87A); for
+        the HUF, gains above the exemption use the nil slab. Runs after the year's withdrawals, which
         come first, and does the work of the transition windows itself.
         """
-        entity = "individual" if purse == "personal" else "huf"
-        dc = self.state.get_debt_tax_chunk(fy, entity)
-        ec = self.state.get_equity_tax_chunk(fy, entity)
-        assessable = self.state.other_income(purse, fy).assessable
-        months = config.stcg_holding_months
-        exempt = ec.exempt_limit if ec else 0.0
-
-        def slab_room():
-            g = gain_so_far(acc)
-            other = g["o"] + (max(0.0, g["e"]) if entity == "individual"
-                              else max(0.0, g["e"] - exempt))
-            return free_gain_capacity(dc, entity, assessable, g["d"] + other)
+        def months(n):
+            kind = fund_types.get(n, "debt")
+            return (config.stcg_holding_months if kind == "debt"
+                    else max(config.stcg_holding_months,
+                             months_to_long(kind, n)))
 
         weights, then = self._mix_ahead(fy)
         for n, f in then.items():
@@ -3129,20 +3064,23 @@ class Engine:
             names = [n for n in buckets if fund_types.get(n) == kind]
             key = "gain_" + kind[0]
             over = {n: v for n, v in excess.items() if v > 0}
-            room = slab_room()
-            if kind != "debt" and room <= 0.0:
-                room = float("inf")     # no tax-free limit left to protect
-            if kind == "equity" and entity == "huf":
-                room += max(0.0, exempt - gain_so_far(acc)["e"])
-            acc[key] += harvest(buckets, navs, names, room, m, months, sells,
+            left = self._room(purse, fy, acc)
+            first = left.slab
+            if kind != "debt":
+                first = left.limit if kind == "other" or purse != "huf" \
+                    else left.equity
+                if first <= 0.0:
+                    first = float("inf")    # no tax-free limit left to protect
+            acc[key] += harvest(buckets, navs, names, first, m, months, sells,
                                 over)
+            self._sort_gains(acc, buckets, fund_types, m)
             if kind != "other":
-                room = slab_room()
-                if kind == "equity":
-                    free = max(0.0, exempt - gain_so_far(acc)["e"])
-                    room = min(free, room) if entity == "individual" else free
-                acc[key] += harvest(buckets, navs, names, room, m, months,
-                                    sells)
+                left = self._room(purse, fy, acc)
+                acc[key] += harvest(
+                    buckets, navs, names,
+                    left.equity if kind == "equity" else left.slab, m, months,
+                    sells)
+                self._sort_gains(acc, buckets, fund_types, m)
             for n in names:
                 if n in sells:
                     sells[n]["type"] = kind
@@ -3180,7 +3118,9 @@ class Engine:
                 nav = navs.get(n, 1.0)
                 blocked = blocked or (
                     fund_types.get(n) in ("equity", "other")
-                    and not long_term(month, lot, config.stcg_holding_months))
+                    and not long_term(month, lot, max(
+                        config.stcg_holding_months,
+                        months_to_long(fund_types.get(n), n))))
                 if blocked:
                     too_young.add(len(queue))
                 queue.append((max(0.0, 1.0 - lot.purchase_nav / nav), n,
@@ -3213,7 +3153,7 @@ class Engine:
 
     @staticmethod
     def _execute_ltcg_harvest(
-        state, fy, m, accumulator, fund_types_map,
+        budget, state, fy, m, accumulator, fund_types_map,
         p_fund_buckets, p_fund_navs, _log,
     ) -> float:
         """
@@ -3230,8 +3170,7 @@ class Engine:
         ec_harvest = state.get_equity_tax_chunk(fy, "individual")
         if not ec_harvest:
             return 0.0
-        already_realised_eq = accumulator["gain_e"]
-        harvest_budget = max(0.0, ec_harvest.exempt_limit - already_realised_eq)
+        harvest_budget = max(0.0, budget)
         if harvest_budget <= 0.01:
             return 0.0
 
@@ -3320,8 +3259,9 @@ class Engine:
                 late = max(0, state.inflow_month(w) - first)
                 parts.append(w.amount * max(0, months - late))
         interest = fsum(parts) / 12 * state.get_fd_rate(fy)
-        return compute_slab_tax(
-            interest + state.other_income(purse, fy).assessable, dc, entity)
+        whole, before = assessable_income(state, purse, fy)
+        return (tax_of(state, purse, fy, whole + interest)
+                - (tax_of(state, purse, fy, before) if before else 0.0))
 
     def _build_yearly_summaries(
         self,
@@ -3388,21 +3328,9 @@ class Engine:
                      - this_fy_tax)
 
             # ── HUF tax ───────────────────────────────────────────────────────
-            taxed_h, _ = set_off(ha)
-            huf_debt_income = huf_assessable_other + taxed_h["d"]
-            hdc = state.get_debt_tax_chunk(fy, "huf")
-            hec = state.get_equity_tax_chunk(fy, "huf")
-            hoc = state.get_other_tax_chunk(fy, "huf")
-            huf_debt_tax  = compute_slab_tax(huf_debt_income, hdc, "huf") if hdc else 0.0
-            huf_eq_tax    = (compute_ltcg_huf(taxed_h["e"], hec, huf_debt_income, hdc)
-                             if (hec and hdc) else 0.0)
-            huf_other_tax = (compute_ltcg_other_huf(taxed_h["o"], hoc, huf_debt_income, hdc)
-                             if (hoc and hdc) else 0.0)
-            huf_total_tax = huf_debt_tax + huf_eq_tax + huf_other_tax
-            huf_on_sales = dict(
-                debt=max(0.0, huf_debt_tax - (compute_slab_tax(
-                    huf_assessable_other, hdc, "huf") if hdc else 0.0)),
-                equity=huf_eq_tax, other=huf_other_tax)
+            if "tax" not in ha:                     # before what is held now
+                self._settle("huf", fy, ha)
+            huf_total_tax, huf_on_sales = ha["tax"], ha["on_sales"]
 
             # Subtract top-up transferred to personal — that is not HUF's own income.
             ann_topup_h = a.get("topup_from_huf", 0.0)  # same FY's topup
@@ -3438,7 +3366,10 @@ class Engine:
                 sales_tax={"personal": this_fy_pend.get("on_sales", {}),
                            "huf": huf_on_sales},
                 income={purse: dict(taxable=cash, non_taxable=free,
-                                    assessable=taxed, debt=acc["gain_d"],
+                                    assessable=taxed,
+                                    before=acc.get("before", 0.0),
+                                    losses=self._losses_used(acc),
+                                    debt=acc["gain_d"],
                                     equity=acc["gain_e"], other=acc["gain_o"])
                         for purse, cash, free, taxed, acc in (
                             ("personal", taxable_other, non_taxable_other,
@@ -3471,14 +3402,6 @@ def run_sensitivity(state: AppState, scenarios: list,
 
 
 # ─── Tax-Optimal HUF–Personal Withdrawal Split Optimizer ──────────────────────
-
-def _nil_slab_upper_from_chunk(dc) -> float:
-    """Return the upper boundary of the 0% (nil) slab from a TaxChunk."""
-    for s in dc.slabs:
-        if s.rate == 0:
-            return s.upper
-    return 0.0
-
 
 def held_gain_fraction(rows: List[MonthlyRow]) -> Dict[int, float]:
     """FY -> the share of a purse's value that is gain not yet taxed.
@@ -3615,7 +3538,6 @@ def optimize_withdrawal_split(
         opt_huf: Dict[int, float] = {}
 
         for fy in state.fy_range():
-            assessable_other = state.other_income("personal", fy).assessable
             # What the personal purse actually withdraws, before any shift
             req = p_fy_wd_all.get(fy, 0.0) + huf_shift.get(fy, 0.0)
 
@@ -3625,10 +3547,8 @@ def optimize_withdrawal_split(
             # Get tax chunks for this FY
             dc_p = state.get_debt_tax_chunk(fy, "individual")
             dc_h = state.get_debt_tax_chunk(fy, "huf")
-            ec_p = state.get_equity_tax_chunk(fy, "individual")
-            oc_p = state.get_other_tax_chunk(fy, "individual")
-            ec_h = state.get_equity_tax_chunk(fy, "huf")
-            oc_h = state.get_other_tax_chunk(fy, "huf")
+            income_p, income_h = (assessable_income(state, p, fy)[0]
+                                  for p in ("personal", "huf"))
 
             if not dc_p or not dc_h:
                 opt_huf[fy] = huf_base
@@ -3663,7 +3583,7 @@ def optimize_withdrawal_split(
                 gf_h = h_held_gain.get(fy, 0.0)
 
             # HUF nil slab upper
-            nil_h = _nil_slab_upper_from_chunk(dc_h)
+            nil_h = nil_slab_upper(dc_h)
 
             # ── Constraints on δ ──────────────────────────────────────────
             # C1: keep minimum personal SWP
@@ -3690,22 +3610,12 @@ def optimize_withdrawal_split(
                 personal_gains_d = max(0.0,
                     p_fy_gain_d.get(fy, 0.0)
                     - (delta - huf_shift.get(fy, 0.0)) * gf_p)
-                personal_slab = assessable_other + personal_gains_d
-                p_debt_tax = compute_slab_tax(personal_slab, dc_p, "individual")
-                p_eq_tax = (compute_ltcg_individual(gain_e, ec_p)
-                            if ec_p else 0.0)
-                p_oth_tax = compute_ltcg_other_individual(gain_o, oc_p)
-                p_total = p_debt_tax + p_eq_tax + p_oth_tax
-
-                # HUF tax with increased withdrawal
-                huf_gains_d = (huf_base + delta) * gf_h
-                h_debt_tax = compute_slab_tax(huf_gains_d, dc_h, "huf")
-                # HUF equity/other gains are unchanged by shift
-                h_eq_tax = 0.0  # HUF equity gains from baseline (tiny/zero)
-                h_oth_tax = 0.0
-                h_total = h_debt_tax + h_eq_tax + h_oth_tax
-
-                combined = p_total + h_total
+                # HUF equity and other gains are unchanged by the shift
+                combined = tax_of(state, "personal", fy, income_p, Gains(
+                    slab=personal_gains_d, long_equity=max(0.0, gain_e),
+                    long_other=max(0.0, gain_o))
+                ) + tax_of(state, "huf", fy, income_h, Gains(
+                    slab=max(0.0, (huf_base + delta) * gf_h)))
 
                 if combined < best_combined - 1e-6:
                     best_combined = combined

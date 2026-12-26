@@ -22,6 +22,7 @@ reaches, so it earns its own tests.
 from __future__ import annotations
 
 import types
+from datetime import date
 
 import pytest
 
@@ -87,6 +88,7 @@ def _engine(k, chunks, override=None):
         # exercise it set it explicitly via _engine_with_demand.
         get_requirement=lambda fy: 1e6,
         horizon=30,
+        investment_date=date(2026, 4, 1),
         get_debt_tax_chunk=lambda fy, entity: CHUNK,
     )
     eng.months_in_fy = lambda fy: 12

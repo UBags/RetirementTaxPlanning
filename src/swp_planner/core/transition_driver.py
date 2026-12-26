@@ -44,9 +44,10 @@ from math import fsum
 from typing import Dict, Optional
 
 from swp_planner.config.configuration import config
-from swp_planner.core.engine import Engine, free_gain_capacity, harvest_off
+from swp_planner.core.engine import Engine, harvest_off
 from swp_planner.core.models import AppState
 from swp_planner.core.net_income_plan import project_plan
+from swp_planner.core.tax_rules import assessable_income, free_gain_capacity
 from swp_planner.core.transition_plan import (
     PURSES,
     Boundary,
@@ -135,7 +136,7 @@ def _spare(state: AppState, eng: Engine) -> Dict[str, Dict[int, float]]:
             entity = _ENTITY[purse]
             gross = free_gain_capacity(
                 state.get_debt_tax_chunk(fy, entity), entity,
-                state.other_income(purse, fy).assessable)
+                assessable_income(state, purse, fy)[0])
             total_d = led[purse].get(fy, {}).get("gain_d", 0.0)
             rebal_d = led[_LEDGER_KEY[purse]].get(fy, {}).get("d", 0.0)
             withdrawal_d = max(0.0, total_d - rebal_d)

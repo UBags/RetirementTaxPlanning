@@ -60,11 +60,12 @@ def of_year(chunks, year):
     return next(c for c in chunks if c.year_from <= year <= c.year_to)
 
 
-def slab_tax(income, chunk, person):
+def slab_tax(income, chunk, person, elsewhere=0.0):
     tax = sum(max(0.0, min(income, x.upper) - x.lower) * x.rate
               for x in chunk.slabs)
-    if person:              # the rebate, with its marginal relief
-        tax = min(tax, max(0.0, income - chunk.exempt_limit))
+    if person:              # the rebate, with its marginal relief: the limit
+        # is on the whole income, also what is taxed at a rate of its own
+        tax = min(tax, max(0.0, income + elsewhere - chunk.exempt_limit))
     return tax * CESS
 
 
@@ -143,24 +144,30 @@ def test_everything_follows_from_the_trades(done):
         pension, interest = i.pension * n / 12, i.taxable_interest * n / 12
         free = (i.tax_free_interest + i.other_non_taxable) * n / 12
         taxed = max(0.0, pension - .75) + .7 * rent + interest
+        # The tax year of the first months is on twelve of them. What came
+        # before the plan counts for the rate; the tax on it is not the plan's
+        whole = max(0.0, i.pension - .75) + .7 * rent * 12 / n \
+            + i.taxable_interest
+        early = whole - taxed
         net = {}
-        for purse, person, base in (("personal", True, taxed), ("huf", False, 0.0)):
+        for purse, person, base in (("personal", True, whole), ("huf", False, 0.0)):
             who = "individual" if person else "huf"
             g = gains[purse][year]
             slabs = of_year(getattr(s, f"{who}_debt_chunks"), year)
             equity = of_year(getattr(s, f"{who}_equity_chunks"), year)
+            paid_early = slab_tax(early, slabs, person) if person else 0.0
             unused = 0.0 if person else max(
                 0.0, slabs.slabs[0].upper - base - g["debt"])
-            tax = (slab_tax(base + g["debt"], slabs, person)
+            tax = (slab_tax(base + g["debt"], slabs, person, g["equity"])
                    + max(0.0, g["equity"] - equity.exempt_limit - unused)
-                   * equity.tax_rate * CESS)
+                   * equity.tax_rate * CESS) - paid_early
             assert getattr(y, f"tax_{purse}") == near(tax)
             net[purse] = paid[purse][year] - tax
             # In deposits: what each purse was given, from the year it came
             deposit = ((350.0 + 100.0 * (year >= 4)) if person
                        else 120.0 * (year >= 6))
             fd = slab_tax(base + deposit * s.get_fd_rate(year) * n / 12, slabs,
-                          person)
+                          person) - paid_early
             assert (y.fd_tax_benchmark if person else y.fd_tax_huf) == near(fd)
             assert (y.tax_saved if person else y.tax_saved_huf) == near(
                 max(0.0, fd - tax))

@@ -77,6 +77,7 @@ Paths are relative to `src/swp_planner/`.
 | `gui/app.py` | Entry point. Prompts for username, creates `outputs/<user>/`, launches `MainWindow`. |
 | `gui/main.py` | PySide6 `MainWindow`. Hosts 4 scenario tabs, all dialogs, calculation orchestration. |
 | `core/models.py` | All dataclasses: `AppState`, `FundEntry`, `AllocationChunk`, `GlidePath`, `TaxChunk`, `MonthlyRow`, `YearSummary`, etc. Also: `AppState.from_dict()` / `to_dict()` for JSON persistence. |
+| `core/tax_rules.py` | The tax of a year: one calculation for the plan and for the record of investments. |
 | `core/engine.py` | 30-year monthly SWP simulation (per-fund FIFO lot tracking, rebalancing, tax, harvesting). Also `optimize_withdrawal_split()`. |
 | `optimiser/allocate_funds.py` | Portfolio optimiser: loads `Fund_Metrics_Output.csv`, runs MILP (PuLP) + SLSQP (SciPy), multi-pass aim/track/frontier-walk strategies, sticky-portfolio Mode A & B. |
 | `core/glide_path.py` | Builds the year-by-year weight schedule (`GlidePath`) from chunk `target_weights`, with linear interpolation across transition windows. |
@@ -185,6 +186,8 @@ Used for funds whose metrics hold a `Forward_Model` (any fetch since December 20
 While the app is open it keeps `data/funds/Fund_Metrics_Output.csv` fresh by itself: every Monday, or at the next start if a Monday was missed. A background job (`funddata/weekly_metrics.py`) fills the NAV tables forward, works out every fund and swaps the files in only when it has succeeded. Your funds then take the new figures; the bottom right of the window shows their date, with a light that blinks red during a refresh, turns green when it is done and stays red if the last one failed. The file holds the 36-month figure for each weightage from 0.20 to 0.80 (`Low_High_3Y_0.20` ...). The log is `data/logs/weekly_metrics.log`. `Latest_NAV` in the file turns amounts into units in the result tables.
 
 ## Tax Logic
+
+The plan and the Record of Investments use the same rules (`core/tax_rules.py`): short-term equity at 20%, the 87A limit on the whole income with gains, and losses that lapse after eight years. In the plan's first tax year, income from before it began counts for the rate and the rebate, but the tax on it is not charged to the plan.
 
 The engine computes tax annually in April (India FY end). Tax is calculated separately for **Personal** and **HUF** entities.
 

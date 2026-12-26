@@ -149,7 +149,7 @@ def test_harvest_sells_oldest_first_and_leaves_units_under_a_year():
     old, new = fund((10, 1.0, 1), (10, 1.5, 20)), fund((10, 1.0, 20))
     done = {}
     got = harvest({"old": old, "new": new}, {"old": 2.0, "new": 2.0},
-                  ["old", "new"], 100.0, 25, 12, done)
+                  ["old", "new"], 100.0, 25, lambda n: 12, done)
     assert got == pytest.approx(10.0)
     assert done == {"old": dict(value=pytest.approx(20.0),
                                 gain=pytest.approx(10.0))}
@@ -164,7 +164,7 @@ def test_harvest_looks_past_an_account_with_new_units():
     b.invest(10.0, 1.0, 1)
     b.invest(19.0, 1.9, 20)                         # opens a second account
     assert b.order == ["F1", "F2"]
-    assert harvest({"a": b}, {"a": 2.0}, ["a"], 4.0, 25, 12, done) == (
+    assert harvest({"a": b}, {"a": 2.0}, ["a"], 4.0, 25, lambda n: 12, done) == (
         pytest.approx(4.0))
     assert b.folios["F1"].total_units == pytest.approx(6.0)
     assert b.folios["F2"].total_units == pytest.approx(10.0)
@@ -174,17 +174,17 @@ def test_harvest_passes_on_what_a_fund_cannot_use():
     a, b = fund((10, 1.9, 1)), fund((10, 1.0, 1))       # gains of 1 and 10
     done = {}
     assert harvest({"a": a, "b": b}, {"a": 2.0, "b": 2.0}, ["a", "b"],
-                   8.0, 25, 12, done) == pytest.approx(8.0, abs=1e-4)
+                   8.0, 25, lambda n: 12, done) == pytest.approx(8.0, abs=1e-4)
     assert done["a"]["gain"] == pytest.approx(1.0)
 
 
 def test_harvest_with_no_limit_sells_the_excess_only():
     a, done = fund((10, 1.0, 1)), {}
-    got = harvest({"a": a}, {"a": 2.0}, ["a"], math.inf, 25, 12, done,
+    got = harvest({"a": a}, {"a": 2.0}, ["a"], math.inf, 25, lambda n: 12, done,
                   excess={"a": 6.0})
     assert got == pytest.approx(3.0) and a.current_value(2.0) == \
         pytest.approx(14.0)
-    assert harvest({}, {}, [], math.inf, 25, 12, {}) == 0.0
+    assert harvest({}, {}, [], math.inf, 25, lambda n: 12, {}) == 0.0
 
 
 def test_purchases_go_to_the_funds_below_target():

@@ -106,11 +106,11 @@ class EntityYear:
     def tax(self, debt_gain: float = 0.0, equity_gain: float = 0.0,
             other_gain: float = 0.0) -> float:
         """Total tax for this entity given the gains realised into it."""
-        from swp_planner.core.engine import (
+        from swp_planner.archive.flat_rate_tax import (
             compute_ltcg_individual,
             compute_ltcg_other_individual,
-            compute_slab_tax,
         )
+        from swp_planner.core.tax_rules import compute_slab_tax
         t = 0.0
         if self.debt_chunk is not None:
             t += compute_slab_tax(self.base_income + max(0.0, debt_gain),
@@ -162,7 +162,7 @@ class EntityYear:
         are increasing and the gap closes once, so a bisection finds it. If
         it never binds, there is nothing to add.
         """
-        from swp_planner.core.engine import compute_slab_tax
+        from swp_planner.core.tax_rules import compute_slab_tax
         if limit <= 0 or self.debt_chunk is None:
             return None
         lo, hi = limit, limit

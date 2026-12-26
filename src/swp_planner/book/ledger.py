@@ -17,6 +17,8 @@ from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from swp_planner.core.tax_rules import tax_year
+
 BUY, SELL, REVERSAL = "buy", "sell", "reversal"
 #: Units became others with no money moving: a split or consolidation, or a
 #: fund merged into another. Cost and dates of purchase stay, and so there is
@@ -199,11 +201,6 @@ def _change(holdings: Dict[Key, Holding], h: Holding, e: Entry) -> None:
         if units > 0:
             to.lots.append(replace(x, units=units, nav=x.units * x.nav / units))
     to.lots.sort(key=lambda x: x.on)
-
-
-def tax_year(on: dt.date) -> int:
-    """The calendar year in which the tax year of this date begins."""
-    return on.year - (on.month < 4)
 
 
 def gains_by_year(sales: Iterable[Sale]) -> Dict[Tuple[int, str], Decimal]:

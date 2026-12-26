@@ -10,7 +10,8 @@ import pytest
 from swp_planner.book import taxes
 from swp_planner.book.ledger import BUY, SELL, Entry, position
 from swp_planner.book.taxes import Gains
-from swp_planner.core.engine import Engine, gain_so_far, set_off
+from swp_planner.core import tax_rules
+from swp_planner.core.engine import Engine
 from swp_planner.core.models import (
     AppState,
     Loss,
@@ -86,7 +87,7 @@ def test_a_non_resident_has_no_rebate_and_no_nil_slab_for_other_gains(state):
 
 def test_losses_go_where_the_law_allows(state):
     def off(g, short=0.0, long=0.0, income=20.0):
-        return taxes.set_off(g, short, long, lambda x: taxes.tax_of(
+        return tax_rules.set_off(g, short, long, lambda x: taxes.tax_of(
             state, "personal", 2027, income, x))
     # A long-term loss stays off short-term gains
     assert off(Gains(slab=5, long_other=-2)) == (Gains(slab=5), 0, 2)
@@ -136,6 +137,97 @@ def test_the_room_left(state):
     assert equity == pytest.approx(5.25, abs=1e-3)      # 1.25 and the nil slab
 
 
+@pytest.mark.parametrize("purse", ["personal", "huf"])
+@pytest.mark.parametrize("resident", [True, False])
+@pytest.mark.parametrize("income", [0, 3, 8, 11.5, 12.2, 12.6, 14, 30])
+@pytest.mark.parametrize("lost", [0, 0.5])
+@pytest.mark.parametrize("gains", [
+    Gains(), Gains(slab=2), Gains(slab=2, long_equity=1), Gains(long_equity=4),
+    Gains(short_equity=1), Gains(long_other=3), Gains(slab=-3, long_other=1),
+    Gains(slab=1, short_equity=1, long_equity=2, long_other=5),
+    Gains(slab=1, long_equity=-2)])
+def test_the_room_costs_nothing_and_more_does(state, purse, resident, income,
+                                              gains, lost):
+    state.taxpayer.resident = resident
+    owed = [(2026, lost, lost / 2)]
+
+    def tax(g):
+        return tax_rules.settle(state, purse, 2027, income, g, owed).tax
+    left = tax_rules.room(state, purse, tax_rules.plan_year(state, 2027),
+                          income, gains, owed)
+    for kind, room in (("long_equity", left.equity), ("slab", left.slab)):
+        def more(x, kind=kind):
+            return tax(dataclasses.replace(
+                gains, **{kind: getattr(gains, kind) + x}))
+        assert more(room) == pytest.approx(tax(gains), abs=1e-9)
+        # With losses there can be more, by using them on something else
+        if not lost and min(gains.slab, gains.long_equity) >= 0:
+            assert more(room + .01) > tax(gains) + 1e-6
+    assert left.exempt <= left.equity + 1e-9
+
+
+def test_the_tax_of_the_plan_is_that_of_its_trades(monkeypatch):
+    """One calculation: every trade of a plan put through the ledger, day by
+    day, gives the tax the plan has, in every year."""
+    from test_investment_schedule import scheduled
+
+    from swp_planner.book import ledger
+    from swp_planner.book.navs import Navs
+    from swp_planner.book.store import orders_of
+    from swp_planner.config.configuration import config
+    from swp_planner.core.net_income_plan import project_plan
+    monkeypatch.setitem(config._data, "yearly_harvest", True)
+    monkeypatch.setattr(Navs, "published", lambda *a: None)
+    s = scheduled()
+    s.annual_requirements = {1: 40.0}
+    s.personal_income = dataclasses.replace(s.personal_income, salary=20.0)
+    s.taxpayer.losses = [Loss("personal", 2020, 1, 1)]
+    p, yearly, h, *_ = project_plan(s)
+    kind = {f.name: f.fund_type for y in s.fy_range()
+            for f in s.get_funds_for_year(y)}
+    codes = {n: i for i, n in enumerate(sorted(kind), 1)}
+    navs, done, held = Navs(None, [s]), [], {}
+    for o in orders_of(p, h, codes):
+        day = max(o.due.replace(day=28), s.investment_date)
+        nav = navs.on(o.code, o.fund, day)[1]
+        units, stamp = ledger.purchase(o.amount, nav)
+        k = o.purse, o.account, o.code
+        if o.kind == SELL:
+            units, stamp = min(held.get(k, D(0)),
+                               (o.amount / nav).quantize(ledger.UNIT)), D(0)
+        held[k] = held.get(k, D(0)) + (units if o.kind == BUY else -units)
+        if units > 0:
+            done.append(Entry(o.kind, day, o.purse, o.account, o.code, o.fund,
+                              units, nav, stamp, id=len(done) + 1))
+    sales = position(done).sales
+    first = ledger.tax_year(s.investment_date)
+    for purse in ("personal", "huf"):
+        real = taxes.years(s, purse, sales, lambda c, n: kind[n], first + 29)
+        assert sum(x.tax for x in real.values()) > (purse == "personal")
+        for y in yearly:
+            if first + y.year - 1 not in real:
+                assert getattr(y, f"tax_{purse}") == 0  # nothing held yet
+                continue
+            _, before = tax_rules.assessable_income(s, purse, y.year)
+            assert getattr(y, f"tax_{purse}") == pytest.approx(
+                real[first + y.year - 1].tax
+                - tax_rules.tax_of(s, purse, y.year, before), abs=.05), y.year
+
+
+def test_income_from_before_the_plan_counts_for_the_rate():
+    from test_investment_schedule import scheduled
+    s = scheduled()                                 # from 23 December 2026
+    s.personal_income = dataclasses.replace(
+        s.personal_income, salary=0.0, pension=0.0, rental=0.0,
+        taxable_interest=24.0)
+    whole, before = tax_rules.assessable_income(s, "personal", 1)
+    assert (whole, before) == (pytest.approx(24), pytest.approx(16))
+    y = Engine(s).run()[1][0]
+    assert y.tax_personal == pytest.approx(
+        tax_rules.tax_of(s, "personal", 1, 24 + y.income["personal"]["debt"])
+        - tax_rules.tax_of(s, "personal", 1, 16), abs=.01)
+
+
 @pytest.mark.parametrize("today,due,share", [
     ("2027-04-10", "2027-06-15", .15), ("2027-06-16", "2027-09-15", .45),
     ("2027-12-15", "2027-12-15", .75), ("2028-01-02", "2028-03-15", 1),
@@ -161,17 +253,6 @@ def test_who_pays_no_advance_tax(state):
 
 
 # ── in the engine ────────────────────────────────────────────────────────────
-
-def acc(d=0.0, e=0.0, o=0.0):
-    return dict(gain_d=d, gain_e=e, gain_o=o)
-
-
-def test_the_engine_sets_losses_off():
-    assert set_off(acc(1, 2, 3)) == (dict(d=1, e=2, o=3), dict(d=0, e=0, o=0))
-    assert set_off(acc(-2, 3, 1)) == (dict(d=0, e=2, o=0), dict(d=0, e=0, o=0))
-    assert set_off(acc(4, -3, 1)) == (dict(d=4, e=0, o=0), dict(d=0, e=-2, o=0))
-    assert gain_so_far(acc(4, -3, 1)) == dict(d=4, e=-2, o=0)
-
 
 def test_losses_brought_in_lower_the_plans_tax():
     from tests.test_independent_audit import plan

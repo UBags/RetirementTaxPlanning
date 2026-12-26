@@ -428,8 +428,8 @@ def test_optimizer_track_pass_keeps_the_limits():
 
 def test_tax_87a_marginal_relief():
     _section("Tax — 87A Marginal Relief (individual)")
-    from swp_planner.core.engine import compute_slab_tax
     from swp_planner.core.models import TaxChunk, TaxSlab
+    from swp_planner.core.tax_rules import compute_slab_tax
 
     # Simple slabs: 0% up to 3L, 5% 3-7L, 10% 7-10L, 30% above
     chunk = TaxChunk(year_from=1, year_to=5, exempt_limit=7.0,
@@ -455,7 +455,7 @@ def test_tax_87a_marginal_relief():
 
 def test_tax_equity_ltcg_exemption():
     _section("Tax — Equity LTCG ₹1.25L exemption")
-    from swp_planner.core.engine import compute_ltcg_individual
+    from swp_planner.archive.flat_rate_tax import compute_ltcg_individual
     from swp_planner.core.models import EquityTaxChunk
 
     chunk = EquityTaxChunk(year_from=1, year_to=5, tax_rate=0.125, exempt_limit=1.25)
@@ -477,7 +477,7 @@ def test_tax_equity_ltcg_exemption():
 
 def test_tax_other_ltcg_no_exemption():
     _section("Tax — Other LTCG (Gold/International): no exemption")
-    from swp_planner.core.engine import compute_ltcg_other_individual
+    from swp_planner.archive.flat_rate_tax import compute_ltcg_other_individual
     from swp_planner.core.models import OtherTaxChunk
 
     chunk = OtherTaxChunk(year_from=1, year_to=5, tax_rate=0.125)

@@ -20,13 +20,13 @@ from __future__ import annotations
 
 import pytest
 
-from swp_planner.core.models import EquityTaxChunk, TaxChunk, TaxSlab
-from swp_planner.core.tax_allocator import (
+from swp_planner.archive.tax_allocator import (
     EntityYear,
     best_cash_split,
     best_split,
     combined_tax,
 )
+from swp_planner.core.models import EquityTaxChunk, TaxChunk, TaxSlab
 
 # The live project's bands, and its s.87A rebate limit.
 SLABS = [TaxSlab(0, 4, 0.0), TaxSlab(4, 8, 0.05), TaxSlab(8, 12, 0.10),
